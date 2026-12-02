@@ -65,12 +65,13 @@ documents the runtime ABI/GC/package-manager flows with diagrams. The guide
 also explains an important boundary decision: pon is implemented in Rust, while
 its generated-code and embedder-facing surfaces use C-compatible conventions.
 
-The repository currently has no `pon-runtime/include/pon_capi/runtime.h` file.
-The ABI source of truth is the Rust helper table in
-[`pon-runtime/src/abi.rs`](pon-runtime/src/abi.rs), with the public version and
-layout façade in [`pon-abi/src/lib.rs`](pon-abi/src/lib.rs). A future C header
-should be generated or versioned from that contract rather than maintained as a
-second independent ABI definition.
+The C-extension compatibility surface includes
+[`pon-runtime/include/pon_capi/runtime.h`](pon-runtime/include/pon_capi/runtime.h)
+and its inline implementation. The generated-code helper ABI source of truth
+is the Rust helper table in [`pon-runtime/src/abi.rs`](pon-runtime/src/abi.rs),
+with the public version and layout façade in [`pon-abi/src/lib.rs`](pon-abi/src/lib.rs);
+the C API family tables are the corresponding compatibility surface for native
+extensions.
 
 ## Workspace
 

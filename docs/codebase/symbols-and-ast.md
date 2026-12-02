@@ -17,7 +17,7 @@
 | Objects | `PyObject`, `PyObjectHeader`, `PyType` | Boxed Python object model |
 | GC | `pon_gc::{Heap, GcTypeInfo, RootSource}` | Allocation, tracing, finalization, root protocol |
 | Thread state | `PonThreadState`, `pon_thread_attach` | Exception, frame, thread, and GC coordination |
-| C API bridge | `pon_runtime::capi` | Rust implementation of C-API-compatible semantics |
+| C API bridge | `pon_runtime::capi`, `pon-runtime/include/pon_capi/*.h` | Rust implementation plus C header/inline compatibility surface |
 | Conformance | `pon_conformance` suite runners | Differential proof against CPython |
 
 ## AST-to-machine-code shape
@@ -52,9 +52,11 @@ The runtime's ABI is organized by the modules under `pon-runtime/src/abi/`:
 
 `pon-runtime/src/abi.rs` contains `AbiTy`, `HelperDecl`, the helper table, ABI
 layout records, and runtime state. `pon-abi/src/lib.rs` re-exports the types
-needed by generated code and exposes version/layout constants. This is the
-current ABI equivalent of what a future `include/pon_capi/runtime.h` would
-describe; there is no such header in this checkout.
+needed by generated code and exposes version/layout constants. The separate
+`pon-runtime/include/pon_capi/runtime.h` header defines the C-API runtime family
+table (`PyPonCapiRuntime`), including the deliberate no-GIL/thread-state
+compatibility behavior described in its comments. Its inline operations live in
+`runtime_inline.h`; the broader header family is included by `Python.h`.
 
 ## What “AST saved” means here
 

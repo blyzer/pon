@@ -21,6 +21,11 @@ Observed in this checkout:
   stop-the-world handshakes.
 - `pon-abi` explicitly calls itself a stable ABI façade and exposes version and
   layout constants.
+- `pon-runtime/include/pon_capi/runtime.h` is a real checked-in C header. It
+  defines `PyPonCapiRuntime`, a function-table compatibility surface for
+  interpreter/thread state, capsules, imports, frames, code objects, context
+  variables, and related runtime services. `runtime_inline.h` documents the
+  no-GIL compatibility behavior.
 
 Those are precisely the parts where Rust's ownership model, enums, pattern
 matching, checked integer/layout work, concurrency primitives, and tooling
@@ -40,15 +45,16 @@ C is the right *boundary language* for several compatibility reasons:
   explicit sizes, version probes, and NULL/error conventions.
 
 That is consistent with the current code: the runtime exports C-callable Rust
-functions, the helper table names symbols and parameter shapes, and `pon-abi`
-publishes layout/version metadata. It is not evidence that the runtime should be
-implemented in C.
+functions, the helper table names symbols and parameter shapes, `pon-abi`
+publishes layout/version metadata, and the checked-in C header keeps the
+CPython-extension surface source-compatible. It is not evidence that the
+runtime should be implemented in C.
 
 ## Recommendation for `runtime.h`
 
-If the intended file is to be added later, make it a generated or carefully
-versioned façade over `pon-abi`, not a second hand-maintained ABI definition.
-It should contain only stable C-facing items:
+The existing file should remain a carefully versioned compatibility façade, not
+a second implementation of runtime behavior. Its function-table shape already
+uses an append-only expansion rule. Keep stable C-facing items such as:
 
 - `PON_ABI_VERSION_MAJOR/MINOR` and a compatibility probe;
 - opaque `PonObject`/`PonType` handles where possible;

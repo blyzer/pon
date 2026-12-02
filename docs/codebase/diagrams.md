@@ -36,9 +36,9 @@ flowchart TB
     F --> V[ABI version + layout constants]
 ```
 
-The dotted edge is intentional: `pon-abi` is already the public façade, but a
-checked-in C header at `pon-runtime/include/pon_capi/runtime.h` is not currently
-part of the repository.
+The dotted edge is intentional: `pon-abi` is the Rust façade for generated code
+and embedders, while `pon-runtime/include/pon_capi/runtime.h` is the checked-in
+CPython-extension compatibility header for the runtime family.
 
 ## GC and generated-code roots
 

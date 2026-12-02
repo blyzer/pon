@@ -26,9 +26,12 @@ Measured in this checkout:
 - 10 workspace crates.
 - 431 Rust source files across those crates.
 - 160 Rust files in `pon-runtime`.
-- `pon-runtime/include/pon_capi/runtime.h` is **not present**.
-- The runtime ABI is implemented in Rust (`extern "C"`, `#[unsafe(no_mangle)]`)
-  and described by `pon-runtime/src/abi.rs` and `pon-abi/src/lib.rs`.
+- `pon-runtime/include/pon_capi/runtime.h` is present and defines the runtime
+  family of the CPython-compatible C API; its inline implementation is in the
+  adjacent `runtime_inline.h`.
+- The generated-code runtime ABI is implemented in Rust (`extern "C"`,
+  `#[unsafe(no_mangle)]`) and described by `pon-runtime/src/abi.rs` and
+  `pon-abi/src/lib.rs`.
 
 The symbol index is intentionally architectural rather than a pasted copy of
 every private helper in a very large runtime. The source remains authoritative;
