@@ -59,6 +59,19 @@ pon-gc       (Green Tea garbage collector)
 
 **GC:** the Green Tea collector owns all Python objects. Tier-0 uses conservative stack scanning with a register-flush trampoline at safepoints; the typed tier upgrades to precise Cranelift user stack maps.
 
+For a source-oriented walkthrough, see the [codebase guide](docs/codebase/README.md):
+it maps every workspace crate, records the AST → IR → native-code shape, and
+documents the runtime ABI/GC/package-manager flows with diagrams. The guide
+also explains an important boundary decision: pon is implemented in Rust, while
+its generated-code and embedder-facing surfaces use C-compatible conventions.
+
+The repository currently has no `pon-runtime/include/pon_capi/runtime.h` file.
+The ABI source of truth is the Rust helper table in
+[`pon-runtime/src/abi.rs`](pon-runtime/src/abi.rs), with the public version and
+layout façade in [`pon-abi/src/lib.rs`](pon-abi/src/lib.rs). A future C header
+should be generated or versioned from that contract rather than maintained as a
+second independent ABI definition.
+
 ## Workspace
 
 | Crate | Role |
