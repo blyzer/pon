@@ -1,0 +1,31 @@
+digraph pon_pipeline {
+  graph [bgcolor="white", rankdir=LR, fontname="Helvetica", nodesep=0.35, ranksep=0.65,
+    label="pon implementation pipeline — source to native execution", labelloc=t, fontsize=20];
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11,
+    color="#334155", fillcolor="#f8fafc", margin="0.14,0.08"];
+  edge [fontname="Helvetica", fontsize=9, color="#475569", arrowsize=0.7];
+
+  source [label="hello.py\nsource text", fillcolor="#fef3c7"];
+  parse [label="pon-ir/src/parse.rs\nparse_module_source\nRuff Python 3.14 AST", fillcolor="#dbeafe"];
+  desugar [label="pon-ir/src/desugar.rs\ndesugar / normalize", fillcolor="#dbeafe"];
+  lower [label="pon-ir/src/lower.rs\nlower_source / lower_module", fillcolor="#dbeafe"];
+  ir [label="pon-ir/src/ir.rs\nModule → Function → Block\nInstKind + Terminator", fillcolor="#bfdbfe"];
+  print [label="pon-ir/src/print.rs\nfunction_text\ninspectable PON IR", fillcolor="#e0f2fe"];
+  baseline [label="pon-codegen/src/baseline.rs\nboxed tier-0", fillcolor="#dcfce7"];
+  optimize [label="pon-codegen/src/optimizing.rs\ntyped regions / feedback", fillcolor="#dcfce7"];
+  jit [label="pon-jit/src/tierup.rs + inspect.rs\nCranelift JIT / OSR", fillcolor="#bbf7d0"];
+  object [label="pon-aot/src/object_module.rs\nCranelift object file", fillcolor="#fce7f3"];
+  reach [label="pon-aot/src/reachable.rs\nreachable functions/modules", fillcolor="#fce7f3"];
+  link [label="pon-aot/src/link.rs\ncc + libpon_runtime.a", fillcolor="#fbcfe8"];
+  run [label="in-process execution", fillcolor="#86efac"];
+  exe [label="standalone native executable", fillcolor="#f9a8d4"];
+
+  source -> parse -> desugar -> lower -> ir;
+  ir -> print [label="debug/tests"];
+  ir -> baseline;
+  ir -> optimize [label="typed tier"];
+  baseline -> jit;
+  optimize -> jit;
+  jit -> run;
+  ir -> reach -> object -> link -> exe;
+}

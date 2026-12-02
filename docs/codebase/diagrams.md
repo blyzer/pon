@@ -1,5 +1,19 @@
 # Understanding diagrams
 
+The source-anchored diagrams in [`diagrams/`](diagrams/README.md) are the
+primary visual map of the implementation. They have editable `.dot` sources
+and checked-in SVG renderings. This page keeps the compact flow diagrams useful
+in Markdown readers that render Mermaid; the SVGs are easier to inspect when
+the complete set of source paths and ownership boundaries matters.
+
+## Source-to-native pipeline
+
+![pon source-to-native pipeline](diagrams/pipeline.svg)
+
+The important repository-specific fact is that `pon-ir/src/ir.rs` is the shared
+handoff: baseline JIT, optimizing JIT, and AoT do not each invent a separate
+frontend representation.
+
 ## One frontend, two native paths
 
 ```mermaid
@@ -23,6 +37,8 @@ flowchart LR
 ```
 
 ## Runtime ABI boundary
+
+![pon runtime boundary](diagrams/runtime-boundary.svg)
 
 ```mermaid
 flowchart TB
@@ -58,6 +74,8 @@ sequenceDiagram
 ```
 
 ## Package-manager path
+
+![pon workspace ownership](diagrams/workspace-ownership.svg)
 
 ```mermaid
 flowchart LR

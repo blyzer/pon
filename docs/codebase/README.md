@@ -11,6 +11,8 @@ based on a repository scan performed on 2026-12-02.
   the Python AST-to-PON-IR shape, and how to refresh a deeper inventory.
 - [Execution diagrams](diagrams.md) — JIT, AoT, ABI, GC, and package-manager
   flows.
+- [Code diagrams](diagrams/README.md) — editable, source-anchored diagrams and
+  rendered SVGs for the compiler/runtime pipeline and crate ownership.
 - [C versus Rust](c-versus-rust.md) — why the project should keep Rust as the
   implementation language while exposing C-compatible boundaries where the
   declared intent needs interoperability.
@@ -37,4 +39,21 @@ The symbol index is intentionally architectural rather than a pasted copy of
 every private helper in a very large runtime. The source remains authoritative;
 the commands at the end of [Symbols and AST](symbols-and-ast.md) reproduce the
 inventory when symbols change.
+
+## How to read the implementation
+
+Start with the [source-to-native pipeline](diagrams/pipeline.svg). Follow the
+solid path from `pon-ir/src/parse.rs` through `pon-ir/src/ir.rs` and then split
+at `pon-codegen`: the same project IR feeds the boxed baseline tier and the
+typed optimizing tier. The JIT path ends in `pon-jit`; the AoT path continues
+through `pon-aot/src/object_module.rs` and `pon-aot/src/link.rs`.
+
+Then open the [runtime boundary](diagrams/runtime-boundary.svg). It explains
+why a call emitted by Cranelift is not a separate implementation: both JIT and
+AoT code use the helper declarations in `pon-runtime/src/abi.rs`, which reach
+the object model, thread state, and `pon-gc`. The C headers are a compatibility
+surface over the Rust implementation, not a second runtime.
+
+Finally use the [workspace ownership diagram](diagrams/workspace-ownership.svg)
+with `workspace-map.md` to choose the source crate before following a symbol.
 

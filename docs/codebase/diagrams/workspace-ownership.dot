@@ -1,0 +1,29 @@
+digraph workspace_ownership {
+  graph [bgcolor="white", rankdir=LR, fontname="Helvetica", nodesep=0.35, ranksep=0.7,
+    label="pon workspace ownership — source seams by crate", labelloc=t, fontsize=20];
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11,
+    color="#334155", fillcolor="#f8fafc", margin="0.14,0.08"];
+  edge [fontname="Helvetica", fontsize=9, color="#475569", arrowsize=0.7];
+
+  cli [label="pon\nsrc/cli.rs\nrun / build / package manager", fillcolor="#fef3c7"];
+  frontend [label="pon-ir\nparse.rs / desugar.rs / lower/* / ir.rs", fillcolor="#dbeafe"];
+  codegen [label="pon-codegen\nbaseline.rs / optimizing.rs / isa.rs", fillcolor="#dcfce7"];
+  jit [label="pon-jit\ntierup.rs / inspect.rs", fillcolor="#bbf7d0"];
+  aot [label="pon-aot\nreachable.rs / object_module.rs / link.rs", fillcolor="#fce7f3"];
+  runtime [label="pon-runtime\nobject / types / abi / native / capi", fillcolor="#fde68a"];
+  gc [label="pon-gc\nheap / tracing / handshake", fillcolor="#86efac"];
+  abi [label="pon-abi\nversion + layout façade", fillcolor="#fed7aa"];
+  proof [label="pon-conformance\ndifferential suites + floors", fillcolor="#e9d5ff"];
+
+  cli -> frontend [label="source"];
+  frontend -> codegen [label="shared IR"];
+  codegen -> jit [label="JIT lowering"];
+  codegen -> aot [label="object lowering"];
+  jit -> runtime [label="helpers"];
+  aot -> runtime [label="static link"];
+  runtime -> gc [label="allocation / roots"];
+  abi -> codegen [label="ABI metadata"];
+  abi -> runtime [label="layout contract"];
+  proof -> cli [label="executes"];
+  proof -> runtime [label="differential behavior"];
+}
