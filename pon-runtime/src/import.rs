@@ -2083,6 +2083,7 @@ pub(crate) fn source_module_package_flag(name: &str) -> Option<bool> {
 	find_source_module(name).map(|spec| spec.is_package)
 }
 
+#[cfg(test)]
 pub(crate) fn source_module_search_locations(name: &str) -> Option<Vec<PathBuf>> {
 	if crate::native::is_native_module(name)
 		|| find_extension_module(name).is_some()
