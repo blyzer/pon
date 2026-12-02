@@ -2297,8 +2297,6 @@ mod tests {
 			.join("sdists")
 			.join("pon-flit-fixture-0.1.0.tar.gz");
 		let raw_path = sdist_path.display().to_string();
-		let _guard = EnvGuard::set("PON_TEST_ALLOW_FIXTURE_BRIDGE", "1");
-
 		run_from_args([
 			"pon".to_owned(),
 			"add".to_owned(),

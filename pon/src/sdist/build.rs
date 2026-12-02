@@ -114,7 +114,11 @@ impl<I: PackageIndex + ?Sized> SdistBuilder for Pep517Builder<'_, I> {
 			.build_backend
 			.as_deref()
 			.unwrap_or(DEFAULT_BUILD_BACKEND);
-		let can_use_fixture_bridge = can_use_flit_fixture_bridge(request, build_backend);
+		let can_use_fixture_bridge = can_use_flit_fixture_bridge(
+			request,
+			build_backend,
+			fixture_bridge_enabled(),
+		);
 		if can_use_fixture_bridge {
 			let wheel_path = materialize_flit_fixture_wheel(
 				&source_root,
@@ -171,11 +175,26 @@ impl<I: PackageIndex + ?Sized> SdistBuilder for Pep517Builder<'_, I> {
 	}
 }
 
-fn can_use_flit_fixture_bridge(request: &BuildRequest<'_>, build_backend: &str) -> bool {
-	std::env::var_os("PON_TEST_ALLOW_FIXTURE_BRIDGE").is_some()
+fn can_use_flit_fixture_bridge(
+	request: &BuildRequest<'_>,
+	build_backend: &str,
+	allow_fixture_bridge: bool,
+) -> bool {
+	allow_fixture_bridge
 		&& build_backend == "flit_core.buildapi"
 		&& request.normalized_name == "pon-flit-fixture"
 		&& request.version == "0.1.0"
+}
+
+fn fixture_bridge_enabled() -> bool {
+	#[cfg(test)]
+	{
+		true
+	}
+	#[cfg(not(test))]
+	{
+		std::env::var_os("PON_TEST_ALLOW_FIXTURE_BRIDGE").is_some()
+	}
 }
 
 fn build_system_or_default(pyproject: &PyProject) -> BuildSystem {
@@ -861,33 +880,6 @@ fn unique_temp_dir(prefix: &str, label: &str) -> Result<PathBuf> {
 mod tests {
 	use super::*;
 
-	struct EnvGuard {
-		key:      &'static str,
-		previous: Option<OsString>,
-	}
-
-	impl EnvGuard {
-		fn set(key: &'static str, value: &str) -> Self {
-			let previous = std::env::var_os(key);
-			unsafe {
-				std::env::set_var(key, value);
-			}
-			Self { key, previous }
-		}
-	}
-
-	impl Drop for EnvGuard {
-		fn drop(&mut self) {
-			unsafe {
-				if let Some(previous) = &self.previous {
-					std::env::set_var(self.key, previous);
-				} else {
-					std::env::remove_var(self.key);
-				}
-			}
-		}
-	}
-
 	#[test]
 	fn flit_fixture_bridge_requires_test_env_and_exact_fixture_identity() {
 		let root = std::env::temp_dir().join(format!(
@@ -905,16 +897,11 @@ mod tests {
 			version:         "0.1.0",
 			filename:        "unused.tar.gz",
 		};
-		unsafe {
-			std::env::remove_var("PON_TEST_ALLOW_FIXTURE_BRIDGE");
-		}
-		assert!(!can_use_flit_fixture_bridge(&request, "flit_core.buildapi"));
-
-		let _guard = EnvGuard::set("PON_TEST_ALLOW_FIXTURE_BRIDGE", "1");
-		assert!(can_use_flit_fixture_bridge(&request, "flit_core.buildapi"));
-		assert!(!can_use_flit_fixture_bridge(&request, "setuptools.build_meta"));
+		assert!(!can_use_flit_fixture_bridge(&request, "flit_core.buildapi", false));
+		assert!(can_use_flit_fixture_bridge(&request, "flit_core.buildapi", true));
+		assert!(!can_use_flit_fixture_bridge(&request, "setuptools.build_meta", true));
 		let wrong_name = BuildRequest { normalized_name: "other", ..request };
-		assert!(!can_use_flit_fixture_bridge(&wrong_name, "flit_core.buildapi"));
+		assert!(!can_use_flit_fixture_bridge(&wrong_name, "flit_core.buildapi", true));
 		let _ = fs::remove_dir_all(root);
 	}
 }
