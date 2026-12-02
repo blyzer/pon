@@ -11,8 +11,8 @@ based on a repository scan performed on 2026-12-02.
   the Python AST-to-PON-IR shape, and how to refresh a deeper inventory.
 - [Execution diagrams](diagrams.md) — JIT, AoT, ABI, GC, and package-manager
   flows.
-- [Code diagrams](diagrams/README.md) — editable, source-anchored diagrams and
-  rendered SVGs for the compiler/runtime pipeline and crate ownership.
+- [Code diagrams](diagrams/README.md) — source-anchored visual sheets for the
+  frontend/IR, execution tiers, runtime/GC/ABI, and CLI/proof paths.
 - [C versus Rust](c-versus-rust.md) — why the project should keep Rust as the
   implementation language while exposing C-compatible boundaries where the
   declared intent needs interoperability.
@@ -42,18 +42,20 @@ inventory when symbols change.
 
 ## How to read the implementation
 
-Start with the [source-to-native pipeline](diagrams/pipeline.svg). Follow the
-solid path from `pon-ir/src/parse.rs` through `pon-ir/src/ir.rs` and then split
-at `pon-codegen`: the same project IR feeds the boxed baseline tier and the
-typed optimizing tier. The JIT path ends in `pon-jit`; the AoT path continues
-through `pon-aot/src/object_module.rs` and `pon-aot/src/link.rs`.
+Start with the [frontend/IR sheet](diagrams/frontend-ir.svg), then the
+[execution tiers sheet](diagrams/execution-tiers.svg). Follow the solid path
+from `pon-ir/src/parse.rs` through `pon-ir/src/ir.rs` and then split at
+`pon-codegen`: the same project IR feeds the boxed baseline tier and the typed
+optimizing tier. The JIT path ends in `pon-jit`; the AoT path continues through
+`pon-aot/src/object_module.rs` and `pon-aot/src/link.rs`.
 
-Then open the [runtime boundary](diagrams/runtime-boundary.svg). It explains
+Then open the [runtime and GC sheet](diagrams/runtime-gc.svg). It explains
 why a call emitted by Cranelift is not a separate implementation: both JIT and
 AoT code use the helper declarations in `pon-runtime/src/abi.rs`, which reach
 the object model, thread state, and `pon-gc`. The C headers are a compatibility
 surface over the Rust implementation, not a second runtime.
 
-Finally use the [workspace ownership diagram](diagrams/workspace-ownership.svg)
-with `workspace-map.md` to choose the source crate before following a symbol.
+Finally use the [package and proof sheet](diagrams/package-proof.svg) together
+with `workspace-map.md` to understand how the CLI, managed environment, and
+conformance suites exercise the same compiler/runtime path.
 

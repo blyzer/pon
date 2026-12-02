@@ -4,25 +4,23 @@ These diagrams describe the implementation in this repository. They are not
 generic Python or compiler diagrams: every major node is anchored to a crate,
 module, or symbol that can be opened in the source tree.
 
-The editable sources are Graphviz `.dot` files. The checked-in SVGs are the
-reviewable renderings used by the guide. Regenerate them from the repository
-root with:
-
-```sh
-for diagram in docs/codebase/diagrams/*.dot; do
-  dot -Tsvg "$diagram" -o "${diagram%.dot}.svg"
-done
-```
+The checked-in SVG sheets use the same editorial blueprint language as
+`assets/architecture.png`: cream grid, source-path labels, blue data-flow
+arrows, and orange native outputs. The older `.dot` files remain useful as
+machine-readable relationship sketches; the SVG sheets are the presentation
+artifacts used by the guide.
 
 ## Reading order
 
-1. `pipeline.svg` follows one module from Ruff's AST through PON IR,
-   baseline/optimizing codegen, JIT or AoT, and native execution.
-2. `runtime-boundary.svg` shows how generated code reaches the Rust runtime,
-   GC, thread state, and the C-compatible extension surface.
-3. `workspace-ownership.svg` shows which crate owns each architectural concern
-   and where the main source seams are.
+1. `frontend-ir.svg` follows source text through Ruff AST, desugaring, lowering,
+   PON IR, and the inspection seam.
+2. `execution-tiers.svg` follows the shared IR through baseline/optimizing
+   codegen, JIT/AoT, and native execution.
+3. `runtime-gc.svg` shows generated calls reaching the Rust runtime, object
+   model, thread state, Green Tea GC, and C headers.
+4. `package-proof.svg` shows CLI/package-manager execution and conformance
+   evidence.
 
 The source paths in the diagrams are deliberately more important than the
-visual styling. When a symbol moves, update the `.dot` source and regenerate
-the SVG in the same change.
+visual styling. When a symbol moves, update the sheet and the corresponding
+textual inventory in `workspace-map.md`.

@@ -8,7 +8,7 @@ the complete set of source paths and ownership boundaries matters.
 
 ## Source-to-native pipeline
 
-![pon source-to-native pipeline](diagrams/pipeline.svg)
+![pon frontend and IR](diagrams/frontend-ir.svg)
 
 The important repository-specific fact is that `pon-ir/src/ir.rs` is the shared
 handoff: baseline JIT, optimizing JIT, and AoT do not each invent a separate
@@ -38,7 +38,7 @@ flowchart LR
 
 ## Runtime ABI boundary
 
-![pon runtime boundary](diagrams/runtime-boundary.svg)
+![pon runtime and GC boundary](diagrams/runtime-gc.svg)
 
 ```mermaid
 flowchart TB
@@ -75,7 +75,7 @@ sequenceDiagram
 
 ## Package-manager path
 
-![pon workspace ownership](diagrams/workspace-ownership.svg)
+![pon package manager and proof path](diagrams/package-proof.svg)
 
 ```mermaid
 flowchart LR
