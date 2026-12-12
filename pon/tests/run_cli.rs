@@ -35,6 +35,40 @@ fn run_executes_hello_fixture() {
 	assert_eq!(output.stderr.as_slice(), b"");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn run_sysconf_accepts_native_names_and_checked_integers() {
+	let fixture_dir = TempDir::new("pon-run-sysconf");
+	let script = fixture_dir.path().join("sysconf.py");
+	fs::write(
+		&script,
+		r#"import os
+for name in ("SC_IOV_MAX", "SC_PAGESIZE", "SC_PAGE_SIZE", "SC_CLK_TCK"):
+    print(os.sysconf(name) == os.sysconf(os.sysconf_names[name]))
+print(os.sysconf("SC_IOV_MAX") == 1024)
+print(os.sysconf("SC_PAGE_SIZE") == os.sysconf("SC_PAGESIZE"))
+for key in ("SC_NOT_A_REAL_KEY", None, 2**32, 2**80, -1):
+    try:
+        os.sysconf(key)
+    except Exception as exc:
+        print(type(exc).__name__)
+# An indeterminate limit must not inherit EINVAL from the preceding call.
+print(os.sysconf("SC_AIO_MAX") == -1)
+"#,
+	)
+	.expect("write sysconf fixture");
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(script)
+		.output()
+		.expect("run sysconf fixture");
+	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+	assert_eq!(
+		output.stdout.as_slice(),
+		b"True\nTrue\nTrue\nTrue\nTrue\nTrue\nValueError\nTypeError\nOverflowError\nOverflowError\nOSError\nTrue\n"
+	);
+}
+
 /// pon's build-time config module (`_sysconfigdata__<platform>_`, the
 /// generated-at-build-time module CPython's `sysconfig._init_posix` imports)
 /// is served by the curated native registry.  This pins the CT test.support
