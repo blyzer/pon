@@ -15,12 +15,10 @@ jobs:
       - name: Set up Python 3.14
         uses: actions/setup-python@v5
         with:
-          python-version: '3.14'
-      - name: Expose python3.14 alias
+          python-version: '3.14.0'
+      - name: Verify reference interpreter
         run: |
-          if ! command -v python3.14 &> /dev/null; then
-            sudo ln -sf $(which python) /usr/local/bin/python3.14
-          fi
+          python3.14 -c 'import sys; assert sys.version_info[:3] == (3, 14, 0)'
       - name: Fast gate
         run: bash scripts/gate.sh fast
       - name: Fuzz smoke
@@ -35,11 +33,21 @@ jobs:
       - name: Set up Python 3.14
         uses: actions/setup-python@v5
         with:
-          python-version: '3.14'
-      - name: Expose python3.14 alias
+          python-version: '3.14.0'
+      - name: Verify reference interpreter
         run: |
-          if ! command -v python3.14 &> /dev/null; then
-            sudo ln -sf $(which python) /usr/local/bin/python3.14
-          fi
+          python3.14 -c 'import sys; assert sys.version_info[:3] == (3, 14, 0)'
+      - name: Test report generation
+        run: python3.14 -m unittest discover -s scripts -p 'test_*.py'
       - name: CPython full floor
-        run: cargo run -p pon-conformance -- --suite cpython-full --check-floor --jobs 4
+        id: baseline
+        run: cargo run --locked -p pon-conformance -- --suite cpython-full --check-floor --jobs 4 > cpython-full.json
+      - name: Summarize compatibility
+        if: always() && steps.baseline.outcome != 'skipped'
+        run: python3.14 scripts/conformance_report.py cpython-full.json | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cpython-full
+          path: cpython-full.json
