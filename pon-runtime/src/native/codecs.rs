@@ -42,13 +42,9 @@
 //! `backslashreplace`/`xmlcharrefreplace`/`namereplace`/`surrogateescape`/
 //! `surrogatepass` exist as registered handler *objects* so
 //! `codecs.lookup_error(...)` succeeds at `import codecs` time, but raise
-//! `NotImplementedError` when invoked (pon strings are Rust UTF-8 strings and
-//! cannot carry the lone surrogates `surrogateescape`/`surrogatepass`
-//! produce).  Decode-side, the builtin cores degrade a requested
-//! `surrogateescape` to the strict-mode `UnicodeDecodeError` instead of a
-//! `LookupError` — the CPython-shaped FAILURE for the fs-encoding probes
-//! that only catch `UnicodeDecodeError` (documented divergence: CPython
-//! would succeed with lone surrogates; see [`utf8_decode_core`]).
+//! `NotImplementedError` when invoked directly. Object-level UTF-8 and
+//! ASCII codecs implement surrogateescape via lossless string storage.
+//! Rust String-only interfaces still reject lone surrogates.
 //! Exotic codec functions (`utf_16_*`, `utf_32_*`, `utf_7_*`,
 //! `charmap_*`, `escape_*`, `readbuffer_encode`) are exported so
 //! `from _codecs import *` succeeds, and raise `NotImplementedError` when
@@ -646,16 +642,7 @@ pub(crate) fn utf8_decode_core(
 							out.push_str(&format!("\\x{byte:02x}"));
 						}
 					},
-					// pon str cannot carry the lone surrogates PEP 383
-					// produces, so a requested 'surrogateescape' degrades to
-					// the strict-mode UnicodeDecodeError rather than a
-					// LookupError (documented divergence: CPython SUCCEEDS
-					// here, mapping the bytes to U+DC80..U+DCFF).  Callers
-					// probing fs-encoding decodability — os.fsdecode and
-					// `test.support.os_helper`'s TESTFN_UNDECODABLE loop
-					// (`except UnicodeDecodeError`) — keep their CPython
-					// control flow: the except arm engages instead of a
-					// LookupError escaping the probe.
+					// Scalar-only callers cannot represent lone surrogates.
 					"surrogateescape" => {
 						return Err(CoreError::Decode(utf8_decode_error_message(
 							bytes, pos, span, reason,
@@ -1498,6 +1485,100 @@ fn call_codec_info(
 	}
 }
 
+/// Decode invalid bytes individually. A streaming decoder must leave a
+/// potentially valid trailing sequence unconsumed until the final chunk.
+fn decode_escaped(bytes: &[u8], ascii: bool, final_: bool) -> (*mut PyObject, usize) {
+	let mut out = Vec::with_capacity(bytes.len());
+	let mut pos = 0;
+	while pos < bytes.len() {
+		if ascii {
+			if bytes[pos].is_ascii() {
+				out.push(bytes[pos]);
+			} else {
+				abi::surrogate::push_byte(&mut out, bytes[pos]);
+			}
+			pos += 1;
+			continue;
+		}
+		match core::str::from_utf8(&bytes[pos..]) {
+			Ok(_) => {
+				out.extend_from_slice(&bytes[pos..]);
+				pos = bytes.len();
+			},
+			Err(err) => {
+				let end = pos + err.valid_up_to();
+				out.extend_from_slice(&bytes[pos..end]);
+				pos = end;
+				if err.error_len().is_none() && !final_ {
+					break;
+				}
+				abi::surrogate::push_byte(&mut out, bytes[pos]);
+				pos += 1;
+			},
+		}
+	}
+	(abi::surrogate::alloc(out), pos)
+}
+
+pub(crate) fn decode_object(bytes: &[u8], encoding: &str, errors: &str) -> *mut PyObject {
+	if errors == "surrogateescape" {
+		match builtin_codec(&collapse_normalize(encoding)) {
+			Some(BuiltinCodec::Utf8) => return decode_escaped(bytes, false, true).0,
+			Some(BuiltinCodec::Ascii) => return decode_escaped(bytes, true, true).0,
+			_ => {},
+		}
+	}
+	match decode_bytes_to_string(bytes, encoding, errors) {
+		Ok(text) => alloc_str_object(&text),
+		Err(()) => ptr::null_mut(),
+	}
+}
+
+pub(crate) fn encode_object(
+	object: *mut PyObject,
+	text: &str,
+	encoding: &str,
+	errors: &str,
+) -> Result<Vec<u8>, ()> {
+	let Some(raw) = abi::surrogate::raw(object) else {
+		return encode_str_to_vec(text, encoding, errors);
+	};
+	let codec = builtin_codec(&collapse_normalize(encoding));
+	let mut out = Vec::new();
+	let mut start = 0;
+	for (index, (offset, _)) in text.char_indices().enumerate() {
+		let Some(byte) = abi::surrogate::escaped_byte(&raw[offset..]) else {
+			continue;
+		};
+		out.extend(encode_str_to_vec(&text[start..offset], encoding, errors)?);
+		match (codec, errors) {
+			(
+				Some(BuiltinCodec::Utf8 | BuiltinCodec::Ascii | BuiltinCodec::Latin1),
+				"surrogateescape",
+			) => out.push(byte),
+			(Some(BuiltinCodec::Utf8), "surrogatepass") => {
+				out.extend_from_slice(&raw[offset..offset + 3])
+			},
+			(Some(BuiltinCodec::UnicodeEscape | BuiltinCodec::RawUnicodeEscape), _)
+			| (_, "backslashreplace") => out.extend(format!("\\udc{byte:02x}").bytes()),
+			(_, "ignore") => {},
+			(_, "replace") => out.push(b'?'),
+			_ => {
+				let name = codec.map(BuiltinCodec::error_name).unwrap_or(encoding);
+				CoreError::Encode(format!(
+					"'{name}' codec can't encode character '\\udc{byte:02x}' in position {index}: \
+					 surrogates not allowed"
+				))
+				.raise();
+				return Err(());
+			},
+		}
+		start = offset + 3;
+	}
+	out.extend(encode_str_to_vec(&text[start..], encoding, errors)?);
+	Ok(out)
+}
+
 unsafe extern "C" fn encode_entry(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
 	let Some(args) = (unsafe { arg_slice(argv, argc) }) else {
 		return fail("_codecs.encode received a NULL argv pointer");
@@ -1518,18 +1599,11 @@ unsafe extern "C" fn encode_entry(argv: *mut *mut PyObject, argc: usize) -> *mut
 		Err(message) => return raise_type_error(&message),
 	};
 
-	if let Some(codec) = builtin_codec(&collapse_normalize(encoding)) {
+	if builtin_codec(&collapse_normalize(encoding)).is_some() {
 		if let Ok(text) = str_arg(object, "argument") {
-			let encoded = match codec {
-				BuiltinCodec::Utf8 => Ok(utf8_encode_core(text)),
-				BuiltinCodec::Ascii => ascii_encode_core(text, errors),
-				BuiltinCodec::Latin1 => latin1_encode_core(text, errors),
-				BuiltinCodec::UnicodeEscape => unicode_escape_encode_core(text, errors),
-				BuiltinCodec::RawUnicodeEscape => raw_unicode_escape_encode_core(text, errors),
-			};
-			return match encoded {
+			return match encode_object(object, text, encoding, errors) {
 				Ok(bytes) => alloc_bytes_object(&bytes),
-				Err(error) => error.raise(),
+				Err(()) => ptr::null_mut(),
 			};
 		}
 	}
@@ -1581,16 +1655,7 @@ unsafe extern "C" fn decode_entry(argv: *mut *mut PyObject, argc: usize) -> *mut
 			},
 			BuiltinCodec::Utf8 | BuiltinCodec::Ascii | BuiltinCodec::Latin1 => {
 				if let Ok(bytes) = bytes_arg(object, "argument") {
-					let decoded = match codec {
-						BuiltinCodec::Utf8 => utf8_decode_core(bytes, errors, true).map(|(text, _)| text),
-						BuiltinCodec::Ascii => ascii_decode_core(bytes, errors),
-						BuiltinCodec::Latin1 => Ok(latin1_decode_core(bytes)),
-						_ => unreachable!(),
-					};
-					return match decoded {
-						Ok(text) => alloc_str_object(&text),
-						Err(error) => error.raise(),
-					};
+					return decode_object(bytes, encoding, errors);
 				}
 			},
 		}
@@ -1616,10 +1681,14 @@ unsafe extern "C" fn utf_8_encode_entry(argv: *mut *mut PyObject, argc: usize) -
 		Ok(text) => text,
 		Err(message) => return raise_type_error(&message),
 	};
-	if let Err(message) = errors_arg(args, 1) {
-		return raise_type_error(&message);
+	let errors = match errors_arg(args, 1) {
+		Ok(errors) => errors,
+		Err(message) => return raise_type_error(&message),
+	};
+	match encode_object(args[0], text, "utf-8", errors) {
+		Ok(bytes) => codec_result(alloc_bytes_object(&bytes), text.chars().count()),
+		Err(()) => ptr::null_mut(),
 	}
-	codec_result(alloc_bytes_object(&utf8_encode_core(text)), text.chars().count())
 }
 
 unsafe extern "C" fn utf_8_decode_entry(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
@@ -1646,6 +1715,10 @@ unsafe extern "C" fn utf_8_decode_entry(argv: *mut *mut PyObject, argc: usize) -
 			_ => return ptr::null_mut(),
 		},
 	};
+	if errors == "surrogateescape" {
+		let (text, consumed) = decode_escaped(bytes, false, final_);
+		return codec_result(text, consumed);
+	}
 	match utf8_decode_core(bytes, errors, final_) {
 		Ok((text, consumed)) => codec_result(alloc_str_object(&text), consumed),
 		Err(error) => error.raise(),
@@ -1963,6 +2036,12 @@ macro_rules! fixed_codec_entries {
 				Ok(errors) => errors,
 				Err(message) => return raise_type_error(&message),
 			};
+			if abi::surrogate::raw(args[0]).is_some() {
+				return match encode_object(args[0], text, $pyname, errors) {
+					Ok(bytes) => codec_result(alloc_bytes_object(&bytes), text.chars().count()),
+					Err(()) => ptr::null_mut(),
+				};
+			}
 			#[allow(clippy::redundant_closure_call)]
 			match ($encode_core)(text, errors) {
 				Ok(bytes) => codec_result(alloc_bytes_object(&bytes), text.chars().count()),
@@ -1985,6 +2064,9 @@ macro_rules! fixed_codec_entries {
 				Ok(errors) => errors,
 				Err(message) => return raise_type_error(&message),
 			};
+			if $pyname == "ascii" && errors == "surrogateescape" {
+				return codec_result(decode_escaped(bytes, true, true).0, bytes.len());
+			}
 			#[allow(clippy::redundant_closure_call)]
 			match ($decode_core)(bytes, errors) {
 				Ok(text) => codec_result(alloc_str_object(&text), bytes.len()),
@@ -2243,10 +2325,7 @@ pub(crate) fn builtin_str_decode(
 			));
 		},
 	};
-	match decode_bytes_to_string(data, encoding, errors) {
-		Ok(text) => alloc_str_object(&text),
-		Err(()) => ptr::null_mut(),
-	}
+	decode_object(data, encoding, errors)
 }
 
 // ---------------------------------------------------------------------------

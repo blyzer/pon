@@ -84,6 +84,22 @@ pub fn bytes_hash(data: &[u8]) -> i64 {
 	if hash == -1 { -2 } else { hash }
 }
 
+/// Hash the actual Python code points, including PEP 383 surrogates.
+pub(crate) fn unicode_hash(text: &str, raw: &[u8]) -> i64 {
+	let width = if text.chars().any(|ch| ch as u32 > 0xffff) {
+		4
+	} else {
+		2
+	};
+	let mut bytes = Vec::new();
+	for (offset, ch) in text.char_indices() {
+		let code = crate::abi::surrogate::escaped_byte(&raw[offset..])
+			.map_or(ch as u32, |byte| 0xdc00 + u32::from(byte));
+		bytes.extend_from_slice(&code.to_le_bytes()[..width]);
+	}
+	bytes_hash(&bytes)
+}
+
 /// CPython `unicode_hash` under `PYTHONHASHSEED=0`: hashes the PEP 393
 /// canonical buffer (UCS1 for max code point < U+0100, else UCS2, else
 /// UCS4; multi-byte units little-endian) via [`bytes_hash`].

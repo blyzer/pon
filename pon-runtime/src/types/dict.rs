@@ -694,7 +694,13 @@ unsafe fn object_equal_structural(
 		(unsafe { crate::types::type_::unicode_text(left) }, unsafe {
 			crate::types::type_::unicode_text(right)
 		}) {
-		return Some(Ok(left_text.as_bytes() == right_text.as_bytes()));
+		if left_text != right_text {
+			return Some(Ok(false));
+		}
+		if left_text.contains(char::REPLACEMENT_CHARACTER) {
+			return Some(Ok(crate::abi::surrogate::raw(left) == crate::abi::surrogate::raw(right)));
+		}
+		return Some(Ok(true));
 	}
 
 	if let (Some(left_bytes), Some(right_bytes)) =
@@ -988,6 +994,9 @@ fn hash_object_non_numeric(object: *mut PyObject) -> Result<isize, String> {
 			// UTF-8 payload (never produced by the runtime) defensively
 			// hashes its raw bytes.
 			match unsafe { unicode.as_str() } {
+				Some(text) if unicode.has_surrogates => {
+					crate::pyhash::unicode_hash(text, unsafe { unicode.canonical_bytes() }) as isize
+				},
 				Some(text) => crate::pyhash::str_hash(text) as isize,
 				None => crate::pyhash::bytes_hash(unsafe { unicode_bytes(unicode) }) as isize,
 			}

@@ -770,26 +770,41 @@ pub struct PyLong {
 #[derive(Debug)]
 pub struct PyUnicode {
 	/// Common object header; this field must remain first.
-	pub ob_base:   PyObjectHeader,
+	pub ob_base:        PyObjectHeader,
 	/// UTF-8 byte length.
-	pub len:       usize,
-	/// UTF-8 byte storage.  This may borrow rodata or point to owned heap bytes.
-	pub data:      *const u8,
+	pub len:            usize,
+	/// UTF-8 or WTF-8 bytes. Escaped strings append an equal-length UTF-8
+	/// view with U+FFFD in place of each surrogate for Rust-only consumers.
+	pub data:           *const u8,
 	/// Whether `data` owns a leaked boxed byte slice that the GC finalizer
 	/// frees.
-	pub owns_data: bool,
+	pub owns_data:      bool,
+	pub has_surrogates: bool,
 }
 
 impl PyUnicode {
-	/// Returns the string as UTF-8 when the payload is valid.
+	/// Returns the canonical bytes, including WTF-8 surrogate triples.
+	pub unsafe fn canonical_bytes(&self) -> &[u8] {
+		if self.len == 0 {
+			return &[];
+		}
+		// SAFETY: Live strings have at least len initialized bytes.
+		unsafe { core::slice::from_raw_parts(self.data, self.len) }
+	}
+
+	/// A scalar-only view. Use canonical_bytes for lossless operations.
 	#[must_use]
 	pub unsafe fn as_str(&self) -> Option<&str> {
-		if self.data.is_null() && self.len != 0 {
+		if self.len == 0 {
+			return Some("");
+		}
+		if self.data.is_null() {
 			return None;
 		}
 		// SAFETY: The caller guarantees that `self` is a live `PyUnicode`; the
 		// UTF-8 validity check below handles arbitrary bytes defensively.
-		let bytes = unsafe { core::slice::from_raw_parts(self.data, self.len) };
+		let offset = if self.has_surrogates { self.len } else { 0 };
+		let bytes = unsafe { core::slice::from_raw_parts(self.data.add(offset), self.len) };
 		core::str::from_utf8(bytes).ok()
 	}
 }

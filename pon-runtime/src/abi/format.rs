@@ -1239,7 +1239,7 @@ fn object_to_repr(value: *mut PyObject) -> Result<String, String> {
 		return Ok(bytearray_type::repr(bytearray.as_slice()));
 	}
 	if let Some(text) = exact_str(value)? {
-		return Ok(str_type::repr(&text));
+		return Ok(str_type::repr_with_bytes(&text, crate::abi::surrogate::raw(value).as_deref()));
 	}
 	if let Some(value) = unsafe { bool_type::to_bool(value) } {
 		return Ok(if value {

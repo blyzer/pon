@@ -25,6 +25,7 @@ pub mod number;
 pub mod object;
 pub mod seq;
 pub mod str_;
+pub(crate) mod surrogate;
 use std::{
 	cell::RefCell,
 	collections::HashMap,
@@ -2340,7 +2341,11 @@ unsafe extern "C" fn finalize_unicode(object: *mut u8) {
 	let unicode = unsafe { &mut *object.cast::<PyUnicode>() };
 	if unicode.owns_data && !unicode.data.is_null() {
 		let data = unicode.data.cast_mut();
-		let len = unicode.len;
+		let len = if unicode.has_surrogates {
+			unicode.len * 2
+		} else {
+			unicode.len
+		};
 		unicode.data = ptr::null();
 		unicode.len = 0;
 		unicode.owns_data = false;
@@ -4390,9 +4395,13 @@ fn alloc_unicode(runtime: &Runtime, bytes: &[u8]) -> Result<*mut PyObject, Strin
 		return Err("string constant is not valid UTF-8".to_owned());
 	}
 
-	let owned = bytes.to_vec().into_boxed_slice();
-	let len = owned.len();
-	let data = Box::into_raw(owned).cast::<u8>();
+	Ok(alloc_unicode_storage(runtime, bytes.to_vec(), bytes.len()))
+}
+
+fn alloc_unicode_storage(runtime: &Runtime, bytes: Vec<u8>, len: usize) -> *mut PyObject {
+	let has_surrogates = bytes.len() != len;
+	assert!(!has_surrogates || len.checked_mul(2) == Some(bytes.len()));
+	let data = Box::into_raw(bytes.into_boxed_slice()).cast::<u8>();
 	let object = runtime
 		.heap
 		.alloc(mem::size_of::<PyUnicode>(), TYPE_ID_UNICODE)
@@ -4405,9 +4414,10 @@ fn alloc_unicode(runtime: &Runtime, bytes: &[u8]) -> Result<*mut PyObject, Strin
 			len,
 			data,
 			owns_data: true,
+			has_surrogates,
 		});
 	}
-	Ok(as_object_ptr(object))
+	as_object_ptr(object)
 }
 
 fn alloc_function(

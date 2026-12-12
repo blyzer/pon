@@ -71,7 +71,7 @@ pub(crate) struct PyNativeFile {
 	/// Native host file handle. `None` is the closed state.
 	file:           Option<File>,
 	/// Python-visible `name` attribute, stored as UTF-8 path text.
-	name:           String,
+	name:           Vec<u8>,
 	/// Python-visible mode string as supplied/normalized by `open()`.
 	mode:           String,
 	/// `true` for binary mode; `false` for text mode.
@@ -3331,7 +3331,7 @@ fn set_text_newlines(receiver: *mut PyObject, bytes: &[u8], mode: NewlineMode) {
 	let pseudo = PyNativeFile {
 		ob_base:        PyObjectHeader::new(text_file_type()),
 		file:           None,
-		name:           String::new(),
+		name:           Vec::new(),
 		mode:           String::new(),
 		binary:         false,
 		readable:       true,
@@ -4377,61 +4377,30 @@ pub(super) unsafe extern "C" fn builtin_input(
 /// `open()`'s first argument: a filesystem path or an existing file descriptor
 /// (CPython accepts both; `os.fdopen` and `subprocess` pass raw fds).
 enum FileSource {
-	Path(String),
+	Path(std::path::PathBuf),
 	Fd(i32),
 }
 
-/// Coerce `open()`'s `file` argument to a UTF-8 filesystem path string: `str`,
-/// `bytes` decoded with pon's filesystem codec discipline, or an `os.PathLike`
-/// result from `__fspath__`.  `None` means the caller should try the integer
-/// file-descriptor form.
-fn fspath_coerce(obj: *mut PyObject) -> Result<Option<String>, OpenError> {
+/// Preserve native filename bytes. A missing path protocol lets open()
+/// try its integer file descriptor form.
+fn fspath_coerce(obj: *mut PyObject) -> Result<Option<std::path::PathBuf>, OpenError> {
+	use std::os::unix::ffi::OsStringExt;
 	let raw = crate::tag::untag_arg(obj);
 	if raw.is_null() || crate::tag::is_small_int(raw) {
 		return Ok(None);
 	}
-	if let Some(text) = unsafe { type_::unicode_text(raw) } {
-		return Ok(Some(text.to_owned()));
-	}
-	if let Some(path) = bytes_path_to_string(raw)? {
-		return Ok(Some(path));
-	}
 	let ty = unsafe { (*raw).ob_type.cast_mut() };
-	let hook = unsafe { crate::descr::lookup_in_type(ty, crate::intern::intern("__fspath__")) };
-	if hook.is_null() {
+	if unsafe { type_::unicode_text(raw) }.is_none()
+		&& !bytes_::is_bytes_type(ty)
+		&& unsafe { crate::descr::lookup_in_type(ty, crate::intern::intern("__fspath__")) }.is_null()
+	{
 		return Ok(None);
 	}
-	let bound = unsafe { crate::descr::descriptor_get(hook, raw, ty) };
-	if bound.is_null() {
-		return Err(OpenError::Pending);
+	let bytes = super::os::path_bytes(raw).map_err(|_| OpenError::Pending)?;
+	if bytes.contains(&0) {
+		return Err(OpenError::Value("embedded null byte".to_owned()));
 	}
-	let result =
-		crate::tag::untag_arg(unsafe { crate::abi::pon_call(bound, std::ptr::null_mut(), 0) });
-	if result.is_null() {
-		return Err(OpenError::Pending);
-	}
-	if let Some(text) = unsafe { type_::unicode_text(result) } {
-		return Ok(Some(text.to_owned()));
-	}
-	if let Some(path) = bytes_path_to_string(result)? {
-		return Ok(Some(path));
-	}
-	Err(OpenError::Type("expected __fspath__() to return str or bytes".to_owned()))
-}
-
-fn bytes_path_to_string(object: *mut PyObject) -> Result<Option<String>, OpenError> {
-	let object = crate::tag::untag_arg(object);
-	if object.is_null() || crate::tag::is_small_int(object) {
-		return Ok(None);
-	}
-	let ty = unsafe { (*object).ob_type };
-	if !bytes_::is_bytes_type(ty) {
-		return Ok(None);
-	}
-	let bytes = unsafe { (&*object.cast::<bytes_::PyBytes>()).as_slice() };
-	std::str::from_utf8(bytes)
-		.map(|text| Some(text.to_owned()))
-		.map_err(|_| OpenError::Value("embedded null byte or invalid UTF-8 path".to_owned()))
+	Ok(Some(std::ffi::OsString::from_vec(bytes).into()))
 }
 
 fn open_from_args(args: &[*mut PyObject]) -> Result<*mut PyObject, OpenError> {
@@ -4529,14 +4498,14 @@ fn open_from_args(args: &[*mut PyObject]) -> Result<*mut PyObject, OpenError> {
 			if let Some(opener) = opener {
 				let fd = call_opener(opener, args[0], open_flags(&mode)?)?;
 				use std::os::fd::FromRawFd;
-				(unsafe { File::from_raw_fd(fd) }, path, true)
+				(unsafe { File::from_raw_fd(fd) }, path.into_os_string().into_encoded_bytes(), true)
 			} else {
-				(open_host_file(&path, &mode)?, path, true)
+				(open_host_file(&path, &mode)?, path.into_os_string().into_encoded_bytes(), true)
 			}
 		},
 		FileSource::Fd(fd) => {
 			use std::os::fd::FromRawFd;
-			(unsafe { File::from_raw_fd(fd) }, fd.to_string(), closefd)
+			(unsafe { File::from_raw_fd(fd) }, fd.to_string().into_bytes(), closefd)
 		},
 	};
 
@@ -4700,7 +4669,7 @@ fn make_text_wrapper(
 	call_io_class("TextIOWrapper", &mut argv)
 }
 
-fn open_host_file(path: &str, mode: &OpenMode) -> Result<File, OpenError> {
+fn open_host_file(path: &std::path::Path, mode: &OpenMode) -> Result<File, OpenError> {
 	let mut options = OpenOptions::new();
 	options.read(mode.readable);
 	if mode.append {
@@ -4717,6 +4686,7 @@ fn open_host_file(path: &str, mode: &OpenMode) -> Result<File, OpenError> {
 		return Err(OpenError::Io(format!("OSError: {message}")));
 	}
 	opened.map_err(|error| {
+		let path = path.display();
 		if error.kind() == std::io::ErrorKind::AlreadyExists {
 			OpenError::Io(format!("FileExistsError: [Errno 17] File exists: '{path}'"))
 		} else if error.kind() == std::io::ErrorKind::NotFound {
@@ -4729,7 +4699,7 @@ fn open_host_file(path: &str, mode: &OpenMode) -> Result<File, OpenError> {
 
 fn alloc_file(
 	file: File,
-	name: String,
+	name: Vec<u8>,
 	mode: OpenMode,
 	encoding: Option<String>,
 	errors: String,
@@ -4786,7 +4756,7 @@ pub(super) fn std_stream_object(fd: i32, name: &str, readable: bool) -> *mut PyO
 	alloc_native_file(PyNativeFile {
 		ob_base: PyObjectHeader::new(text_file_type()),
 		file: Some(file),
-		name: name.to_owned(),
+		name: name.as_bytes().to_vec(),
 		mode: if readable { "r" } else { "w" }.to_owned(),
 		binary: false,
 		readable,
@@ -4935,7 +4905,7 @@ unsafe extern "C" fn file_getattro(object: *mut PyObject, name: *mut PyObject) -
 	}
 	match attr {
 		"closed" => unsafe { abi::number::pon_const_bool(i32::from(file.file.is_none())) },
-		"name" => alloc_str(&file.name),
+		"name" => super::codecs::decode_object(&file.name, "utf-8", "surrogateescape"),
 		"mode" => alloc_str(&file.mode),
 		"encoding" if !file.binary => file
 			.encoding
@@ -6214,7 +6184,8 @@ mod tests {
 		init_runtime();
 		let path = tmp_path("closed.txt");
 		std::fs::write(&path, b"abc").unwrap();
-		let mut args = [str_obj(&path), str_obj("r")];
+		// These native methods require a raw FileIO receiver.
+		let mut args = [str_obj(&path), str_obj("rb"), int_obj(0)];
 		let object = unsafe { builtin_open(args.as_mut_ptr(), args.len()) };
 		assert!(!object.is_null());
 		let mut close_args = [object];
@@ -6237,7 +6208,8 @@ mod tests {
 		init_runtime();
 		let path = tmp_path("seek.txt");
 		std::fs::write(&path, b"abcdef").unwrap();
-		let mut args = [str_obj(&path), str_obj("r")];
+		// These native methods require a raw FileIO receiver.
+		let mut args = [str_obj(&path), str_obj("rb"), int_obj(0)];
 		let object = unsafe { builtin_open(args.as_mut_ptr(), args.len()) };
 		assert!(!object.is_null());
 		let mut seek_args = [object, int_obj(3)];

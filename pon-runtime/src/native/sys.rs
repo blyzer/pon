@@ -1740,15 +1740,7 @@ unsafe extern "C" fn sys_getfilesystemencoding(
 
 /// `sys.getfilesystemencodeerrors()`: `'surrogateescape'`.
 ///
-/// The CPython POSIX contract (PEP 383): `os.fsdecode` maps undecodable
-/// bytes to lone surrogates.  pon reports the same handler NAME — stdlib
-/// readers branch on it — but pon str cannot carry lone surrogates, so the
-/// builtin codec cores degrade a requested-but-unsupported
-/// `'surrogateescape'` into the strict-mode `UnicodeDecodeError` instead
-/// (documented divergence; see `native/codecs.rs::utf8_decode_core`).
-/// `test.support.os_helper:145-147` consumes exactly that shape: its
-/// `except UnicodeDecodeError` arm engages and `TESTFN_UNDECODABLE`
-/// honestly stays `None` (CPython would bind a surrogate-carrying name).
+/// POSIX filesystem codecs use PEP 383 to round-trip invalid bytes.
 unsafe extern "C" fn sys_getfilesystemencodeerrors(
 	argv: *mut *mut PyObject,
 	argc: usize,

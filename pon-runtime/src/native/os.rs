@@ -578,9 +578,7 @@ unsafe extern "C" fn os_fspath(argv: *mut *mut PyObject, argc: usize) -> *mut Py
 
 /// `os.fsencode(filename)`: `os.py`'s fs-codec pair, served natively.
 /// fspath coercion first (str/bytes pass, `__fspath__` defers), then str
-/// encodes with the filesystem encoding.  Divergence: pon's filesystem
-/// encoding is strict UTF-8 with no `surrogateescape` — pon str never
-/// carries lone surrogates, so the encode step itself is total.
+/// encodes as UTF-8 using surrogateescape.
 unsafe extern "C" fn os_fsencode(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
 	// SAFETY: Delegated coercion under the caller's own live argv contract.
 	let coerced = unsafe { os_fspath(argv, argc) };
@@ -591,8 +589,10 @@ unsafe extern "C" fn os_fsencode(argv: *mut *mut PyObject, argc: usize) -> *mut 
 	if !raw.is_null() && !crate::tag::is_small_int(raw) {
 		// SAFETY: Heap pointer with a live header after the tag checks.
 		if let Some(text) = unsafe { crate::types::type_::unicode_text(raw) } {
-			// SAFETY: Bytes allocation helper follows the NULL-sentinel contract.
-			return unsafe { crate::abi::str_::pon_const_bytes(text.as_ptr(), text.len()) };
+			let Ok(bytes) = super::codecs::encode_object(raw, text, "utf-8", "surrogateescape") else {
+				return std::ptr::null_mut();
+			};
+			return unsafe { crate::abi::str_::pon_const_bytes(bytes.as_ptr(), bytes.len()) };
 		}
 		// SAFETY: Live header per the checks above.
 		if crate::types::bytes_::is_bytes_type(unsafe { (*raw).ob_type }) {
@@ -603,8 +603,7 @@ unsafe extern "C" fn os_fsencode(argv: *mut *mut PyObject, argc: usize) -> *mut 
 }
 
 /// `os.fsdecode(filename)`: bytes decode with the filesystem encoding
-/// (strict UTF-8 — see [`os_fsencode`] for the surrogateescape divergence),
-/// str passes through.
+/// (UTF-8 with surrogateescape), str passes through.
 unsafe extern "C" fn os_fsdecode(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
 	// SAFETY: Delegated coercion under the caller's own live argv contract.
 	let coerced = unsafe { os_fspath(argv, argc) };
@@ -621,13 +620,7 @@ unsafe extern "C" fn os_fsdecode(argv: *mut *mut PyObject, argc: usize) -> *mut 
 		if crate::types::bytes_::is_bytes_type(unsafe { (*raw).ob_type }) {
 			// SAFETY: The type check proved PyBytes layout.
 			let payload = unsafe { (*raw.cast::<crate::types::bytes_::PyBytes>()).as_slice() };
-			return match super::codecs::utf8_decode_core(payload, "strict", true) {
-				Ok((text, _)) => {
-					// SAFETY: String allocation helper follows the NULL-sentinel contract.
-					unsafe { pon_const_str(text.as_ptr(), text.len()) }
-				},
-				Err(error) => error.raise(),
-			};
+			return super::codecs::decode_object(payload, "utf-8", "surrogateescape");
 		}
 	}
 	fs_codec_hook_type_error("fsdecode", raw)
@@ -765,7 +758,7 @@ unsafe extern "C" fn os_stat(argv: *mut *mut PyObject, argc: usize) -> *mut PyOb
 	if !(1..=3).contains(&args.len()) {
 		return crate::abi::return_null_with_error("os.stat expected one argument");
 	}
-	let path_text = match path_arg(args[0], "stat") {
+	let path_text = match path_bytes(args[0]) {
 		Ok(path) => path,
 		Err(error) => return error,
 	};
@@ -779,6 +772,7 @@ unsafe extern "C" fn os_stat(argv: *mut *mut PyObject, argc: usize) -> *mut PyOb
 		},
 		None => true,
 	};
+	let path_text = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&path_text);
 	let result = if follow_symlinks {
 		std::fs::metadata(&path_text)
 	} else {
@@ -787,7 +781,7 @@ unsafe extern "C" fn os_stat(argv: *mut *mut PyObject, argc: usize) -> *mut PyOb
 	match result {
 		Ok(metadata) => stat_result_object(&metadata),
 		Err(error) => {
-			raise_errno(error.raw_os_error().unwrap_or(libc::EIO), Some(path_text.as_str()))
+			raise_errno(error.raw_os_error().unwrap_or(libc::EIO), Some(&path_text.to_string_lossy()))
 		},
 	}
 }
@@ -3182,14 +3176,15 @@ fn call_walk_onerror(walk: &PyWalk, error: WalkIoError) -> Result<(), *mut PyObj
 /// `os.listdir(path='.')`: names in directory iteration order, excluding
 /// the synthetic `.` and `..` entries.
 unsafe extern "C" fn os_listdir(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	use std::os::unix::ffi::OsStrExt;
 	let args = unsafe { call_args(argv, argc) };
 	if args.len() > 1 {
 		return crate::abi::return_null_with_error("os.listdir expected at most one argument");
 	}
 	let path = if args.first().copied().is_none_or(is_none_value) {
-		".".to_owned()
+		b".".to_vec()
 	} else {
-		match path_arg(args[0], "listdir") {
+		match path_bytes(args[0]) {
 			Ok(path) => path,
 			Err(error) => return error,
 		}
@@ -3197,21 +3192,31 @@ unsafe extern "C" fn os_listdir(argv: *mut *mut PyObject, argc: usize) -> *mut P
 	if let Err(error) = c_path(&path) {
 		return error;
 	}
-	let entries = match std::fs::read_dir(&path) {
+	let entries = match std::fs::read_dir(std::ffi::OsStr::from_bytes(&path)) {
 		Ok(entries) => entries,
-		Err(error) => return raise_errno(error.raw_os_error().unwrap_or(libc::EIO), Some(&path)),
+		Err(error) => {
+			return raise_errno(
+				error.raw_os_error().unwrap_or(libc::EIO),
+				Some(&String::from_utf8_lossy(&path)),
+			);
+		},
 	};
 	let mut names = Vec::new();
 	for entry in entries {
 		let entry = match entry {
 			Ok(entry) => entry,
-			Err(error) => return raise_errno(error.raw_os_error().unwrap_or(libc::EIO), Some(&path)),
+			Err(error) => {
+				return raise_errno(
+					error.raw_os_error().unwrap_or(libc::EIO),
+					Some(&String::from_utf8_lossy(&path)),
+				);
+			},
 		};
-		let name = entry.file_name().to_string_lossy().into_owned();
+		let name = entry.file_name();
 		if name == "." || name == ".." {
 			continue;
 		}
-		let object = unsafe { pon_const_str(name.as_ptr(), name.len()) };
+		let object = super::codecs::decode_object(name.as_bytes(), "utf-8", "surrogateescape");
 		if object.is_null() {
 			return std::ptr::null_mut();
 		}
@@ -6554,47 +6559,42 @@ fn int_arg(object: *mut PyObject, what: &str) -> Result<i64, *mut PyObject> {
 	}
 }
 
-/// Path argument: str passes through, other objects defer to `__fspath__`
-/// (so `pathlib.Path` works).  Divergence: CPython also accepts `bytes`
-/// paths; pon's path surface is str-only and raises the fspath TypeError.
-fn path_arg(object: *mut PyObject, what: &str) -> Result<String, *mut PyObject> {
-	let raw = crate::tag::untag_arg(object);
-	if !raw.is_null() && !crate::tag::is_small_int(raw) {
-		// SAFETY: Heap pointer with a live header after the tag checks.
-		if let Some(text) = unsafe { crate::types::type_::unicode_text(raw) } {
-			return Ok(text.to_owned());
+/// Convert through the same PEP 383 codec used by os.fsencode, including
+/// the result of a PathLike hook. Keep the bytes until the POSIX call.
+pub(super) fn path_bytes(mut object: *mut PyObject) -> Result<Vec<u8>, *mut PyObject> {
+	let path = crate::tag::untag_arg(unsafe { os_fspath(&mut object, 1) });
+	if path.is_null() {
+		return Err(path);
+	}
+	if crate::tag::is_heap(path) {
+		if let Some(text) = unsafe { crate::types::type_::unicode_text(path) } {
+			if !text.contains(char::REPLACEMENT_CHARACTER) {
+				return Ok(text.as_bytes().to_vec());
+			}
+			return super::codecs::encode_object(path, text, "utf-8", "surrogateescape")
+				.map_err(|()| std::ptr::null_mut());
 		}
-		// SAFETY: Live header per the checks above.
-		let ty = unsafe { (*raw).ob_type.cast_mut() };
-		let hook = unsafe { crate::descr::lookup_in_type(ty, intern("__fspath__")) };
-		if !hook.is_null() {
-			let bound = unsafe { crate::descr::descriptor_get(hook, raw, ty) };
-			if bound.is_null() {
-				return Err(std::ptr::null_mut());
-			}
-			// SAFETY: Call helper follows the NULL-sentinel error contract.
-			let result = unsafe { crate::abi::pon_call(bound, std::ptr::null_mut(), 0) };
-			if result.is_null() {
-				return Err(std::ptr::null_mut());
-			}
-			let result = crate::tag::untag_arg(result);
-			if !result.is_null() && !crate::tag::is_small_int(result) {
-				// SAFETY: Boxed pointer per the checks above.
-				if let Some(text) = unsafe { crate::types::type_::unicode_text(result) } {
-					return Ok(text.to_owned());
-				}
-			}
+		if crate::types::bytes_::is_bytes_type(unsafe { (*path).ob_type }) {
+			// SAFETY: The type check establishes PyBytes layout.
+			return Ok(unsafe { (*path.cast::<crate::types::bytes_::PyBytes>()).as_slice() }.to_vec());
 		}
 	}
-	Err(crate::abi::exc::raise_kind_error_text(
-		ExceptionKind::TypeError,
-		&format!("{what}: path should be a str or an os.PathLike object"),
-	))
+	Err(fs_codec_hook_type_error("fspath", path))
+}
+
+/// String-only adapters must never operate on a different, lossy filename.
+fn path_arg(object: *mut PyObject, what: &str) -> Result<String, *mut PyObject> {
+	String::from_utf8(path_bytes(object)?).map_err(|_| {
+		crate::abi::exc::raise_kind_error_text(
+			ExceptionKind::UnicodeError,
+			&format!("{what}: non-UTF-8 paths are not supported by this operation"),
+		)
+	})
 }
 
 /// NUL-checked C path, matching CPython's embedded-NUL ValueError.
-fn c_path(path: &str) -> Result<std::ffi::CString, *mut PyObject> {
-	std::ffi::CString::new(path).map_err(|_| {
+fn c_path(path: impl AsRef<[u8]>) -> Result<std::ffi::CString, *mut PyObject> {
+	std::ffi::CString::new(path.as_ref()).map_err(|_| {
 		crate::abi::exc::raise_kind_error_text(ExceptionKind::ValueError, "embedded null byte")
 	})
 }
@@ -6743,7 +6743,7 @@ unsafe extern "C" fn os_open(argv: *mut *mut PyObject, argc: usize) -> *mut PyOb
 		let message = "os.open expected 2 to 3 arguments (path, flags, mode=0o777)";
 		return crate::abi::return_null_with_error(message);
 	}
-	let path = match path_arg(args[0], "open") {
+	let path = match path_bytes(args[0]) {
 		Ok(path) => path,
 		Err(error) => return error,
 	};
@@ -6767,7 +6767,7 @@ unsafe extern "C" fn os_open(argv: *mut *mut PyObject, argc: usize) -> *mut PyOb
 	// default-promoted c_uint width `open(2)` expects.
 	let fd = unsafe { libc::open(c_path.as_ptr(), flags as libc::c_int, mode as libc::c_uint) };
 	if fd < 0 {
-		return raise_errno(last_errno(), Some(&path));
+		return raise_errno(last_errno(), Some(&String::from_utf8_lossy(&path)));
 	}
 	// SAFETY: Integer boxing helper follows the NULL-sentinel error contract.
 	unsafe { crate::abi::pon_const_int(i64::from(fd)) }
@@ -7074,7 +7074,7 @@ unsafe extern "C" fn os_unlink(argv: *mut *mut PyObject, argc: usize) -> *mut Py
 	if args.len() != 1 {
 		return crate::abi::return_null_with_error("os.unlink expected one argument");
 	}
-	let path = match path_arg(args[0], "unlink") {
+	let path = match path_bytes(args[0]) {
 		Ok(path) => path,
 		Err(error) => return error,
 	};
@@ -7084,7 +7084,7 @@ unsafe extern "C" fn os_unlink(argv: *mut *mut PyObject, argc: usize) -> *mut Py
 	};
 	// SAFETY: `c_path` is NUL-terminated.
 	if unsafe { libc::unlink(c_path.as_ptr()) } < 0 {
-		return raise_errno(last_errno(), Some(&path));
+		return raise_errno(last_errno(), Some(&String::from_utf8_lossy(&path)));
 	}
 	// SAFETY: Singleton accessor.
 	unsafe { crate::abi::pon_none() }

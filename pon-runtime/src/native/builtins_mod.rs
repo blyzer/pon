@@ -1374,6 +1374,7 @@ pub unsafe extern "C" fn builtin_str(argv: *mut *mut PyObject, argc: usize) -> *
 	};
 	match args.len() {
 		0 => alloc_str(""),
+		1 if crate::abi::surrogate::raw(args[0]).is_some() => args[0],
 		1 => match try_str_text(args[0]) {
 			Ok(text) => alloc_str(&text),
 			Err(()) => ptr::null_mut(),
@@ -2429,7 +2430,10 @@ pub(crate) fn repr_text_no_dispatch(object: *mut PyObject) -> Result<String, ()>
 		return unsafe { exception_repr_text(object) };
 	}
 	if let Some(text) = object_to_string(object) {
-		return Ok(crate::types::str_::repr(&text));
+		return Ok(crate::types::str_::repr_with_bytes(
+			&text,
+			crate::abi::surrogate::raw(object).as_deref(),
+		));
 	}
 	if is_none(object) {
 		return Ok("None".to_owned());
