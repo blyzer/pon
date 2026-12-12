@@ -7,7 +7,7 @@ on:
 
 jobs:
   fast-gate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install AOT link dependencies
@@ -25,7 +25,7 @@ jobs:
         run: cargo run -p pon-conformance -- --suite fuzz --seed 42 --count 50 --jobs 4
 
   cpython-full-floor:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install AOT link dependencies
