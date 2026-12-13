@@ -3121,9 +3121,7 @@ fn str_maketrans_method(args: &[*mut PyObject]) -> *mut PyObject {
 /// CPython defers value checking to `str.translate`, and the dict leg of
 /// [`expect_translate_table`] applies the same deferred contract.  Both this
 /// form and the two/three-argument form return a REAL dict exactly like
-/// CPython.  Error messages reproduce the
-/// CPython 3.14.6 oracle byte-for-byte, historical typos included
-/// ("mustbe", "translatetable").  Consumed at import by `_pyrepl.utils`
+/// CPython.  Consumed at import by `_pyrepl.utils`
 /// (`ZERO_WIDTH_TRANS = str.maketrans({"\x01": "", "\x02": ""})`) on the
 /// `doctest -> pdb` chain.
 fn str_maketrans_dict_form(mapping: *mut PyObject) -> *mut PyObject {
@@ -3151,12 +3149,12 @@ fn str_maketrans_dict_form(mapping: *mut PyObject) -> *mut PyObject {
 					}
 					key
 				},
-				_ => return raise_value_error("string keys in translatetable must be of length 1"),
+				_ => return raise_value_error("string keys in translate table must be of length 1"),
 			}
 		} else if str_long_value(entry.key).is_ok() {
 			entry.key
 		} else {
-			return raise_type_error("keys in translate table mustbe strings or integers");
+			return raise_type_error("keys in translate table must be strings or integers");
 		};
 		flat.push(key);
 		flat.push(entry.value);

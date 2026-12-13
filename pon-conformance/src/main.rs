@@ -259,6 +259,9 @@ fn run_cli() -> Result<()> {
 				jobs:    cli.jobs.unwrap_or_else(default_jobs),
 			};
 			let floor = ratchet::Floor::read_or_default_at(&root, ratchet::FULL_FLOOR_FILE)?;
+			if cli.check_floor && (floor.min_pass_count == 0 || floor.passing_modules.is_empty()) {
+				bail!("missing or empty cpython-full baseline");
+			}
 			let mut scoreboard = full::run_full_suite(&root, &opts)?;
 			println!("{}", scoreboard.to_json());
 			full::retain_floor_evidence(&mut scoreboard);
@@ -267,9 +270,6 @@ fn run_cli() -> Result<()> {
 				eprint!("{}", ratchet::diff_floor(&floor, &scoreboard));
 			}
 
-			if cli.check_floor && (floor.min_pass_count == 0 || floor.passing_modules.is_empty()) {
-				bail!("missing or empty cpython-full baseline");
-			}
 			if cli.check_floor || cli.update_floor {
 				let report = ratchet::check_floor(&floor, &scoreboard);
 				if !report.is_ok() {

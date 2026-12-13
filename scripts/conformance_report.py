@@ -52,6 +52,12 @@ def report(data):
     counts = Counter(row["status"] for row in rows)
     if counts != Counter(data["summary"]) or len({r["module"] for r in rows}) != len(rows):
         raise ValueError("inconsistent scoreboard")
+    groups = {}
+    for row in rows:
+        if row["status"] in ("fail", "unsupported"):
+            groups.setdefault(category(row), []).append(row)
+    if len(rows) == counts["excluded"] + len(groups.get("Reference interpreter", [])):
+        raise ValueError("no modules reached Pon")
     print("## CPython 3.14.0 differential results\n")
     print(" · ".join(f"{n} {key}" for key, n in data["summary"].items()))
     empty = [r["module"] for r in rows if r.get("detail") == "matched without any successful tests"]
@@ -60,10 +66,6 @@ def report(data):
     print("\n### Triage by frequency\n")
     print("Areas are inferred from diagnostics and module names. They are investigation leads.\n")
     print("| Area | Modules | Example |\n|---|---:|---|")
-    groups = {}
-    for row in rows:
-        if row["status"] in ("fail", "unsupported"):
-            groups.setdefault(category(row), []).append(row)
     for area, group in sorted(groups.items(), key=lambda item: (-len(item[1]), item[0])):
         print(f"| {area} | {len(group)} | `{group[0]['module']}` |")
     signatures = Counter(
@@ -78,8 +80,7 @@ def report(data):
         print("| Innermost module | Exception | Modules affected |\n|---|---|---:|")
         for (name, error), count in signatures.most_common(10):
             print(f"| `{name}` | `{error}` | {count} |")
-    if len(rows) == counts["excluded"] + len(groups.get("Reference interpreter", [])):
-        raise ValueError("no modules reached Pon")
+
 
 
 if __name__ == "__main__":

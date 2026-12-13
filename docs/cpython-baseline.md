@@ -33,3 +33,7 @@ cargo run --locked -p pon-conformance -- --suite cpython-full --modules test_boo
 ```
 
 CI saves the JSON even on a floor regression. Inspect the raw diagnostic for each group before assigning a cause. To raise the floor, repeat the full run with `--update-floor` in place of `--check-floor`, review the diff and retain only repeatable matches. Floor operations require an unfiltered, unsharded run.
+
+An update fails if any protected module regresses. Investigate regressions before updating. An intentional change to coverage requires a separately reviewed edit to the floor and ledger.
+
+On Linux, install the wide-character panel and curses development libraries (Ubuntu packages them in `libncurses-dev`). ELF links `panelw` and `ncursesw` to match the runtime's wide-character calls. On macOS the system `panel` and `ncurses` libraries expose those symbols. CI uses two full-suite workers to limit concurrent memory pressure.
