@@ -28,6 +28,7 @@ struct Cli {
 	diff_floor:        bool,
 	modules:           Vec<String>,
 	timeout:           Option<u64>,
+	merge_shards:      Option<PathBuf>,
 	shard:             Option<(u32, u32)>,
 	jobs:              Option<usize>,
 	seed:              Option<u64>,
@@ -67,6 +68,18 @@ fn run_cli() -> Result<()> {
 	let cli = parse_cli(env::args().skip(1))?;
 	let root = suite::workspace_root();
 
+	if cli.merge_shards.is_some()
+		&& (cli.suite != SuiteName::CpythonFull
+			|| !cli.check_floor
+			|| cli.update_floor
+			|| cli.jobs.is_some()
+			|| cli.timeout.is_some()
+			|| cli.bench
+			|| cli.bench_python
+			|| cli.bench_python_sync)
+	{
+		bail!("--merge-shards requires cpython-full --check-floor without execution or update flags");
+	}
 	// Pinned validation (J0.7 §2): the full-suite flags are CLI errors with
 	// most other suites; floor ops on partial full/parity runs are CLI errors.
 	if matches!(cli.suite, SuiteName::CpythonFull | SuiteName::AotParity)
@@ -262,7 +275,10 @@ fn run_cli() -> Result<()> {
 			if cli.check_floor && (floor.min_pass_count == 0 || floor.passing_modules.is_empty()) {
 				bail!("missing or empty cpython-full baseline");
 			}
-			let mut scoreboard = full::run_full_suite(&root, &opts)?;
+			let mut scoreboard = match &cli.merge_shards {
+				Some(dir) => full::merge_shards(&root, dir)?,
+				None => full::run_full_suite(&root, &opts)?,
+			};
 			println!("{}", scoreboard.to_json());
 			full::retain_floor_evidence(&mut scoreboard);
 
@@ -330,6 +346,7 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<Cli> {
 	let mut modules = Vec::new();
 	let mut timeout = None;
 	let mut shard = None;
+	let mut merge_shards = None;
 	let mut jobs = None;
 	let mut seed = None;
 	let mut count = None;
@@ -364,6 +381,7 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<Cli> {
 				}
 				timeout = Some(secs);
 			},
+			"--merge-shards" => merge_shards = Some(PathBuf::from(args.next().ok_or_else(usage)?)),
 			"--shard" => {
 				let value = args.next().ok_or_else(usage)?;
 				shard = Some(parse_shard(&value)?);
@@ -423,6 +441,7 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<Cli> {
 		bench_python_sync,
 		modules,
 		timeout,
+		merge_shards,
 		shard,
 		jobs,
 		seed,
@@ -461,7 +480,7 @@ fn usage() -> anyhow::Error {
 		"usage: pon-conformance [--bench|--bench-python|--bench-python-sync] [--mode jit|aot] \
 		 [--suite slice|cpython|cpython-aot-subset|aot-parity|cpython-full|ft-stress|fuzz] \
 		 [--check-floor] [--update-floor] [--diff-floor] [--modules <selectors...>] [--timeout \
-		 <secs>] [--shard <i>/<N>] [--jobs <J>] [--seed N] [--count K]"
+		 <secs>] [--shard <i>/<N>] [--merge-shards <dir>] [--jobs <J>] [--seed N] [--count K]"
 	)
 }
 

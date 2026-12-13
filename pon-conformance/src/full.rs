@@ -301,6 +301,37 @@ fn select_units(units: &[Unit], selectors: &[String]) -> Result<Vec<Unit>> {
 		.collect())
 }
 
+/// Rebuild the summary from individual records. A partial run must never
+/// satisfy the floor, even if it includes every protected module.
+pub fn merge_shards(root: &Path, dir: &Path) -> Result<Scoreboard> {
+	let units = discover_units(&root.join(suite::CPYTHON_VENDOR_DIR).join("Lib/test"))?;
+	check_ledger_staleness(&ledger::load_ledger(root)?, &units)?;
+	let mut merged = Scoreboard::new("cpython-full", Some(suite::cpython_revision(root)));
+	for entry in fs::read_dir(dir)? {
+		let path = entry?.path();
+		let part: Scoreboard = serde_json::from_reader(fs::File::open(&path)?)
+			.with_context(|| format!("invalid scoreboard {}", path.display()))?;
+		if part.suite != merged.suite || part.cpython_tag != merged.cpython_tag {
+			bail!("unexpected suite or CPython revision in {}", path.display());
+		}
+		merged.records.extend(part.records);
+	}
+	merged.records.sort_by(|a, b| a.module.cmp(&b.module));
+	if merged
+		.records
+		.iter()
+		.map(|r| &r.module)
+		.ne(units.iter().map(|u| &u.dotted))
+	{
+		bail!(
+			"shard records must cover every discovered module exactly once (expected {}, received {})",
+			units.len(),
+			merged.records.len()
+		);
+	}
+	Ok(merged)
+}
+
 /// Unit at index `k` belongs to shard `i` iff `k % N == i` (§4.4).
 fn shard_units(units: Vec<Unit>, index: u32, count: u32) -> Vec<Unit> {
 	units
@@ -832,6 +863,36 @@ fn first_unsupported_line(stderr: &[u8]) -> String {
 mod tests {
 	use super::*;
 	use crate::ledger::{DivergenceEntry, DivergenceReason};
+
+	#[test]
+	fn merged_shards_require_exact_coverage_and_revision() {
+		let root = suite::workspace_root();
+		let units = discover_units(&root.join(suite::CPYTHON_VENDOR_DIR).join("Lib/test")).unwrap();
+		let dir = env::temp_dir().join(format!("pon-shards-test-{}", std::process::id()));
+		fs::create_dir(&dir).unwrap();
+		let mut parts =
+			[0, 1].map(|_| Scoreboard::new("cpython-full", Some(suite::cpython_revision(&root))));
+		for (i, unit) in units.iter().enumerate() {
+			parts[i % 2].push(unit.dotted.clone(), Status::Pass, None);
+		}
+		let write = |index: usize, part: &Scoreboard| {
+			fs::write(dir.join(format!("{index}.json")), part.to_json()).unwrap()
+		};
+		write(0, &parts[0]);
+		assert!(merge_shards(&root, &dir).is_err());
+		write(1, &parts[1]);
+		assert_eq!(merge_shards(&root, &dir).unwrap().pass_count(), units.len());
+		let mut wrong = parts[1].clone();
+		wrong.records[0]
+			.module
+			.clone_from(&parts[0].records[0].module);
+		write(1, &wrong);
+		assert!(merge_shards(&root, &dir).is_err());
+		parts[1].cpython_tag = None;
+		write(1, &parts[1]);
+		assert!(merge_shards(&root, &dir).is_err());
+		fs::remove_dir_all(dir).unwrap();
+	}
 
 	#[test]
 	fn malformed_block_retains_final_exception() {
