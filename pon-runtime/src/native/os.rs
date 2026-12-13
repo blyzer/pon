@@ -1393,7 +1393,6 @@ const PATHCONF_NAMES: &[(&str, i32)] = &[
 
 // sysconf selectors are platform-specific. Keep lookup and the public
 // sysconf_names dictionary backed by the same native constants.
-#[cfg(target_os = "linux")]
 const SYSCONF_NAMES: &[(&str, i32)] = &[
 	("SC_2_CHAR_TERM", libc::_SC_2_CHAR_TERM),
 	("SC_2_C_BIND", libc::_SC_2_C_BIND),
@@ -1406,10 +1405,12 @@ const SYSCONF_NAMES: &[(&str, i32)] = &[
 	("SC_2_VERSION", libc::_SC_2_VERSION),
 	("SC_AIO_LISTIO_MAX", libc::_SC_AIO_LISTIO_MAX),
 	("SC_AIO_MAX", libc::_SC_AIO_MAX),
+	#[cfg(not(target_os = "netbsd"))]
 	("SC_AIO_PRIO_DELTA_MAX", libc::_SC_AIO_PRIO_DELTA_MAX),
 	("SC_ARG_MAX", libc::_SC_ARG_MAX),
 	("SC_ASYNCHRONOUS_IO", libc::_SC_ASYNCHRONOUS_IO),
 	("SC_ATEXIT_MAX", libc::_SC_ATEXIT_MAX),
+	#[cfg(target_os = "linux")]
 	("SC_AVPHYS_PAGES", libc::_SC_AVPHYS_PAGES),
 	("SC_BC_BASE_MAX", libc::_SC_BC_BASE_MAX),
 	("SC_BC_DIM_MAX", libc::_SC_BC_DIM_MAX),
@@ -1437,22 +1438,35 @@ const SYSCONF_NAMES: &[(&str, i32)] = &[
 	("SC_NGROUPS_MAX", libc::_SC_NGROUPS_MAX),
 	("SC_NPROCESSORS_CONF", libc::_SC_NPROCESSORS_CONF),
 	("SC_NPROCESSORS_ONLN", libc::_SC_NPROCESSORS_ONLN),
+	#[cfg(target_os = "linux")]
 	("SC_NZERO", libc::_SC_NZERO),
 	("SC_OPEN_MAX", libc::_SC_OPEN_MAX),
 	("SC_PAGESIZE", libc::_SC_PAGESIZE),
 	("SC_PAGE_SIZE", libc::_SC_PAGE_SIZE),
+	#[cfg(any(
+		target_os = "linux",
+		target_vendor = "apple",
+		target_os = "android",
+		target_os = "solaris",
+		target_os = "illumos"
+	))]
 	("SC_PASS_MAX", libc::_SC_PASS_MAX),
 	("SC_PHYS_PAGES", libc::_SC_PHYS_PAGES),
+	#[cfg(not(target_os = "netbsd"))]
 	("SC_PRIORITIZED_IO", libc::_SC_PRIORITIZED_IO),
 	("SC_PRIORITY_SCHEDULING", libc::_SC_PRIORITY_SCHEDULING),
+	#[cfg(not(target_os = "netbsd"))]
 	("SC_REALTIME_SIGNALS", libc::_SC_REALTIME_SIGNALS),
 	("SC_RE_DUP_MAX", libc::_SC_RE_DUP_MAX),
+	#[cfg(not(target_os = "netbsd"))]
 	("SC_RTSIG_MAX", libc::_SC_RTSIG_MAX),
 	("SC_SAVED_IDS", libc::_SC_SAVED_IDS),
 	("SC_SEMAPHORES", libc::_SC_SEMAPHORES),
 	("SC_SEM_NSEMS_MAX", libc::_SC_SEM_NSEMS_MAX),
+	#[cfg(not(target_os = "netbsd"))]
 	("SC_SEM_VALUE_MAX", libc::_SC_SEM_VALUE_MAX),
 	("SC_SHARED_MEMORY_OBJECTS", libc::_SC_SHARED_MEMORY_OBJECTS),
+	#[cfg(not(target_os = "netbsd"))]
 	("SC_SIGQUEUE_MAX", libc::_SC_SIGQUEUE_MAX),
 	("SC_STREAM_MAX", libc::_SC_STREAM_MAX),
 	("SC_SYNCHRONIZED_IO", libc::_SC_SYNCHRONIZED_IO),
@@ -1472,196 +1486,143 @@ const SYSCONF_NAMES: &[(&str, i32)] = &[
 	("SC_TIMER_MAX", libc::_SC_TIMER_MAX),
 	("SC_TTY_NAME_MAX", libc::_SC_TTY_NAME_MAX),
 	("SC_TZNAME_MAX", libc::_SC_TZNAME_MAX),
+	#[cfg(target_os = "linux")]
 	("SC_UIO_MAXIOV", libc::_SC_UIO_MAXIOV),
 	("SC_VERSION", libc::_SC_VERSION),
+	#[cfg(any(
+		target_os = "linux",
+		target_vendor = "apple",
+		target_os = "android",
+		target_os = "solaris",
+		target_os = "illumos"
+	))]
 	("SC_XBS5_ILP32_OFF32", libc::_SC_XBS5_ILP32_OFF32),
+	#[cfg(any(
+		target_os = "linux",
+		target_vendor = "apple",
+		target_os = "android",
+		target_os = "solaris",
+		target_os = "illumos"
+	))]
 	("SC_XBS5_ILP32_OFFBIG", libc::_SC_XBS5_ILP32_OFFBIG),
+	#[cfg(any(
+		target_os = "linux",
+		target_vendor = "apple",
+		target_os = "android",
+		target_os = "solaris",
+		target_os = "illumos"
+	))]
 	("SC_XBS5_LP64_OFF64", libc::_SC_XBS5_LP64_OFF64),
+	#[cfg(any(
+		target_os = "linux",
+		target_vendor = "apple",
+		target_os = "android",
+		target_os = "solaris",
+		target_os = "illumos"
+	))]
 	("SC_XBS5_LPBIG_OFFBIG", libc::_SC_XBS5_LPBIG_OFFBIG),
+	#[cfg(not(target_os = "netbsd"))]
 	("SC_XOPEN_CRYPT", libc::_SC_XOPEN_CRYPT),
+	#[cfg(not(target_os = "netbsd"))]
 	("SC_XOPEN_ENH_I18N", libc::_SC_XOPEN_ENH_I18N),
+	#[cfg(not(target_os = "netbsd"))]
 	("SC_XOPEN_LEGACY", libc::_SC_XOPEN_LEGACY),
+	#[cfg(not(target_os = "netbsd"))]
 	("SC_XOPEN_REALTIME", libc::_SC_XOPEN_REALTIME),
+	#[cfg(not(target_os = "netbsd"))]
 	("SC_XOPEN_REALTIME_THREADS", libc::_SC_XOPEN_REALTIME_THREADS),
+	#[cfg(not(target_os = "netbsd"))]
 	("SC_XOPEN_SHM", libc::_SC_XOPEN_SHM),
+	#[cfg(not(target_os = "netbsd"))]
 	("SC_XOPEN_UNIX", libc::_SC_XOPEN_UNIX),
+	#[cfg(not(target_os = "netbsd"))]
 	("SC_XOPEN_VERSION", libc::_SC_XOPEN_VERSION),
+	#[cfg(not(any(target_os = "netbsd", target_os = "openbsd")))]
 	("SC_XOPEN_XCU_VERSION", libc::_SC_XOPEN_XCU_VERSION),
+	#[cfg(target_os = "linux")]
 	("SC_XOPEN_XPG2", libc::_SC_XOPEN_XPG2),
+	#[cfg(target_os = "linux")]
 	("SC_XOPEN_XPG3", libc::_SC_XOPEN_XPG3),
+	#[cfg(target_os = "linux")]
 	("SC_XOPEN_XPG4", libc::_SC_XOPEN_XPG4),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_2_C_VERSION", libc::_SC_2_C_VERSION),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_CHARCLASS_NAME_MAX", libc::_SC_CHARCLASS_NAME_MAX),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_CHAR_BIT", libc::_SC_CHAR_BIT),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_CHAR_MAX", libc::_SC_CHAR_MAX),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_CHAR_MIN", libc::_SC_CHAR_MIN),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_EQUIV_CLASS_MAX", libc::_SC_EQUIV_CLASS_MAX),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_INT_MAX", libc::_SC_INT_MAX),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_INT_MIN", libc::_SC_INT_MIN),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_LONG_BIT", libc::_SC_LONG_BIT),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_MB_LEN_MAX", libc::_SC_MB_LEN_MAX),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_NL_ARGMAX", libc::_SC_NL_ARGMAX),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_NL_LANGMAX", libc::_SC_NL_LANGMAX),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_NL_MSGMAX", libc::_SC_NL_MSGMAX),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_NL_NMAX", libc::_SC_NL_NMAX),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_NL_SETMAX", libc::_SC_NL_SETMAX),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_NL_TEXTMAX", libc::_SC_NL_TEXTMAX),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_PII", libc::_SC_PII),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_PII_INTERNET", libc::_SC_PII_INTERNET),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_PII_INTERNET_DGRAM", libc::_SC_PII_INTERNET_DGRAM),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_PII_INTERNET_STREAM", libc::_SC_PII_INTERNET_STREAM),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_PII_OSI", libc::_SC_PII_OSI),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_PII_OSI_CLTS", libc::_SC_PII_OSI_CLTS),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_PII_OSI_COTS", libc::_SC_PII_OSI_COTS),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_PII_OSI_M", libc::_SC_PII_OSI_M),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_PII_SOCKET", libc::_SC_PII_SOCKET),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_PII_XTI", libc::_SC_PII_XTI),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_POLL", libc::_SC_POLL),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_SCHAR_MAX", libc::_SC_SCHAR_MAX),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_SCHAR_MIN", libc::_SC_SCHAR_MIN),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_SELECT", libc::_SC_SELECT),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_SHRT_MAX", libc::_SC_SHRT_MAX),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_SHRT_MIN", libc::_SC_SHRT_MIN),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_SSIZE_MAX", libc::_SC_SSIZE_MAX),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_T_IOV_MAX", libc::_SC_T_IOV_MAX),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_UCHAR_MAX", libc::_SC_UCHAR_MAX),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_UINT_MAX", libc::_SC_UINT_MAX),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_ULONG_MAX", libc::_SC_ULONG_MAX),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_USHRT_MAX", libc::_SC_USHRT_MAX),
-	#[cfg(target_env = "gnu")]
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
 	("SC_WORD_BIT", libc::_SC_WORD_BIT),
-];
-
-// Legacy Darwin selectors. Audit these against the target SDK before adding other hosts.
-#[cfg(not(target_os = "linux"))]
-const SYSCONF_NAMES: &[(&str, i32)] = &[
-	("SC_2_CHAR_TERM", 20),
-	("SC_2_C_BIND", 18),
-	("SC_2_C_DEV", 19),
-	("SC_2_FORT_DEV", 21),
-	("SC_2_FORT_RUN", 22),
-	("SC_2_LOCALEDEF", 23),
-	("SC_2_SW_DEV", 24),
-	("SC_2_UPE", 25),
-	("SC_2_VERSION", 17),
-	("SC_AIO_LISTIO_MAX", 42),
-	("SC_AIO_MAX", 43),
-	("SC_AIO_PRIO_DELTA_MAX", 44),
-	("SC_ARG_MAX", 1),
-	("SC_ASYNCHRONOUS_IO", 28),
-	("SC_ATEXIT_MAX", 107),
-	("SC_BC_BASE_MAX", 9),
-	("SC_BC_DIM_MAX", 10),
-	("SC_BC_SCALE_MAX", 11),
-	("SC_BC_STRING_MAX", 12),
-	("SC_CHILD_MAX", 2),
-	("SC_CLK_TCK", 3),
-	("SC_COLL_WEIGHTS_MAX", 13),
-	("SC_DELAYTIMER_MAX", 45),
-	("SC_EXPR_NEST_MAX", 14),
-	("SC_FSYNC", 38),
-	("SC_GETGR_R_SIZE_MAX", 70),
-	("SC_GETPW_R_SIZE_MAX", 71),
-	("SC_IOV_MAX", 56),
-	("SC_JOB_CONTROL", 6),
-	("SC_LINE_MAX", 15),
-	("SC_LOGIN_NAME_MAX", 73),
-	("SC_MAPPED_FILES", 47),
-	("SC_MEMLOCK", 30),
-	("SC_MEMLOCK_RANGE", 31),
-	("SC_MEMORY_PROTECTION", 32),
-	("SC_MESSAGE_PASSING", 33),
-	("SC_MQ_OPEN_MAX", 46),
-	("SC_MQ_PRIO_MAX", 75),
-	("SC_NGROUPS_MAX", 4),
-	("SC_NPROCESSORS_CONF", 57),
-	("SC_NPROCESSORS_ONLN", 58),
-	("SC_OPEN_MAX", 5),
-	("SC_PAGESIZE", 29),
-	("SC_PAGE_SIZE", 29),
-	("SC_PASS_MAX", 131),
-	("SC_PHYS_PAGES", 200),
-	("SC_PRIORITIZED_IO", 34),
-	("SC_PRIORITY_SCHEDULING", 35),
-	("SC_REALTIME_SIGNALS", 36),
-	("SC_RE_DUP_MAX", 16),
-	("SC_RTSIG_MAX", 48),
-	("SC_SAVED_IDS", 7),
-	("SC_SEMAPHORES", 37),
-	("SC_SEM_NSEMS_MAX", 49),
-	("SC_SEM_VALUE_MAX", 50),
-	("SC_SHARED_MEMORY_OBJECTS", 39),
-	("SC_SIGQUEUE_MAX", 51),
-	("SC_STREAM_MAX", 26),
-	("SC_SYNCHRONIZED_IO", 40),
-	("SC_THREADS", 96),
-	("SC_THREAD_ATTR_STACKADDR", 82),
-	("SC_THREAD_ATTR_STACKSIZE", 83),
-	("SC_THREAD_DESTRUCTOR_ITERATIONS", 85),
-	("SC_THREAD_KEYS_MAX", 86),
-	("SC_THREAD_PRIORITY_SCHEDULING", 89),
-	("SC_THREAD_PRIO_INHERIT", 87),
-	("SC_THREAD_PRIO_PROTECT", 88),
-	("SC_THREAD_PROCESS_SHARED", 90),
-	("SC_THREAD_SAFE_FUNCTIONS", 91),
-	("SC_THREAD_STACK_MIN", 93),
-	("SC_THREAD_THREADS_MAX", 94),
-	("SC_TIMERS", 41),
-	("SC_TIMER_MAX", 52),
-	("SC_TTY_NAME_MAX", 101),
-	("SC_TZNAME_MAX", 27),
-	("SC_VERSION", 8),
-	("SC_XBS5_ILP32_OFF32", 122),
-	("SC_XBS5_ILP32_OFFBIG", 123),
-	("SC_XBS5_LP64_OFF64", 124),
-	("SC_XBS5_LPBIG_OFFBIG", 125),
-	("SC_XOPEN_CRYPT", 108),
-	("SC_XOPEN_ENH_I18N", 109),
-	("SC_XOPEN_LEGACY", 110),
-	("SC_XOPEN_REALTIME", 111),
-	("SC_XOPEN_REALTIME_THREADS", 112),
-	("SC_XOPEN_SHM", 113),
-	("SC_XOPEN_UNIX", 115),
-	("SC_XOPEN_VERSION", 116),
-	("SC_XOPEN_XCU_VERSION", 121),
 ];
 
 /// `lseek(2)` whence constants served by the C `posix` module on the host

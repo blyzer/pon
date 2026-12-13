@@ -35,7 +35,7 @@ fn run_executes_hello_fixture() {
 	assert_eq!(output.stderr.as_slice(), b"");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn run_sysconf_accepts_native_names_and_checked_integers() {
 	let fixture_dir = TempDir::new("pon-run-sysconf");
@@ -65,8 +65,10 @@ try:
         value = os.pathconf(".", name)
         assert value == os.fpathconf(fd, name)
         assert value == os.pathconf(fd, os.pathconf_names[name])
-    assert os.pathconf_names["PC_NAME_MAX"] == 3
-    assert os.pathconf_names["PC_PATH_MAX"] == 4
+    import sys
+    if sys.platform == "linux":
+        assert os.pathconf_names["PC_NAME_MAX"] == 3
+        assert os.pathconf_names["PC_PATH_MAX"] == 4
     try:
         os.fpathconf(fd, "PC_UNKNOWN")
     except ValueError:
