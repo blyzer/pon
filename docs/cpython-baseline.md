@@ -46,4 +46,17 @@ PON_FULL_LIMIT_MEMORY=1 PON_FULL_DIAGNOSTICS=1 \
   --shard 1/4 --jobs 2 > shard-1.json
 ```
 
-CI allows 150 minutes per shard. The memory setting caps virtual address space at 4 GiB per process on 64-bit Linux. The full suite limits captured stdout and stderr to 16 MiB each per child. Diagnostics on stderr identify the module and interpreter and report elapsed time and sampled peak resident memory from Linux procfs. Samples can miss short peaks and exclude descendants.
+CI allows 150 minutes per shard. The memory setting caps virtual address space at 4 GiB per process on 64-bit Linux. The full suite limits captured stdout and stderr to 16 MiB each per child. Diagnostics on stderr identify the module and interpreter and report elapsed time and sampled peak resident memory (`VmHWM`) and virtual address space (`VmPeak`) from Linux procfs. Samples can miss short peaks and exclude descendants.
+
+### Shard 1 memory observations
+
+[Shard 1 at `52c6c2e`](https://github.com/blyzer/pon/actions/runs/49105576161/job/151053298483) passed the aggregate floor with the other three shards. Review these Pon outcomes before raising the floor.
+
+| Module | Sampled peak RSS (KiB) | Outcome |
+|---|---:|---|
+| `test.test_zlib` | 1,910,788 | No exit code |
+| `test.test_queue` | 1,856,744 | Timed out after 120 seconds |
+| `test.test_http_cookies` | 1,804,184 | No exit code |
+| `test.test_pickle` | 1,666,432 | No exit code |
+
+That run recorded RSS alone. It cannot establish whether any process reached the address-space limit or why the earlier runner disconnected. Compare future peak virtual memory readings with the 4,194,304 KiB limit. A failed allocation can leave the recorded peak below the limit.

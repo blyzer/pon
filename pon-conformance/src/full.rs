@@ -530,14 +530,14 @@ fn run_side(
 	}
 	let start = Instant::now();
 	eprintln!("starting {module} {side}");
-	let mut peak = 0;
-	let mut next_report = 512 * 1024;
+	let mut rss = None;
+	let mut virtual_mem = None;
 	let result = run_monitored(cmd, timeout, OUTPUT_LIMIT, |pid| {
-		if let Some(kib) = peak_rss_kib(pid) {
-			peak = peak.max(kib);
-			if peak >= next_report {
-				eprintln!("{module} {side} peak RSS {peak} KiB");
-				next_report = peak + 512 * 1024;
+		if let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) {
+			let report_rss = update_peak(&mut rss, &status, "VmHWM:");
+			let report_virtual = update_peak(&mut virtual_mem, &status, "VmPeak:");
+			if report_rss || report_virtual {
+				eprintln!("{module} {side} {}", memory_summary(rss, virtual_mem));
 			}
 		}
 	});
@@ -547,22 +547,35 @@ fn run_side(
 		Err(err) => err.to_string(),
 	};
 	eprintln!(
-		"finished {module} {side} in {:?}, {status}, sampled peak RSS {peak} KiB",
-		start.elapsed()
+		"finished {module} {side} in {:?}, {status}, {}",
+		start.elapsed(),
+		memory_summary(rss, virtual_mem)
 	);
 	result
 }
 
-fn peak_rss_kib(pid: u32) -> Option<u64> {
-	let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-	status.lines().find_map(|line| {
+// Report each new 512 MiB band even if the child exits before the final sample.
+fn update_peak(peak: &mut Option<u64>, status: &str, field: &str) -> bool {
+	let Some(kib) = status.lines().find_map(|line| {
 		line
-			.strip_prefix("VmHWM:")?
+			.strip_prefix(field)?
 			.split_whitespace()
 			.next()?
-			.parse()
+			.parse::<u64>()
 			.ok()
-	})
+	}) else {
+		return false;
+	};
+	const BAND: u64 = 512 * 1024;
+	let previous = peak.unwrap_or_default();
+	*peak = Some(previous.max(kib));
+	kib / BAND > previous / BAND
+}
+
+fn memory_summary(rss: Option<u64>, virtual_mem: Option<u64>) -> String {
+	let show =
+		|value: Option<u64>| value.map_or_else(|| "unavailable".to_owned(), |n| format!("{n} KiB"));
+	format!("sampled peak RSS {}, peak virtual memory {}", show(rss), show(virtual_mem))
 }
 
 pub(crate) fn run_with_timeout(
@@ -962,6 +975,18 @@ fn first_unsupported_line(stderr: &[u8]) -> String {
 mod tests {
 	use super::*;
 	use crate::ledger::{DivergenceEntry, DivergenceReason};
+
+	#[test]
+	fn memory_peaks_are_independent_and_survive_missing_samples() {
+		let status = "VmPeak:\t4100000 kB\nVmHWM: 12000 kB\nVmSize: 3100000 kB";
+		let (mut rss, mut virt) = (None, None);
+		assert!(!update_peak(&mut rss, status, "VmHWM:"));
+		assert!(update_peak(&mut virt, status, "VmPeak:"));
+		assert!(!update_peak(&mut virt, "VmPeak: 100 kB", "VmPeak:"));
+		assert!(!update_peak(&mut rss, "", "VmHWM:"));
+		assert_eq!((rss, virt), (Some(12000), Some(4100000)));
+		assert!(memory_summary(None, virt).contains("RSS unavailable"));
+	}
 
 	#[cfg(target_os = "linux")]
 	#[test]
