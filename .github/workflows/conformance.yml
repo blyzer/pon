@@ -58,3 +58,29 @@ jobs:
           name: cpython-full
           path: cpython-full.json
           if-no-files-found: warn
+
+  macos-selectors:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Build Pon and run the native sysconf and pathconf regression
+        shell: bash
+        run: |
+          cargo test --locked -p pon --test run_cli \
+            run_sysconf_accepts_native_names_and_checked_integers -- --exact | tee selector-test.log
+          grep -F 'test result: ok. 1 passed' selector-test.log
+
+  unix-selector-tables:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Cross-check libc selectors on Unix targets
+        shell: bash
+        run: |
+          targets=(
+            aarch64-apple-darwin x86_64-apple-darwin
+            x86_64-unknown-freebsd x86_64-unknown-netbsd
+            x86_64-pc-solaris x86_64-unknown-illumos
+          )
+          rustup target add "${targets[@]}"
+          bash scripts/check-selectors.sh "${targets[@]}"
