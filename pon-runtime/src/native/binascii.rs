@@ -377,10 +377,8 @@ fn b2a_base64_core(data: &[u8], newline: bool) -> Vec<u8> {
 	out
 }
 
-/// Decode core mirroring 3.14's `binascii_a2b_base64_impl` exactly: pads
-/// accumulate without terminating the scan, a valid data character resets
-/// the pad run (non-strict) or raises (strict), and the final tally is
-/// `quad_pos + pads < 4` -> "Incorrect padding".
+/// CPython 3.14.0 stops at a complete padded quantum. Strict mode
+/// rejects any remaining input, including a further padding byte.
 fn a2b_base64_core(data: &[u8], strict_mode: bool) -> Result<Vec<u8>, String> {
 	let mut out = Vec::with_capacity(data.len().div_ceil(4) * 3);
 	let mut quad_pos = 0u32;
@@ -389,7 +387,13 @@ fn a2b_base64_core(data: &[u8], strict_mode: bool) -> Result<Vec<u8>, String> {
 	for (index, &raw) in data.iter().enumerate() {
 		if raw == PAD {
 			pads += 1;
-			if quad_pos >= 2 && quad_pos + pads <= 4 {
+			if quad_pos >= 2 && quad_pos + pads == 4 {
+				if strict_mode && index + 1 != data.len() {
+					return Err("Excess data after padding".to_owned());
+				}
+				return Ok(out);
+			}
+			if quad_pos >= 2 && quad_pos + pads < 4 {
 				continue;
 			}
 			// RFC 4648 §3.3: pads before the end of the data and excess
@@ -416,11 +420,7 @@ fn a2b_base64_core(data: &[u8], strict_mode: bool) -> Result<Vec<u8>, String> {
 		// Data characters in the middle of a pad run reset it (non-strict)
 		// or are rejected (strict).
 		if pads != 0 && strict_mode {
-			return Err(if quad_pos + pads == 4 {
-				"Excess data after padding".to_owned()
-			} else {
-				"Discontinuous padding not allowed".to_owned()
-			});
+			return Err("Discontinuous padding not allowed".to_owned());
 		}
 		pads = 0;
 		match quad_pos {
@@ -1155,13 +1155,12 @@ mod tests {
 		assert_eq!(a2b_base64_core(b"Zm-9v", true).unwrap_err(), "Only base64 data is allowed");
 		assert_eq!(a2b_base64_core(b"Zg==Zg==", true).unwrap_err(), "Excess data after padding");
 		assert_eq!(a2b_base64_core(b"Zg=Q", true).unwrap_err(), "Discontinuous padding not allowed");
-		assert_eq!(a2b_base64_core(b"Zg===", true).unwrap_err(), "Excess padding not allowed");
-		// Non-strict oracle (probed against python3.14): pads never stop the
-		// scan; data after a pad run resets it and keeps decoding.
+		assert_eq!(a2b_base64_core(b"Zg===", true).unwrap_err(), "Excess data after padding");
+		assert_eq!(a2b_base64_core(b"Zm9v=", true).unwrap_err(), "Excess padding not allowed");
 		assert_eq!(a2b_base64_core(b"Zm\n9v", false).unwrap(), b"foo");
-		assert_eq!(a2b_base64_core(b"Zg==junk", false).unwrap_err(), "Incorrect padding");
-		assert_eq!(a2b_base64_core(b"Zg==Zg==", false).unwrap(), b"f\x06`");
-		assert_eq!(a2b_base64_core(b"AB==CD==", false).unwrap(), b"\x00\x10\x83");
+		assert_eq!(a2b_base64_core(b"Zg==junk", false).unwrap(), b"f");
+		assert_eq!(a2b_base64_core(b"Zg==Zg==", false).unwrap(), b"f");
+		assert_eq!(a2b_base64_core(b"AB==CD==", false).unwrap(), b"\x00");
 		assert_eq!(a2b_base64_core(b"Zg==\n", false).unwrap(), b"f");
 		assert_eq!(a2b_base64_core(b"Zg=,=", false).unwrap(), b"f");
 		assert_eq!(a2b_base64_core(b"Zg===", false).unwrap(), b"f");

@@ -19,6 +19,8 @@ typedef struct PyBaseExceptionObject {
     PyObject *traceback;
     PyObject *args;
     void *dict;
+    /* Opaque Rust Vec storage for subclass slots. */
+    void *_pon_slots[3];
     unsigned char suppress_context;
 } PyBaseExceptionObject;
 

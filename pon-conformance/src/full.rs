@@ -401,7 +401,7 @@ fn execute_unit(
 	};
 	let (oracle_vector, oracle_exit) = match parse_side(&oracle, &unit.dotted) {
 		Err(why) => {
-			return Ok((Status::Unsupported, Some(format!("oracle: outcome block malformed: {why}"))));
+			return Ok((Status::Unsupported, Some(malformed_detail("oracle:", &oracle, &why))));
 		},
 		Ok(parsed) => parsed,
 	};
@@ -428,7 +428,7 @@ fn execute_unit(
 			if suite::is_unsupported_pon_output(pon.exit.unwrap_or(1), &pon.stderr) {
 				return Ok((Status::Unsupported, Some(first_unsupported_line(&pon.stderr))));
 			}
-			return Ok((Status::Fail, Some(format!("pon outcome block malformed: {why}"))));
+			return Ok((Status::Fail, Some(malformed_detail("pon", &pon, &why))));
 		},
 		Ok(parsed) => parsed,
 	};
@@ -686,6 +686,15 @@ fn parse_outcome_block(stdout: &[u8], dotted: &str) -> std::result::Result<Outco
 // Classification (pin §6)
 // ---------------------------------------------------------------------------
 
+const NO_SUCCESS: &str = "matched without any successful tests";
+
+/// Keep the raw differential verdict visible, but never ratchet empty matches.
+pub fn retain_floor_evidence(scoreboard: &mut Scoreboard) {
+	scoreboard
+		.records
+		.retain(|row| row.status != Status::Pass || row.detail.as_deref() != Some(NO_SUCCESS));
+}
+
 const ABSENT: &str = "absent";
 
 /// Decision-table rows 8–10 given both parsed vectors.
@@ -717,7 +726,8 @@ fn classify_vectors(
 	let vectors_equal = differing.is_empty();
 	// Row 8.
 	if vectors_equal && oracle_exit == pon_exit {
-		return (Status::Pass, None);
+		let detail = (!oracle.values().any(|outcome| outcome == "ok")).then(|| NO_SUCCESS.to_owned());
+		return (Status::Pass, detail);
 	}
 
 	// Row 9: matched + covered divergence entry.
@@ -796,6 +806,21 @@ fn truncate_detail(detail: &str) -> String {
 	format!("{}…", &detail[..end])
 }
 
+fn malformed_detail(label: &str, side: &SideResult, why: &str) -> String {
+	let stderr = String::from_utf8_lossy(&side.stderr);
+	let last = stderr
+		.lines()
+		.rev()
+		.map(str::trim)
+		.find(|line| !line.is_empty());
+	let mut detail = format!("{label} outcome block malformed: {why}");
+	if let Some(line) = last {
+		detail.push_str(" | ");
+		detail.push_str(line);
+	}
+	detail
+}
+
 fn first_unsupported_line(stderr: &[u8]) -> String {
 	String::from_utf8_lossy(stderr)
 		.lines()
@@ -807,6 +832,19 @@ fn first_unsupported_line(stderr: &[u8]) -> String {
 mod tests {
 	use super::*;
 	use crate::ledger::{DivergenceEntry, DivergenceReason};
+
+	#[test]
+	fn malformed_block_retains_final_exception() {
+		let side = SideResult {
+			exit:   Some(1),
+			stdout: Vec::new(),
+			stderr: b"Traceback:\nImportError: missing module\n\n".to_vec(),
+		};
+		assert_eq!(
+			malformed_detail("pon", &side, "missing marker"),
+			"pon outcome block malformed: missing marker | ImportError: missing module"
+		);
+	}
 
 	fn unit(dotted: &str) -> Unit {
 		let key = dotted
@@ -963,6 +1001,24 @@ mod tests {
 		assert!(
 			parse_outcome_block(b"PONTEST BEGIN test.test_y\nPONTEST END 0\n", "test.test_x").is_err()
 		);
+	}
+
+	#[test]
+	fn floor_requires_a_success_even_if_both_runners_agree() {
+		let mut board = Scoreboard::new("cpython-full", None);
+		for value in ["", "skip", "ERROR", "ok"] {
+			let tests = if value.is_empty() {
+				Outcomes::new()
+			} else {
+				outcomes(&[("id", value)])
+			};
+			let (status, detail) =
+				classify_vectors(&tests, 0, &tests, 0, &unit("test.test_x"), &Ledger::default());
+			assert_eq!(status, Status::Pass);
+			board.push(value, status, detail);
+		}
+		retain_floor_evidence(&mut board);
+		assert_eq!(board.passing_modules(), vec!["ok"]);
 	}
 
 	#[test]

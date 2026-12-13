@@ -674,7 +674,24 @@ unsafe fn source_text_arg(object: *mut PyObject, filename: &str) -> Result<Optio
 		return Ok(Some(text));
 	}
 	match crate::abi::str_::expect_bytes_like(object) {
-		Ok(bytes) => decode_python_source(&bytes, filename).map(Some),
+		Ok(bytes) => {
+			// compile(bytes, ...) reports codec errors, unlike a source file
+			// read directly by the interpreter.
+			if let Err(err) = core::str::from_utf8(&bytes) {
+				if source_coding_cookie(&bytes).is_none() {
+					let prefix = &bytes[..err.valid_up_to()];
+					let line = prefix.iter().filter(|&&b| b == b'\n').count() + 1;
+					let start = prefix.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+					let input = bytes[start..].split(|&b| b == b'\n').next().unwrap_or_default();
+					if let Err(crate::native::codecs::CoreError::Decode(message)) =
+						crate::native::codecs::utf8_decode_core(input, "strict", true)
+					{
+						return Err(format!("(unicode error) {message} ({filename}, line {line})"));
+					}
+				}
+			}
+			decode_python_source(&bytes, filename).map(Some)
+		},
 		Err(_) => Ok(None),
 	}
 }

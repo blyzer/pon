@@ -235,6 +235,23 @@ fn run_cli() -> Result<()> {
 			}
 		},
 		(Mode::Jit, SuiteName::CpythonFull) => {
+			if cli.check_floor || cli.update_floor || cli.diff_floor {
+				let version = Command::new("python3.14")
+					.args([
+						"-c",
+						"import platform; print(platform.python_implementation(), \
+						 platform.python_version())",
+					])
+					.output()
+					.context("full floor operations require python3.14")?;
+				let tag = suite::cpython_revision(&root);
+				let expected = format!("CPython {}", tag.trim_start_matches('v'));
+				if !version.status.success()
+					|| String::from_utf8_lossy(&version.stdout).trim() != expected
+				{
+					bail!("full floor operations require {expected} on PATH as python3.14");
+				}
+			}
 			let opts = full::FullSuiteOptions {
 				modules: cli.modules.clone(),
 				timeout: Duration::from_secs(cli.timeout.unwrap_or(full::DEFAULT_TIMEOUT_SECS)),
@@ -242,14 +259,18 @@ fn run_cli() -> Result<()> {
 				jobs:    cli.jobs.unwrap_or_else(default_jobs),
 			};
 			let floor = ratchet::Floor::read_or_default_at(&root, ratchet::FULL_FLOOR_FILE)?;
-			let scoreboard = full::run_full_suite(&root, &opts)?;
+			if cli.check_floor && (floor.min_pass_count == 0 || floor.passing_modules.is_empty()) {
+				bail!("missing or empty cpython-full baseline");
+			}
+			let mut scoreboard = full::run_full_suite(&root, &opts)?;
 			println!("{}", scoreboard.to_json());
+			full::retain_floor_evidence(&mut scoreboard);
 
 			if cli.diff_floor {
 				eprint!("{}", ratchet::diff_floor(&floor, &scoreboard));
 			}
 
-			if cli.check_floor {
+			if cli.check_floor || cli.update_floor {
 				let report = ratchet::check_floor(&floor, &scoreboard);
 				if !report.is_ok() {
 					bail!("{}", report.message())
@@ -257,6 +278,9 @@ fn run_cli() -> Result<()> {
 			}
 
 			if cli.update_floor {
+				if scoreboard.pass_count() == 0 {
+					bail!("refusing to overwrite the full floor without any passing modules");
+				}
 				let cpython_tag = scoreboard
 					.cpython_tag
 					.as_deref()

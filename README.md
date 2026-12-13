@@ -82,10 +82,12 @@ The correctness contract is differential: a corpus module passes only if `pon` p
 | Suite | What it measures | Committed floor |
 | --- | --- | --- |
 | `cpython` | corpus modules, JIT, byte-exact vs CPython 3.14 | 244 modules ([`conformance-floor.json`](conformance-floor.json)) |
-| `cpython-aot-subset` | same corpus compiled AoT and executed as native binaries | 206 modules ([`aot-parity-floor.json`](aot-parity-floor.json)) |
-| `cpython-full` | CPython's own test suite (`Lib/test`), run under pon | being brought up ([`conformance-full-floor.json`](conformance-full-floor.json)) |
+| `aot-parity` | same corpus compiled AoT and executed as native binaries | 233 modules ([`aot-parity-floor.json`](aot-parity-floor.json)) |
+| `cpython-full` | CPython's own test suite (`Lib/test`), run under pon | 34 modules ([`conformance-full-floor.json`](conformance-full-floor.json)) |
 | `fuzz` | differential fuzzing vs CPython; must stay at zero divergences | — |
 | `ft-stress` | no-GIL/threading stress in the default runtime | — |
+
+The [full-suite baseline and failure analysis](docs/cpython-baseline.md) explains how to reproduce the 749-module run. CI publishes the raw scoreboard and a summary of recurring exceptions.
 
 The standing gate is `scripts/gate.sh`; only its output counts as a gate claim:
 
@@ -95,7 +97,7 @@ bash scripts/gate.sh full    # + cpython-full, bench, tier0-only diff, fuzz, pac
 
 # Individual meters
 cargo run -q -p pon-conformance -- --suite cpython --check-floor
-cargo run -q -p pon-conformance -- --mode aot --suite cpython-aot-subset --check-floor
+cargo run -q -p pon-conformance -- --mode aot --suite aot-parity --check-floor
 cargo run -q -p pon-conformance -- --suite cpython --modules <file.py>      # one module, differential
 cargo run -q -p pon-conformance -- --suite fuzz --seed 42 --count 200 --jobs 8
 ```
@@ -129,7 +131,7 @@ These pins are settled workspace-wide and enforced by `Cargo.lock` / `rust-toolc
 What is verified today (all behind ratcheted, CI-checked floors):
 
 - `pon run` and `pon build` work end to end; the quickstart above is a smoke-tested example.
-- 209 differential corpus modules byte-identical to CPython 3.14 under the JIT; 172 of them also pass compiled AoT.
+- The curated floors protect 244 JIT modules and 233 AoT modules against regressions.
 - The perf substrate is in place: background compilation, OSR, inline caches, type feedback.
 
 What is explicitly **not** done yet — this is the active roadmap, in order:
