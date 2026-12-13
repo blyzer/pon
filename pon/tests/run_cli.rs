@@ -35,6 +35,63 @@ fn run_executes_hello_fixture() {
 	assert_eq!(output.stderr.as_slice(), b"");
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn run_sysconf_accepts_native_names_and_checked_integers() {
+	let fixture_dir = TempDir::new("pon-run-sysconf");
+	let script = fixture_dir.path().join("sysconf.py");
+	fs::write(
+		&script,
+		r#"import os
+for name in ("SC_IOV_MAX", "SC_PAGESIZE", "SC_PAGE_SIZE", "SC_CLK_TCK"):
+    print(os.sysconf(name) == os.sysconf(os.sysconf_names[name]))
+class Selector:
+    def __index__(self):
+        return os.sysconf_names["SC_IOV_MAX"]
+print(os.sysconf("SC_IOV_MAX") == os.sysconf(Selector()))
+print(os.sysconf("SC_PAGE_SIZE") == os.sysconf("SC_PAGESIZE"))
+for key in ("SC_NOT_A_REAL_KEY", None, 2**32, 2**80, -1):
+    try:
+        os.sysconf(key)
+    except Exception as exc:
+        print(type(exc).__name__)
+        if isinstance(exc, OSError):
+            import errno
+            assert exc.errno == errno.EINVAL
+print(os.sysconf("SC_AIO_MAX") == os.sysconf(os.sysconf_names["SC_AIO_MAX"]))
+fd = os.open(".", os.O_RDONLY)
+try:
+    for name in ("PC_NAME_MAX", "PC_PATH_MAX", "PC_PIPE_BUF"):
+        value = os.pathconf(".", name)
+        assert value == os.fpathconf(fd, name)
+        assert value == os.pathconf(fd, os.pathconf_names[name])
+    import sys
+    if sys.platform == "linux":
+        assert os.pathconf_names["PC_NAME_MAX"] == 3
+        assert os.pathconf_names["PC_PATH_MAX"] == 4
+    try:
+        os.fpathconf(fd, "PC_UNKNOWN")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unknown pathconf name accepted")
+finally:
+    os.close(fd)
+"#,
+	)
+	.expect("write sysconf fixture");
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(script)
+		.output()
+		.expect("run sysconf fixture");
+	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+	assert_eq!(
+		output.stdout.as_slice(),
+		b"True\nTrue\nTrue\nTrue\nTrue\nTrue\nValueError\nTypeError\nOverflowError\nOverflowError\nOSError\nTrue\n"
+	);
+}
+
 /// pon's build-time config module (`_sysconfigdata__<platform>_`, the
 /// generated-at-build-time module CPython's `sysconfig._init_posix` imports)
 /// is served by the curated native registry.  This pins the CT test.support
