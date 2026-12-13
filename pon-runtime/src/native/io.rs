@@ -6214,7 +6214,8 @@ mod tests {
 		init_runtime();
 		let path = tmp_path("closed.txt");
 		std::fs::write(&path, b"abc").unwrap();
-		let mut args = [str_obj(&path), str_obj("r")];
+		// These native methods require a raw FileIO receiver.
+		let mut args = [str_obj(&path), str_obj("rb"), int_obj(0)];
 		let object = unsafe { builtin_open(args.as_mut_ptr(), args.len()) };
 		assert!(!object.is_null());
 		let mut close_args = [object];
@@ -6237,7 +6238,8 @@ mod tests {
 		init_runtime();
 		let path = tmp_path("seek.txt");
 		std::fs::write(&path, b"abcdef").unwrap();
-		let mut args = [str_obj(&path), str_obj("r")];
+		// These native methods require a raw FileIO receiver.
+		let mut args = [str_obj(&path), str_obj("rb"), int_obj(0)];
 		let object = unsafe { builtin_open(args.as_mut_ptr(), args.len()) };
 		assert!(!object.is_null());
 		let mut seek_args = [object, int_obj(3)];

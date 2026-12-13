@@ -4,11 +4,13 @@
 //! existing `thread_state_lock()` users keep the same guard-based API while
 //! GC-facing code can enumerate live thread handles.
 
-use std::sync::atomic::Ordering;
 use std::{
 	panic::{AssertUnwindSafe, catch_unwind},
 	ptr,
-	sync::{Mutex, MutexGuard, atomic::AtomicU64},
+	sync::{
+		Mutex, MutexGuard,
+		atomic::{AtomicU64, Ordering},
+	},
 	thread as os_thread,
 };
 
@@ -118,8 +120,24 @@ pub fn thread_registry() -> &'static ThreadRegistry {
 	&THREAD_REGISTRY
 }
 
+// Lazily attached host threads may exit without an explicit detach. A
+// stale record would make every subsequent stop-the-world collection wait
+// forever. Remove only the record here, without accessing other TLS during
+// teardown. Snapshots may still hold the leaked state mutex.
+struct LocalAttachment(
+	std::cell::Cell<Option<(&'static ThreadRegistry, &'static Mutex<PonThreadState>)>>,
+);
+
+impl Drop for LocalAttachment {
+	fn drop(&mut self) {
+		if let Some((registry, state)) = self.0.take() {
+			lock_records(&registry.threads).retain(|record| !ptr::eq(record.state, state));
+		}
+	}
+}
+
 thread_local! {
-	 static LOCAL_THREAD_STATE: std::cell::Cell<*const Mutex<PonThreadState>> = const { std::cell::Cell::new(ptr::null()) };
+ static LOCAL_THREAD_STATE:LocalAttachment=const{LocalAttachment(std::cell::Cell::new(None))};
 }
 
 /// Returns the current OS thread's runtime state, attaching it lazily.
@@ -128,12 +146,8 @@ pub(crate) fn current_thread_state_mutex() -> &'static Mutex<PonThreadState> {
 }
 
 fn attach_current_thread(registry: &'static ThreadRegistry) -> &'static Mutex<PonThreadState> {
-	if let Some(existing) = LOCAL_THREAD_STATE.with(|slot| {
-		let ptr = slot.get();
-		(!ptr.is_null()).then_some(ptr)
-	}) {
-		// SAFETY: Pointers stored in LOCAL_THREAD_STATE come from Box::leak below.
-		return unsafe { &*existing };
+	if let Some((_, existing)) = LOCAL_THREAD_STATE.with(|slot| slot.0.get()) {
+		return existing;
 	}
 
 	let state = Box::leak(Box::new(Mutex::new(PonThreadState::default())));
@@ -143,23 +157,17 @@ fn attach_current_thread(registry: &'static ThreadRegistry) -> &'static Mutex<Po
 		state,
 	};
 	lock_records(&registry.threads).push(record);
-	LOCAL_THREAD_STATE.with(|slot| slot.set(state as *const Mutex<PonThreadState>));
+	LOCAL_THREAD_STATE.with(|slot| slot.0.set(Some((registry, state))));
 	state
 }
 
 fn detach_current_thread(registry: &'static ThreadRegistry) -> Result<(), &'static str> {
-	let state_ptr = LOCAL_THREAD_STATE.with(|slot| {
-		let ptr = slot.get();
-		if !ptr.is_null() {
-			slot.set(ptr::null());
-		}
-		ptr
-	});
-	if state_ptr.is_null() {
+	let Some((owner, state_ptr)) = LOCAL_THREAD_STATE.with(|slot| slot.0.take()) else {
 		return Err("thread is not attached");
-	}
+	};
+	debug_assert!(ptr::eq(registry, owner));
 	pon_gc::set_external_stack_base(ptr::null_mut());
-	let mut threads = lock_records(&registry.threads);
+	let mut threads = lock_records(&owner.threads);
 	if let Some(index) = threads
 		.iter()
 		.position(|record| ptr::addr_eq(record.state, state_ptr))
@@ -170,7 +178,6 @@ fn detach_current_thread(registry: &'static ThreadRegistry) -> Result<(), &'stat
 		Err("thread registry entry is missing")
 	}
 }
-
 
 fn lock_records(records: &Mutex<Vec<ThreadRecord>>) -> MutexGuard<'_, Vec<ThreadRecord>> {
 	records.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -254,7 +261,9 @@ pub unsafe extern "C" fn pon_thread_start_new(entry: *const u8, arg: *mut PyObje
 				.spawn(move || {
 					let mut stack_base_marker = 0usize;
 					let _state = thread_registry().attach_current();
-					crate::aot_entry::capture_stack_base(ptr::addr_of_mut!(stack_base_marker).cast::<u8>());
+					crate::aot_entry::capture_stack_base(
+						ptr::addr_of_mut!(stack_base_marker).cast::<u8>(),
+					);
 					let _ = catch_unwind(AssertUnwindSafe(|| {
 						// SAFETY: The ABI caller supplied a function with PonThreadEntry shape.
 						let entry: PonThreadEntry = unsafe { std::mem::transmute(entry_addr) };
@@ -333,6 +342,17 @@ mod tests {
 			}
 		});
 		found
+	}
+
+	#[test]
+	fn host_thread_exit_removes_lazy_attachment() {
+		let registry: &'static ThreadRegistry = Box::leak(Box::new(ThreadRegistry::new()));
+		std::thread::spawn(move || {
+			let _ = registry.attach_current();
+		})
+		.join()
+		.unwrap();
+		registry.for_each(|_| panic!("exited thread is still registered"));
 	}
 
 	#[test]

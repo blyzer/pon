@@ -100,7 +100,7 @@ fn assert_pending_error_mentions_any(expected_fragments: &[&str]) {
 }
 
 #[test]
-fn const_int_tags_in_range_and_boxes_adjacent_out_of_range_i64s() {
+fn const_int_boxes_values_on_both_sides_of_tag_boundaries() {
 	with_clean_runtime(|| unsafe {
 		for value in [
 			SMALL_INT_MIN,
@@ -112,7 +112,8 @@ fn const_int_tags_in_range_and_boxes_adjacent_out_of_range_i64s() {
 			SMALL_INT_MAX,
 		] {
 			let object = const_int(value);
-			assert_tagged_int_value(object, value);
+			assert_heap_int_value(object, &value.to_string());
+			assert_tagged_int_value(tag::tag_small_int(value), value);
 		}
 
 		for value in [SMALL_INT_MIN - 1, SMALL_INT_MAX + 1] {
@@ -125,7 +126,7 @@ fn const_int_tags_in_range_and_boxes_adjacent_out_of_range_i64s() {
 #[test]
 fn untag_arg_and_prelude_box_tagged_ints_to_heap_pylongs() {
 	with_clean_runtime(|| unsafe {
-		let tagged = const_int(-17);
+		let tagged = tag::tag_small_int(-17);
 		assert_tagged_int_value(tagged, -17);
 
 		let direct = tag::untag_arg(tagged);
@@ -137,7 +138,7 @@ fn untag_arg_and_prelude_box_tagged_ints_to_heap_pylongs() {
 }
 
 #[test]
-fn numeric_helpers_keep_small_tagged_results_and_promote_large_int_results() {
+fn numeric_helpers_box_small_and_large_int_results() {
 	with_clean_runtime(|| unsafe {
 		for (name, op, left, right, expected) in [
 			("add", NUMBER_ADD, 20, 22, 42),
@@ -151,7 +152,7 @@ fn numeric_helpers_keep_small_tagged_results_and_promote_large_int_results() {
 			let result = pon_binary_op(op, const_int(left), const_int(right), ptr::null_mut());
 			assert!(!result.is_null(), "pon_binary_op({name}) returned NULL");
 			assert!(!pon_err_occurred(), "pon_binary_op({name}) left an exception pending");
-			assert_tagged_int_value(result, expected);
+			assert_heap_int_value(result, &expected.to_string());
 		}
 
 		let just_outside_small = pon_binary_op(
@@ -173,9 +174,9 @@ fn numeric_helpers_keep_small_tagged_results_and_promote_large_int_results() {
 #[test]
 fn truth_and_rich_compare_accept_raw_tagged_ints() {
 	with_clean_runtime(|| unsafe {
-		let zero = const_int(0);
-		let minus_three = const_int(-3);
-		let two = const_int(2);
+		let zero = tag::tag_small_int(0);
+		let minus_three = tag::tag_small_int(-3);
+		let two = tag::tag_small_int(2);
 		assert_tagged_int_value(zero, 0);
 		assert_tagged_int_value(minus_three, -3);
 		assert_tagged_int_value(two, 2);

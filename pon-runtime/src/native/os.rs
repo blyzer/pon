@@ -1343,6 +1343,31 @@ const CONFSTR_NAMES: &[(&str, i32)] = &[
 	("CS_XBS5_LPBIG_OFFBIG_LINTFLAGS", 1115),
 ];
 
+#[cfg(target_os = "linux")]
+const PATHCONF_NAMES: &[(&str, i32)] = &[
+	("PC_ALLOC_SIZE_MIN", libc::_PC_ALLOC_SIZE_MIN),
+	("PC_ASYNC_IO", libc::_PC_ASYNC_IO),
+	("PC_CHOWN_RESTRICTED", libc::_PC_CHOWN_RESTRICTED),
+	("PC_FILESIZEBITS", libc::_PC_FILESIZEBITS),
+	("PC_LINK_MAX", libc::_PC_LINK_MAX),
+	("PC_MAX_CANON", libc::_PC_MAX_CANON),
+	("PC_MAX_INPUT", libc::_PC_MAX_INPUT),
+	("PC_NAME_MAX", libc::_PC_NAME_MAX),
+	("PC_NO_TRUNC", libc::_PC_NO_TRUNC),
+	("PC_PATH_MAX", libc::_PC_PATH_MAX),
+	("PC_PIPE_BUF", libc::_PC_PIPE_BUF),
+	("PC_PRIO_IO", libc::_PC_PRIO_IO),
+	("PC_REC_INCR_XFER_SIZE", libc::_PC_REC_INCR_XFER_SIZE),
+	("PC_REC_MAX_XFER_SIZE", libc::_PC_REC_MAX_XFER_SIZE),
+	("PC_REC_MIN_XFER_SIZE", libc::_PC_REC_MIN_XFER_SIZE),
+	("PC_REC_XFER_ALIGN", libc::_PC_REC_XFER_ALIGN),
+	("PC_SOCK_MAXBUF", libc::_PC_SOCK_MAXBUF),
+	("PC_SYMLINK_MAX", libc::_PC_SYMLINK_MAX),
+	("PC_SYNC_IO", libc::_PC_SYNC_IO),
+	("PC_VDISABLE", libc::_PC_VDISABLE),
+];
+
+#[cfg(not(target_os = "linux"))]
 const PATHCONF_NAMES: &[(&str, i32)] = &[
 	("PC_ALLOC_SIZE_MIN", 16),
 	("PC_ASYNC_IO", 17),
@@ -1545,6 +1570,7 @@ const SYSCONF_NAMES: &[(&str, i32)] = &[
 	("SC_WORD_BIT", libc::_SC_WORD_BIT),
 ];
 
+// Legacy Darwin selectors. Audit these against the target SDK before adding other hosts.
 #[cfg(not(target_os = "linux"))]
 const SYSCONF_NAMES: &[(&str, i32)] = &[
 	("SC_2_CHAR_TERM", 20),
@@ -6278,17 +6304,15 @@ fn confname_arg(
 				});
 		}
 	}
-	let value = if crate::tag::is_small_int(object) {
-		libc::c_int::try_from(crate::tag::untag_small_int(object)).ok()
+	// CPython accepts integer-like selectors via the __index__ protocol.
+	let int = unsafe { crate::abi::number::pon_index(object) };
+	if int.is_null() {
+		return Err(int);
+	}
+	let value = if crate::tag::is_small_int(int) {
+		libc::c_int::try_from(crate::tag::untag_small_int(int)).ok()
 	} else {
-		// SAFETY: The caller supplies a live, non-immediate Python argument.
-		let Some(number) = (unsafe { crate::types::int::to_bigint_including_bool(object) }) else {
-			return Err(crate::abi::exc::raise_kind_error_text(
-				ExceptionKind::TypeError,
-				"configuration names must be strings or integers",
-			));
-		};
-		number.to_i32()
+		unsafe { crate::types::int::to_bigint_including_bool(int) }.and_then(|n| n.to_i32())
 	};
 	value.ok_or_else(|| {
 		crate::abi::exc::raise_kind_error_text(
@@ -6339,11 +6363,16 @@ unsafe extern "C" fn os_pathconf(argv: *mut *mut PyObject, argc: usize) -> *mut 
 	if args.len() != 2 {
 		return crate::abi::return_null_with_error("os.pathconf expected two arguments");
 	}
+	if crate::tag::is_small_int(args[0])
+		|| unsafe { crate::types::int::to_bigint_including_bool(args[0]) }.is_some()
+	{
+		return unsafe { os_fpathconf(argv, argc) };
+	}
 	let path = match path_arg(args[0], "pathconf") {
 		Ok(path) => path,
 		Err(error) => return error,
 	};
-	let name = match int_arg(args[1], "pathconf name") {
+	let name = match confname_arg(args[1], PATHCONF_NAMES) {
 		Ok(value) => value,
 		Err(error) => return error,
 	};
@@ -6365,7 +6394,7 @@ unsafe extern "C" fn os_fpathconf(argv: *mut *mut PyObject, argc: usize) -> *mut
 		Ok(value) => value,
 		Err(error) => return error,
 	};
-	let name = match int_arg(args[1], "fpathconf name") {
+	let name = match confname_arg(args[1], PATHCONF_NAMES) {
 		Ok(value) => value,
 		Err(error) => return error,
 	};

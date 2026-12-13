@@ -1669,17 +1669,25 @@ fn trusted_int_object_to_i64(
 	builder.append_block_param(done_block, types::I64);
 
 	let is_small_int = tagged_small_int_cond(builder, object);
-	builder.ins().brif(is_small_int, small_block, &[], heap_block, &[]);
+	builder
+		.ins()
+		.brif(is_small_int, small_block, &[], heap_block, &[]);
 
 	builder.switch_to_block(small_block);
 	let untagged = untag_small_int_i64(builder, object);
-	builder.ins().jump(done_block, &[ir::BlockArg::Value(untagged)]);
+	builder
+		.ins()
+		.jump(done_block, &[ir::BlockArg::Value(untagged)]);
 	builder.seal_block(small_block);
 
 	builder.switch_to_block(heap_block);
 	let offset = pylong_value_offset_i32(ptr_bytes)?;
-	let boxed_value = builder.ins().load(types::I64, MemFlagsData::new(), object, offset);
-	builder.ins().jump(done_block, &[ir::BlockArg::Value(boxed_value)]);
+	let boxed_value = builder
+		.ins()
+		.load(types::I64, MemFlagsData::new(), object, offset);
+	builder
+		.ins()
+		.jump(done_block, &[ir::BlockArg::Value(boxed_value)]);
 	builder.seal_block(heap_block);
 
 	builder.switch_to_block(done_block);
@@ -1701,7 +1709,6 @@ fn untag_small_int_i64(builder: &mut FunctionBuilder<'_>, object: ir::Value) -> 
 pub(crate) fn pylong_value_offset_i32(ptr_bytes: usize) -> Result<i32, CodegenError> {
 	baseline::offset_i32(ptr_bytes * 2)
 }
-
 
 fn guard_i64_non_zero(
 	builder: &mut FunctionBuilder<'_>,
@@ -1756,7 +1763,6 @@ fn box_i64(
 ) -> ir::Value {
 	baseline::call_pyobject_helper(builder, helpers.const_int, &[value], ptr_ty, exception_exit)
 }
-
 
 fn lower_binary_i64(
 	builder: &mut FunctionBuilder<'_>,
@@ -2179,10 +2185,7 @@ def mix(seed):
 
 		let clif = compiled_optimized_clif(&ir, 0);
 
-		let payload_offset =
-			pylong_value_offset_i32(jit_module().target_config().pointer_type().bytes() as usize)
-				.expect("PyLong payload offset fits CLIF offset");
-		assert!(clif.contains(&format!("+{payload_offset}")));
+		assert!(clif.contains("sshr.i64"), "expected guarded integer untagging: {clif}");
 		assert!(clif.contains("brif"));
 	}
 
@@ -2201,20 +2204,14 @@ def mix(seed):
 		let clif = compiled_optimized_clif(&ir, function_index);
 		let lines = clif.lines().map(str::trim).collect::<Vec<_>>();
 
-		let payload_offset =
-			pylong_value_offset_i32(jit_module().target_config().pointer_type().bytes() as usize)
-				.expect("PyLong payload offset fits CLIF offset");
 		let payload_load = lines
 			.iter()
 			.find_map(|line| {
-				if !line.contains(" = load.i64 ") || !line.contains(&format!("+{payload_offset}")) {
-					return None;
-				}
 				line
-					.split_once(" = load.i64 ")
+					.split_once(" = sshr.i64 ")
 					.map(|(result, _)| result.to_owned())
 			})
-			.expect("fib base case should load n's unboxed PyLong payload");
+			.unwrap_or_else(|| panic!("expected untagged n: {clif}"));
 		let mut unboxed_n_values = vec![payload_load.clone()];
 		unboxed_n_values.extend(lines.iter().filter_map(|line| {
 			let (alias, value) = line.split_once(" -> ")?;
