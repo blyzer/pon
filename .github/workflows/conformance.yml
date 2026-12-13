@@ -25,6 +25,7 @@ jobs:
         run: cargo run --locked -p pon-conformance -- --suite fuzz --seed 42 --count 50 --jobs 4
 
   cpython-full-shard:
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -42,6 +43,9 @@ jobs:
         run: |
           python3.14 -c 'import sys; assert sys.version_info[:3] == (3, 14, 0)'
       - name: Run CPython shard
+        env:
+          PON_FULL_LIMIT_MEMORY: '1'
+          PON_FULL_DIAGNOSTICS: '1'
         run: |
           cargo run --locked -p pon-conformance -- --suite cpython-full \
             --shard ${{ matrix.shard }}/${{ strategy.job-total }} --jobs 2 > shard-${{ matrix.shard }}.json

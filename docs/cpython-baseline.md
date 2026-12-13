@@ -37,3 +37,13 @@ CI saves the JSON even on a floor regression. Inspect the raw diagnostic for eac
 An update fails if any protected module regresses. Investigate regressions before updating. An intentional change to coverage requires a separately reviewed edit to the floor and ledger.
 
 On Linux, install the wide-character panel and curses development libraries (Ubuntu packages them in `libncurses-dev`). ELF links `panelw` and `ncursesw` to match the runtime's wide-character calls. On macOS the system `panel` and `ncurses` libraries expose those symbols. CI splits discovery across four runners with two workers each. Each runner uploads its own scoreboard. The final job uses `--suite cpython-full --check-floor --merge-shards shards` to combine the files in the directory. It validates the revision, checks the ledger and requires every discovered module exactly once before applying the same floor as a local run. A failed shard can be retried independently.
+
+To reproduce the Linux CI settings for shard 1 with two workers, run
+
+```sh
+PON_FULL_LIMIT_MEMORY=1 PON_FULL_DIAGNOSTICS=1 \
+  cargo run --locked -p pon-conformance -- --suite cpython-full \
+  --shard 1/4 --jobs 2 > shard-1.json
+```
+
+CI allows 150 minutes per shard. The memory setting caps virtual address space at 4 GiB per process on 64-bit Linux. The full suite limits captured stdout and stderr to 16 MiB each per child. Diagnostics on stderr identify the module and interpreter and report elapsed time and sampled peak resident memory from Linux procfs. Samples can miss short peaks and exclude descendants.

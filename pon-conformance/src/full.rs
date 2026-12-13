@@ -420,7 +420,7 @@ fn execute_unit(
 	let mut oracle_cmd = Command::new("python3.14");
 	oracle_cmd.arg(oracle_dir.join("driver.py"));
 	configure_side(&mut oracle_cmd, ctx, &oracle_dir, "PYTHONPATH")?;
-	let oracle = match run_with_timeout(&mut oracle_cmd, ctx.timeout) {
+	let oracle = match run_side(&mut oracle_cmd, ctx.timeout, &unit.dotted, "oracle") {
 		Err(error) => return Ok((Status::Unsupported, Some(format!("oracle: {error}")))),
 		Ok(RunOutcome::TimedOut) => {
 			return Ok((
@@ -445,7 +445,7 @@ fn execute_unit(
 	pon_cmd.arg("run").arg(pon_dir.join("driver.py"));
 	configure_side(&mut pon_cmd, ctx, &pon_dir, "PONPATH")?;
 	pon_cmd.env("PON_STDLIB_PATH", &ctx.lib_dir);
-	let pon = match run_with_timeout(&mut pon_cmd, ctx.timeout) {
+	let pon = match run_side(&mut pon_cmd, ctx.timeout, &unit.dotted, "pon") {
 		Err(error) => return Ok((Status::Fail, Some(format!("failed to run pon: {error}")))),
 		Ok(RunOutcome::TimedOut) => {
 			return Ok((Status::Fail, Some(format!("pon timed out after {timeout_secs}s"))));
@@ -493,6 +493,10 @@ fn configure_side(
 		cmd.env("HOME", home);
 	}
 	apply_unix_isolation(cmd, ctx.timeout);
+	#[cfg(target_os = "linux")]
+	if env::var("PON_FULL_LIMIT_MEMORY").as_deref() == Ok("1") {
+		limit_address_space(cmd);
+	}
 	Ok(())
 }
 
@@ -513,9 +517,69 @@ pub(crate) enum RunOutcome {
 	TimedOut,
 }
 
+// Keep stdout reserved for the machine-readable scoreboard. A runner
+// shutdown may leave the start message as the only evidence for a module.
+fn run_side(
+	cmd: &mut Command,
+	timeout: Duration,
+	module: &str,
+	side: &str,
+) -> std::io::Result<RunOutcome> {
+	if env::var("PON_FULL_DIAGNOSTICS").as_deref() != Ok("1") {
+		return run_monitored(cmd, timeout, OUTPUT_LIMIT, |_| {});
+	}
+	let start = Instant::now();
+	eprintln!("starting {module} {side}");
+	let mut peak = 0;
+	let mut next_report = 512 * 1024;
+	let result = run_monitored(cmd, timeout, OUTPUT_LIMIT, |pid| {
+		if let Some(kib) = peak_rss_kib(pid) {
+			peak = peak.max(kib);
+			if peak >= next_report {
+				eprintln!("{module} {side} peak RSS {peak} KiB");
+				next_report = peak + 512 * 1024;
+			}
+		}
+	});
+	let status = match &result {
+		Ok(RunOutcome::Completed(side)) => format!("exit {:?}", side.exit),
+		Ok(RunOutcome::TimedOut) => "timed out".to_owned(),
+		Err(err) => err.to_string(),
+	};
+	eprintln!(
+		"finished {module} {side} in {:?}, {status}, sampled peak RSS {peak} KiB",
+		start.elapsed()
+	);
+	result
+}
+
+fn peak_rss_kib(pid: u32) -> Option<u64> {
+	let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+	status.lines().find_map(|line| {
+		line
+			.strip_prefix("VmHWM:")?
+			.split_whitespace()
+			.next()?
+			.parse()
+			.ok()
+	})
+}
+
 pub(crate) fn run_with_timeout(
 	cmd: &mut Command,
 	timeout: Duration,
+) -> std::io::Result<RunOutcome> {
+	run_monitored(cmd, timeout, u64::MAX, |_| {})
+}
+
+// Bound each pipe independently so a noisy child cannot exhaust the parent.
+const OUTPUT_LIMIT: u64 = 16 * 1024 * 1024;
+
+fn run_monitored(
+	cmd: &mut Command,
+	timeout: Duration,
+	output_limit: u64,
+	mut sample: impl FnMut(u32),
 ) -> std::io::Result<RunOutcome> {
 	cmd.stdin(Stdio::null())
 		.stdout(Stdio::piped())
@@ -525,10 +589,15 @@ pub(crate) fn run_with_timeout(
 
 	let stdout_buf = Arc::new(Mutex::new(Vec::new()));
 	let stderr_buf = Arc::new(Mutex::new(Vec::new()));
-	let stdout_reader = spawn_reader(child.stdout.take(), Arc::clone(&stdout_buf));
-	let stderr_reader = spawn_reader(child.stderr.take(), Arc::clone(&stderr_buf));
+	let stdout_reader = spawn_reader(child.stdout.take(), Arc::clone(&stdout_buf), output_limit);
+	let stderr_reader = spawn_reader(child.stderr.take(), Arc::clone(&stderr_buf), output_limit);
 
+	let mut next_sample = Instant::now();
 	let status = loop {
+		if Instant::now() >= next_sample {
+			sample(child.id());
+			next_sample = Instant::now() + Duration::from_millis(250);
+		}
 		if let Some(status) = child.try_wait()? {
 			break status;
 		}
@@ -552,14 +621,21 @@ pub(crate) fn run_with_timeout(
 	kill_process_group(child.id());
 	let stdout = finish_reader(stdout_reader, &stdout_buf);
 	let stderr = finish_reader(stderr_reader, &stderr_buf);
+	if stdout.len() as u64 > output_limit || stderr.len() as u64 > output_limit {
+		return Err(std::io::Error::other(format!(
+			"child output exceeded {output_limit} bytes per stream"
+		)));
+	}
 	Ok(RunOutcome::Completed(SideResult { exit: status.code(), stdout, stderr }))
 }
 
 fn spawn_reader<R: Read + Send + 'static>(
 	source: Option<R>,
 	buffer: Arc<Mutex<Vec<u8>>>,
+	output_limit: u64,
 ) -> Option<thread::JoinHandle<()>> {
-	source.map(|mut source| {
+	source.map(|source| {
+		let mut source = source.take(output_limit.saturating_add(1));
 		thread::spawn(move || {
 			let mut chunk = [0u8; 8192];
 			loop {
@@ -595,6 +671,29 @@ fn finish_reader(handle: Option<thread::JoinHandle<()>>, buffer: &Arc<Mutex<Vec<
 			.lock()
 			.unwrap_or_else(std::sync::PoisonError::into_inner),
 	)
+}
+
+/// Apply only to the full-suite subprocesses, never to Cargo or the
+/// scoreboard process. Preserve stricter limits inherited from the host.
+#[cfg(target_os = "linux")]
+fn limit_address_space(cmd: &mut Command) {
+	use std::os::unix::process::CommandExt;
+	let cap = libc::rlim_t::try_from(4_u64 << 30).unwrap_or(libc::RLIM_INFINITY);
+	// SAFETY: Only async-signal-safe rlimit calls run between fork and exec.
+	unsafe {
+		cmd.pre_exec(move || {
+			let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+			if libc::getrlimit(libc::RLIMIT_AS, &mut limit) != 0 {
+				return Err(std::io::Error::last_os_error());
+			}
+			limit.rlim_max = limit.rlim_max.min(cap);
+			limit.rlim_cur = limit.rlim_cur.min(limit.rlim_max);
+			if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
+				return Err(std::io::Error::last_os_error());
+			}
+			Ok(())
+		});
+	}
 }
 
 #[cfg(unix)]
@@ -863,6 +962,36 @@ fn first_unsupported_line(stderr: &[u8]) -> String {
 mod tests {
 	use super::*;
 	use crate::ledger::{DivergenceEntry, DivergenceReason};
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn full_suite_caps_child_address_space() {
+		let mut cmd = Command::new("sh");
+		cmd.args(["-c", "ulimit -v"]);
+		limit_address_space(&mut cmd);
+		let out = cmd.output().unwrap();
+		assert!(out.status.success());
+		let kib = std::str::from_utf8(&out.stdout)
+			.unwrap()
+			.trim()
+			.parse::<u64>()
+			.unwrap();
+		assert!(kib <= 4 * 1024 * 1024);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn oversized_output_never_becomes_a_partial_success() {
+		for script in ["printf 12345", "printf 12345 >&2"] {
+			let mut cmd = Command::new("sh");
+			cmd.args(["-c", script]);
+			apply_unix_isolation(&mut cmd, Duration::from_secs(3));
+			let err = run_monitored(&mut cmd, Duration::from_secs(3), 4, |_| {})
+				.err()
+				.unwrap();
+			assert!(err.to_string().contains("child output exceeded"));
+		}
+	}
 
 	#[test]
 	fn merged_shards_require_exact_coverage_and_revision() {
