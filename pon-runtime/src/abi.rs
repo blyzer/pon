@@ -7690,6 +7690,9 @@ unsafe extern "C" fn data_type_dunder_str_native(
 		Err(error) => return error,
 	};
 	let receiver = unsafe { type_::payload_subclass_value(receiver) }.unwrap_or(receiver);
+	if surrogate::has(receiver) {
+		return receiver;
+	}
 	let text = crate::native::builtins_mod::str_text(receiver);
 	unsafe { pon_const_str(text.as_ptr(), text.len()) }
 }
@@ -7713,6 +7716,13 @@ unsafe extern "C" fn data_type_dunder_format_native(
 		const MESSAGE: &str = "__format__() argument must be str";
 		return unsafe { exc::pon_raise_type_error(MESSAGE.as_ptr(), MESSAGE.len()) };
 	};
+	if crate::abi::surrogate::has(receiver) {
+		if spec.is_empty() {
+			return receiver;
+		}
+		const MESSAGE: &str = "unsupported format specifier on surrogate string";
+		return unsafe { crate::abi::exc::pon_raise_value_error(MESSAGE.as_ptr(), MESSAGE.len()) };
+	}
 	match str_::format_object_with_spec(receiver, spec) {
 		Ok(text) => unsafe { pon_const_str(text.as_ptr(), text.len()) },
 		Err(message) => unsafe { exc::pon_raise_value_error(message.as_ptr(), message.len()) },

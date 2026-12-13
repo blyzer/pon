@@ -782,6 +782,14 @@ pub struct PyUnicode {
 	pub has_surrogates: bool,
 }
 
+// The surrogate flag consumes tail padding. Keep existing C and generated
+// code offsets and the allocation size stable on supported 64-bit targets.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+	assert!(core::mem::offset_of!(PyUnicode, data) == size_of::<PyObjectHeader>() + 8);
+	assert!(size_of::<PyUnicode>() == size_of::<PyObjectHeader>() + 24);
+};
+
 impl PyUnicode {
 	/// Returns the canonical bytes, including WTF-8 surrogate triples.
 	pub unsafe fn canonical_bytes(&self) -> &[u8] {

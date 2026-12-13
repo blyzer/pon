@@ -1050,8 +1050,8 @@ pub unsafe extern "C" fn builtin_print(argv: *mut *mut PyObject, argc: usize) ->
 		},
 		None => (args, &[][..]),
 	};
-	let mut sep: Option<String> = None;
-	let mut end: Option<String> = None;
+	let mut sep: Option<Vec<u8>> = None;
+	let mut end: Option<Vec<u8>> = None;
 	let mut file: *mut PyObject = ptr::null_mut();
 	let mut flush = false;
 	for &(name, value) in kw_pairs {
@@ -1071,9 +1071,11 @@ pub unsafe extern "C" fn builtin_print(argv: *mut *mut PyObject, argc: usize) ->
 						);
 					};
 					if slot == "sep" {
-						sep = Some(text.to_owned());
+						sep =
+							Some(abi::surrogate::raw(value).unwrap_or_else(|| text.as_bytes().to_vec()));
 					} else {
-						end = Some(text.to_owned());
+						end =
+							Some(abi::surrogate::raw(value).unwrap_or_else(|| text.as_bytes().to_vec()));
 					}
 				}
 			},
@@ -1103,17 +1105,19 @@ pub unsafe extern "C" fn builtin_print(argv: *mut *mut PyObject, argc: usize) ->
 	let mut texts = Vec::with_capacity(args.len());
 	for value in args.iter().copied() {
 		match try_str_text(value) {
-			Ok(text) => texts.push(text),
+			Ok(text) => {
+				texts.push(abi::surrogate::raw(value).unwrap_or_else(|| text.as_bytes().to_vec()))
+			},
 			Err(()) => return ptr::null_mut(),
 		}
 	}
-	let mut payload = texts.join(sep.as_deref().unwrap_or(" "));
-	payload.push_str(end.as_deref().unwrap_or("\n"));
+	let mut payload = texts.join(sep.as_deref().unwrap_or(b" "));
+	payload.extend_from_slice(end.as_deref().unwrap_or(b"\n"));
 	if !file.is_null() {
 		// Explicit `file=`: route through the object's own `write` (and
 		// `flush`) methods so swapped streams (io.StringIO capture shims)
 		// observe the output, matching CPython's `print`.
-		let payload_object = alloc_str(&payload);
+		let payload_object = abi::surrogate::alloc(payload);
 		if payload_object.is_null() {
 			return ptr::null_mut();
 		}
@@ -1142,8 +1146,19 @@ pub unsafe extern "C" fn builtin_print(argv: *mut *mut PyObject, argc: usize) ->
 		}
 		return unsafe { abi::pon_none() };
 	}
+	let mut bytes = Vec::with_capacity(payload.len());
+	let mut i = 0;
+	while i < payload.len() {
+		if let Some(b) = abi::surrogate::escaped_byte(&payload[i..]) {
+			bytes.push(b);
+			i += 3;
+		} else {
+			bytes.push(payload[i]);
+			i += 1;
+		}
+	}
 	let mut stdout = io::stdout().lock();
-	if write!(stdout, "{payload}").is_err() {
+	if stdout.write_all(&bytes).is_err() {
 		return fail("failed to write stdout");
 	}
 	if stdout.flush().is_err() {
@@ -1399,6 +1414,13 @@ pub unsafe extern "C" fn builtin_format(argv: *mut *mut PyObject, argc: usize) -
 	} else {
 		String::new()
 	};
+	if crate::abi::surrogate::has(args[0]) {
+		if spec.is_empty() {
+			return args[0];
+		}
+		const MESSAGE: &str = "unsupported format specifier on surrogate string";
+		return unsafe { crate::abi::exc::pon_raise_value_error(MESSAGE.as_ptr(), MESSAGE.len()) };
+	}
 	match abi::str_::format_object_with_spec(args[0], &spec) {
 		Ok(text) => alloc_str(&text),
 		Err(message) => fail(message),

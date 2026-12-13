@@ -278,17 +278,13 @@ mod tests {
 		let baseline = compiled_entry_clif(&ir_module, false);
 		let optimized = compiled_entry_clif(&ir_module, true);
 
-		let payload_offset = crate::optimizing::pylong_value_offset_i32(
-			jit_module().target_config().pointer_type().bytes() as usize,
-		)
-		.expect("PyLong payload offset fits CLIF offset");
 		assert!(
-			!baseline.contains(&format!("+{payload_offset}")),
+			!baseline.contains("sshr.i64"),
 			"baseline entry should stay on the boxed lowering path:\n{baseline}"
 		);
 		assert!(
-			optimized.contains(&format!("+{payload_offset}")),
-			"optimized entry should unbox the PyLong payload in the typed fast path:\n{optimized}"
+			optimized.contains("sshr.i64"),
+			"optimized entry should untag the integer in the typed fast path:\n{optimized}"
 		);
 		assert!(
 			optimized.contains("brif"),

@@ -17,18 +17,23 @@ pub(crate) fn escaped_byte(bytes: &[u8]) -> Option<u8> {
 
 /// The caller supplies a live Python argument. Copy before allocating a result.
 pub(crate) fn raw(object: *mut PyObject) -> Option<Vec<u8>> {
-	let object = crate::tag::untag_arg(object);
+	with_raw(object, |bytes| bytes.map(<[u8]>::to_vec))
+}
+
+/// Borrow only for the duration of the callback while the argument is live.
+pub(crate) fn with_raw<T>(object: *mut PyObject, f: impl FnOnce(Option<&[u8]>) -> T) -> T {
 	if !crate::tag::is_heap(object) || object.is_null() {
-		return None;
+		return f(None);
 	}
+	let object = unsafe { crate::types::type_::payload_subclass_value(object) }.unwrap_or(object);
 	// SAFETY: The exact-type check establishes PyUnicode layout.
 	if !unsafe { crate::object::is_exact_type(object, super::runtime_unicode_type()) } {
-		return None;
+		return f(None);
 	}
 	let value = unsafe { &*object.cast::<PyUnicode>() };
-	value
+	f(value
 		.has_surrogates
-		.then(|| unsafe { value.canonical_bytes().to_vec() })
+		.then(|| unsafe { value.canonical_bytes() }))
 }
 
 pub(crate) fn alloc(mut bytes: Vec<u8>) -> *mut PyObject {
@@ -70,4 +75,8 @@ pub(crate) fn concat(
 	Some(alloc(
 		[l.as_deref().unwrap_or(left.as_bytes()), r.as_deref().unwrap_or(right.as_bytes())].concat(),
 	))
+}
+
+pub(crate) fn has(object: *mut PyObject) -> bool {
+	with_raw(object, |bytes| bytes.is_some())
 }

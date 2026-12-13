@@ -72,6 +72,7 @@ pub(crate) struct PyNativeFile {
 	file:           Option<File>,
 	/// Python-visible `name` attribute, stored as UTF-8 path text.
 	name:           Vec<u8>,
+	name_is_bytes:  bool,
 	/// Python-visible mode string as supplied/normalized by `open()`.
 	mode:           String,
 	/// `true` for binary mode; `false` for text mode.
@@ -230,6 +231,7 @@ unsafe extern "C" fn text_file_new(
 		ob_base:        PyObjectHeader::new(text_file_type()),
 		file:           Some(handle),
 		name:           buffer.name.clone(),
+		name_is_bytes:  buffer.name_is_bytes,
 		mode:           "r".to_owned(),
 		binary:         false,
 		readable:       buffer.readable,
@@ -1945,21 +1947,8 @@ unsafe extern "C" fn stringio_next_method(argv: *mut *mut PyObject, argc: usize)
 /// classes to exist for subclassing/ABC registration, so unimplemented
 /// operations raise an honest `NotImplementedError` when actually called.
 const STREAM_METHOD_STUBS: &[&str] = &[
-	"read",
-	"read1",
-	"readinto",
-	"readline",
-	"write",
-	"seek",
-	"tell",
-	"truncate",
-	"detach",
-	"fileno",
-	"isatty",
-	"readable",
-	"writable",
-	"seekable",
-	"getvalue",
+	"read", "read1", "readinto", "readline", "write", "seek", "tell", "truncate", "detach",
+	"fileno", "isatty", "readable", "writable", "seekable", "getvalue",
 ];
 
 /// Reads the CPython-shaped `__IOBase_closed` instance marker; absent means
@@ -3332,6 +3321,7 @@ fn set_text_newlines(receiver: *mut PyObject, bytes: &[u8], mode: NewlineMode) {
 		ob_base:        PyObjectHeader::new(text_file_type()),
 		file:           None,
 		name:           Vec::new(),
+		name_is_bytes:  false,
 		mode:           String::new(),
 		binary:         false,
 		readable:       true,
@@ -3362,10 +3352,7 @@ fn text_bytes_to_object(
 	};
 	let encoding = text_encoding_attr(receiver);
 	let errors = text_errors_attr(receiver);
-	match super::codecs::decode_bytes_to_string(&translated, &encoding, &errors) {
-		Ok(text) => alloc_str(&text),
-		Err(()) => ptr::null_mut(),
-	}
+	super::codecs::decode_object(&translated, &encoding, &errors)
 }
 
 fn parse_text_newline_arg(object: *mut PyObject) -> Result<*mut PyObject, *mut PyObject> {
@@ -3478,30 +3465,39 @@ fn text_buffer(receiver: *mut PyObject) -> Result<*mut PyObject, *mut PyObject> 
 /// endings are recognized (`b"gamma\rdelta\n"` is two lines).  The unread
 /// tail waits in the `_pon_pending` instance attribute; `seek`/`detach`
 /// discard it.
-fn text_pending_text(receiver: *mut PyObject) -> String {
+fn text_bytes(object: *mut PyObject) -> Option<Vec<u8>> {
+	let view = unsafe { type_::unicode_text(object) }?;
+	Some(abi::surrogate::raw(object).unwrap_or_else(|| view.as_bytes().to_vec()))
+}
+
+fn text_pending_text(receiver: *mut PyObject) -> Vec<u8> {
 	optional_object_attr(receiver, "_pon_pending")
-		.and_then(|object| unsafe { type_::unicode_text(object) }.map(str::to_owned))
+		.and_then(text_bytes)
 		.unwrap_or_default()
 }
 
-fn set_text_pending(receiver: *mut PyObject, pending: &str) -> Result<(), *mut PyObject> {
-	set_text_attr(receiver, "_pon_pending", pending)
+fn set_text_pending(receiver: *mut PyObject, pending: &[u8]) -> Result<(), *mut PyObject> {
+	let value = abi::surrogate::alloc(pending.to_vec());
+	if value.is_null() {
+		return Err(value);
+	}
+	set_object_attr(receiver, "_pon_pending", value)
 }
 
 /// Index just past the first complete line terminator of `text` under
 /// `mode`, or None when no complete line is buffered yet.  A trailing `\r`
 /// under `newline=""` is complete only `at_eof` (more input could turn it
 /// into `\r\n`).
-fn logical_line_end(mode: NewlineMode, text: &str, at_eof: bool) -> Option<usize> {
-	let bytes = text.as_bytes();
+fn logical_line_end(mode: NewlineMode, bytes: &[u8], at_eof: bool) -> Option<usize> {
 	match mode {
 		NewlineMode::UniversalTranslate | NewlineMode::LineFeed => {
 			bytes.iter().position(|&byte| byte == b'\n').map(|i| i + 1)
 		},
 		NewlineMode::CarriageReturn => bytes.iter().position(|&byte| byte == b'\r').map(|i| i + 1),
-		NewlineMode::CarriageReturnLineFeed => {
-			bytes.windows(2).position(|pair| pair == b"\r\n").map(|i| i + 2)
-		},
+		NewlineMode::CarriageReturnLineFeed => bytes
+			.windows(2)
+			.position(|pair| pair == b"\r\n")
+			.map(|i| i + 2),
 		NewlineMode::UniversalPreserve => {
 			for (index, &byte) in bytes.iter().enumerate() {
 				if byte == b'\n' {
@@ -3509,7 +3505,11 @@ fn logical_line_end(mode: NewlineMode, text: &str, at_eof: bool) -> Option<usize
 				}
 				if byte == b'\r' {
 					if index + 1 < bytes.len() {
-						return Some(if bytes[index + 1] == b'\n' { index + 2 } else { index + 1 });
+						return Some(if bytes[index + 1] == b'\n' {
+							index + 2
+						} else {
+							index + 1
+						});
 					}
 					return at_eof.then_some(index + 1);
 				}
@@ -3525,7 +3525,7 @@ fn text_next_decoded_chunk(
 	receiver: *mut PyObject,
 	buffer: *mut PyObject,
 	mode: NewlineMode,
-) -> Result<Option<String>, *mut PyObject> {
+) -> Result<Option<Vec<u8>>, *mut PyObject> {
 	let object = call_object_method(buffer, "readline", &mut [])?;
 	let bytes = bytes_like_bytes(object).map_err(raise_bio)?;
 	if bytes.is_empty() {
@@ -3539,12 +3539,14 @@ fn text_next_decoded_chunk(
 	};
 	let encoding = text_encoding_attr(receiver);
 	let errors = text_errors_attr(receiver);
-	match super::codecs::decode_bytes_to_string(&translated, &encoding, &errors) {
-		Ok(text) => Ok(Some(text)),
-		Err(()) => Err(ptr::null_mut()),
+	let decoded = super::codecs::decode_object(&translated, &encoding, &errors);
+	if decoded.is_null() {
+		return Err(decoded);
 	}
+	text_bytes(decoded)
+		.map(Some)
+		.ok_or_else(|| raise_type_error("decoded stream chunk must be str"))
 }
-
 
 unsafe extern "C" fn text_wrapper_read_method(
 	argv: *mut *mut PyObject,
@@ -3589,17 +3591,17 @@ unsafe extern "C" fn text_wrapper_read_method(
 	if pending.is_empty() {
 		return text_bytes_to_object(args[0], bytes, mode);
 	}
-	if let Err(error) = set_text_pending(args[0], "") {
+	if let Err(error) = set_text_pending(args[0], b"") {
 		return error;
 	}
 	let rest = text_bytes_to_object(args[0], bytes, mode);
 	if rest.is_null() {
 		return ptr::null_mut();
 	}
-	let Some(rest) = (unsafe { type_::unicode_text(rest) }) else {
+	let Some(rest) = text_bytes(rest) else {
 		return raise_type_error("decoded stream chunk must be str");
 	};
-	alloc_str(&format!("{pending}{rest}"))
+	abi::surrogate::alloc([pending, rest].concat())
 }
 
 unsafe extern "C" fn text_wrapper_readline_method(
@@ -3637,10 +3639,10 @@ unsafe extern "C" fn text_wrapper_readline_method(
 			break (pending, rest);
 		}
 		if at_eof {
-			break (pending, String::new());
+			break (pending, Vec::new());
 		}
 		match text_next_decoded_chunk(receiver, buffer, mode) {
-			Ok(Some(chunk)) => pending.push_str(&chunk),
+			Ok(Some(chunk)) => pending.extend(chunk),
 			Ok(None) => at_eof = true,
 			Err(error) => return error,
 		}
@@ -3648,15 +3650,20 @@ unsafe extern "C" fn text_wrapper_readline_method(
 	// `readline(size)` caps the CHARACTER count; the overflow rejoins the
 	// pending tail.
 	if let Some(limit) = size {
-		if let Some((cut, _)) = line.char_indices().nth(limit) {
-			rest = format!("{}{rest}", &line[cut..]);
+		if let Some((cut, _)) = line
+			.iter()
+			.enumerate()
+			.filter(|(_, b)| **b & 0xc0 != 0x80)
+			.nth(limit)
+		{
+			rest = [&line[cut..], &rest].concat();
 			line.truncate(cut);
 		}
 	}
 	if let Err(error) = set_text_pending(receiver, &rest) {
 		return error;
 	}
-	alloc_str(&line)
+	abi::surrogate::alloc(line)
 }
 
 unsafe extern "C" fn text_wrapper_write_method(
@@ -3680,6 +3687,8 @@ unsafe extern "C" fn text_wrapper_write_method(
 	let mode = text_newline_mode_from_attr(args[0]);
 	let payload = translate_write_newlines(mode, text);
 	let bytes = match encode_write_payload(
+		args[1],
+		mode,
 		&payload,
 		&text_encoding_attr(args[0]),
 		&text_errors_attr(args[0]),
@@ -3765,7 +3774,7 @@ unsafe extern "C" fn text_wrapper_detach_method(
 		Err(error) => return error,
 	};
 	// The pending decoded tail belongs to the buffer being handed back.
-	if let Err(error) = set_text_pending(args[0], "") {
+	if let Err(error) = set_text_pending(args[0], b"") {
 		return error;
 	}
 	if let Err(error) = set_object_attr(args[0], "_pon_buffer", unsafe { abi::pon_none() }) {
@@ -3819,7 +3828,7 @@ unsafe extern "C" fn text_wrapper_seek_method(
 		Err(error) => return error,
 	};
 	// Repositioning invalidates the pending decoded tail.
-	if let Err(error) = set_text_pending(args[0], "") {
+	if let Err(error) = set_text_pending(args[0], b"") {
 		return error;
 	}
 	let mut forwarded: Vec<*mut PyObject> = args[1..].to_vec();
@@ -4514,8 +4523,16 @@ fn open_from_args(args: &[*mut PyObject]) -> Result<*mut PyObject, OpenError> {
 	if !raw_mode.display.contains('b') {
 		raw_mode.display.push('b');
 	}
-	let raw =
-		alloc_file(file, name, raw_mode, None, String::new(), NewlineMode::LineFeed, raw_closefd);
+	let raw = alloc_file(
+		file,
+		name,
+		super::os::bytes_path(args[0]),
+		raw_mode,
+		None,
+		String::new(),
+		NewlineMode::LineFeed,
+		raw_closefd,
+	);
 	if raw.is_null() {
 		return Err(OpenError::Pending);
 	}
@@ -4700,6 +4717,7 @@ fn open_host_file(path: &std::path::Path, mode: &OpenMode) -> Result<File, OpenE
 fn alloc_file(
 	file: File,
 	name: Vec<u8>,
+	name_is_bytes: bool,
 	mode: OpenMode,
 	encoding: Option<String>,
 	errors: String,
@@ -4715,6 +4733,7 @@ fn alloc_file(
 		ob_base: PyObjectHeader::new(ty),
 		file: Some(file),
 		name,
+		name_is_bytes,
 		mode: mode.display,
 		binary: mode.binary,
 		readable: mode.readable,
@@ -4757,13 +4776,19 @@ pub(super) fn std_stream_object(fd: i32, name: &str, readable: bool) -> *mut PyO
 		ob_base: PyObjectHeader::new(text_file_type()),
 		file: Some(file),
 		name: name.as_bytes().to_vec(),
+		name_is_bytes: false,
 		mode: if readable { "r" } else { "w" }.to_owned(),
 		binary: false,
 		readable,
 		writable: !readable,
 		append: false,
 		encoding: Some("utf-8".to_owned()),
-		errors: "strict".to_owned(),
+		errors: if fd == 2 {
+			"backslashreplace"
+		} else {
+			"surrogateescape"
+		}
+		.to_owned(),
 		newline: NewlineMode::LineFeed,
 		newline_seen: 0,
 		line_buffering: false,
@@ -4905,6 +4930,7 @@ unsafe extern "C" fn file_getattro(object: *mut PyObject, name: *mut PyObject) -
 	}
 	match attr {
 		"closed" => unsafe { abi::number::pon_const_bool(i32::from(file.file.is_none())) },
+		"name" if file.name_is_bytes => py_bytes(&file.name),
 		"name" => super::codecs::decode_object(&file.name, "utf-8", "surrogateescape"),
 		"mode" => alloc_str(&file.mode),
 		"encoding" if !file.binary => file
@@ -5699,10 +5725,7 @@ fn bytes_to_python(file: &PyNativeFile, bytes: Vec<u8>) -> *mut PyObject {
 			bytes
 		};
 		let encoding = file.encoding.as_deref().unwrap_or("utf-8");
-		match super::codecs::decode_bytes_to_string(&bytes, encoding, &file.errors) {
-			Ok(text) => alloc_str(&text),
-			Err(()) => ptr::null_mut(),
-		}
+		super::codecs::decode_object(&bytes, encoding, &file.errors)
 	}
 }
 
@@ -5721,8 +5744,13 @@ fn write_object(file: &mut PyNativeFile, object: *mut PyObject) -> Result<i64, F
 		let text = unsafe { type_::unicode_text(object) }
 			.ok_or_else(|| FileOpError::Type("write() argument must be str, not bytes".to_owned()))?;
 		let payload = translate_write_newlines(file.newline, text);
-		let bytes =
-			encode_write_payload(&payload, file.encoding.as_deref().unwrap_or("utf-8"), &file.errors)?;
+		let bytes = encode_write_payload(
+			object,
+			file.newline,
+			&payload,
+			file.encoding.as_deref().unwrap_or("utf-8"),
+			&file.errors,
+		)?;
 		let should_flush = file.write_through
 			|| (file.line_buffering && bytes.iter().any(|byte| matches!(*byte, b'\n' | b'\r')));
 		let handle = file.file.as_mut().ok_or_else(closed_error)?;
@@ -5874,14 +5902,32 @@ fn translate_write_newlines<'a>(mode: NewlineMode, text: &'a str) -> std::borrow
 }
 
 fn encode_write_payload<'a>(
+	object: *mut PyObject,
+	mode: NewlineMode,
 	text: &'a str,
 	encoding: &str,
 	errors: &str,
 ) -> Result<std::borrow::Cow<'a, [u8]>, FileOpError> {
-	if is_utf8_encoding(encoding) {
-		if errors == "replace" && text.contains('\u{FFFD}') {
-			return Ok(std::borrow::Cow::Owned(utf8_replace_error_bytes(text)));
+	if let Some(raw) = abi::surrogate::raw(object) {
+		// Newline translation must precede encoding, including for escape codecs.
+		let newline = translate_write_newlines(mode, "\n");
+		let translated = if newline == "\n" || !raw.contains(&b'\n') {
+			object
+		} else {
+			abi::surrogate::alloc(
+				raw.split(|b| *b == b'\n')
+					.collect::<Vec<_>>()
+					.join(newline.as_bytes()),
+			)
+		};
+		if translated.is_null() {
+			return Err(FileOpError::Pending);
 		}
+		return super::codecs::encode_object(translated, text, encoding, errors)
+			.map(std::borrow::Cow::Owned)
+			.map_err(|()| FileOpError::Pending);
+	}
+	if is_utf8_encoding(encoding) {
 		return Ok(std::borrow::Cow::Borrowed(text.as_bytes()));
 	}
 	super::codecs::encode_str_to_vec(text, encoding, errors)
@@ -5892,19 +5938,6 @@ fn encode_write_payload<'a>(
 /// Fast-path predicate for the zero-copy UTF-8 write leg above.
 fn is_utf8_encoding(encoding: &str) -> bool {
 	encoding.eq_ignore_ascii_case("utf-8") || encoding.eq_ignore_ascii_case("utf8")
-}
-
-fn utf8_replace_error_bytes(text: &str) -> Vec<u8> {
-	let mut out = Vec::with_capacity(text.len());
-	for ch in text.chars() {
-		if ch == '\u{FFFD}' {
-			out.push(b'?');
-		} else {
-			let mut buffer = [0_u8; 4];
-			out.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
-		}
-	}
-	out
 }
 
 fn reconfigure_str_option<'a>(

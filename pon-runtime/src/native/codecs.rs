@@ -1544,6 +1544,10 @@ pub(crate) fn encode_object(
 		return encode_str_to_vec(text, encoding, errors);
 	};
 	let codec = builtin_codec(&collapse_normalize(encoding));
+	if codec.is_none() {
+		CoreError::Encode(format!("'{encoding}' cannot encode surrogate strings")).raise();
+		return Err(());
+	}
 	let mut out = Vec::new();
 	let mut start = 0;
 	for (index, (offset, _)) in text.char_indices().enumerate() {

@@ -1,5 +1,10 @@
 //! Native `os` module seed for WS-IMPORT.
 
+use std::{
+	os::unix::ffi::OsStrExt,
+	path::{Path, PathBuf},
+};
+
 use num_traits::ToPrimitive;
 
 use super::install_module;
@@ -1337,6 +1342,31 @@ const CONFSTR_NAMES: &[(&str, i32)] = &[
 	("CS_XBS5_LPBIG_OFFBIG_LINTFLAGS", 1115),
 ];
 
+#[cfg(target_os = "linux")]
+const PATHCONF_NAMES: &[(&str, i32)] = &[
+	("PC_ALLOC_SIZE_MIN", libc::_PC_ALLOC_SIZE_MIN),
+	("PC_ASYNC_IO", libc::_PC_ASYNC_IO),
+	("PC_CHOWN_RESTRICTED", libc::_PC_CHOWN_RESTRICTED),
+	("PC_FILESIZEBITS", libc::_PC_FILESIZEBITS),
+	("PC_LINK_MAX", libc::_PC_LINK_MAX),
+	("PC_MAX_CANON", libc::_PC_MAX_CANON),
+	("PC_MAX_INPUT", libc::_PC_MAX_INPUT),
+	("PC_NAME_MAX", libc::_PC_NAME_MAX),
+	("PC_NO_TRUNC", libc::_PC_NO_TRUNC),
+	("PC_PATH_MAX", libc::_PC_PATH_MAX),
+	("PC_PIPE_BUF", libc::_PC_PIPE_BUF),
+	("PC_PRIO_IO", libc::_PC_PRIO_IO),
+	("PC_REC_INCR_XFER_SIZE", libc::_PC_REC_INCR_XFER_SIZE),
+	("PC_REC_MAX_XFER_SIZE", libc::_PC_REC_MAX_XFER_SIZE),
+	("PC_REC_MIN_XFER_SIZE", libc::_PC_REC_MIN_XFER_SIZE),
+	("PC_REC_XFER_ALIGN", libc::_PC_REC_XFER_ALIGN),
+	("PC_SOCK_MAXBUF", libc::_PC_SOCK_MAXBUF),
+	("PC_SYMLINK_MAX", libc::_PC_SYMLINK_MAX),
+	("PC_SYNC_IO", libc::_PC_SYNC_IO),
+	("PC_VDISABLE", libc::_PC_VDISABLE),
+];
+
+#[cfg(not(target_os = "linux"))]
 const PATHCONF_NAMES: &[(&str, i32)] = &[
 	("PC_ALLOC_SIZE_MIN", 16),
 	("PC_ASYNC_IO", 17),
@@ -1539,6 +1569,8 @@ const SYSCONF_NAMES: &[(&str, i32)] = &[
 	("SC_WORD_BIT", libc::_SC_WORD_BIT),
 ];
 
+// Legacy Darwin selectors. Audit these against the target SDK before adding
+// other hosts.
 #[cfg(not(target_os = "linux"))]
 const SYSCONF_NAMES: &[(&str, i32)] = &[
 	("SC_2_CHAR_TERM", 20),
@@ -1673,11 +1705,8 @@ fn environ_mapping(module: &str) -> Result<*mut PyObject, String> {
 		Vec::new(),
 	)?;
 	for (key, value) in std::env::vars_os() {
-		let key = key.to_string_lossy();
-		let value = value.to_string_lossy();
-		// SAFETY: String allocation helpers copy the bytes; NULL is checked below.
-		let key_obj = unsafe { pon_const_str(key.as_ptr(), key.len()) };
-		let value_obj = unsafe { pon_const_str(value.as_ptr(), value.len()) };
+		let key_obj = walk_str(Path::new(&key));
+		let value_obj = walk_str(Path::new(&value));
 		if key_obj.is_null() || value_obj.is_null() {
 			return Err(format!("failed to allocate {module}.environ entry"));
 		}
@@ -2337,15 +2366,17 @@ fn runtime_object_type() -> *mut crate::object::PyType {
 #[repr(C)]
 struct PyScandirIterator {
 	ob_base: crate::object::PyObjectHeader,
-	path:    String,
+	binary:  bool,
+	path:    PathBuf,
 	entries: Option<std::fs::ReadDir>,
 }
 
 #[repr(C)]
 struct PyDirEntry {
 	ob_base:       crate::object::PyObjectHeader,
-	name:          String,
-	path:          String,
+	binary:        bool,
+	name:          PathBuf,
+	path:          PathBuf,
 	inode:         Option<i64>,
 	stat_follow:   Option<CachedStat>,
 	stat_nofollow: Option<CachedStat>,
@@ -2446,20 +2477,22 @@ unsafe fn direntry_receiver<'a>(object: *mut PyObject) -> Option<&'a mut PyDirEn
 	}
 }
 
-fn alloc_scandir_iterator(path: String, entries: std::fs::ReadDir) -> *mut PyObject {
+fn alloc_scandir_iterator(binary: bool, path: PathBuf, entries: std::fs::ReadDir) -> *mut PyObject {
 	Box::into_raw(Box::new(PyScandirIterator {
 		ob_base: crate::object::PyObjectHeader::new(scandir_iterator_type()),
+		binary,
 		path,
 		entries: Some(entries),
 	}))
 	.cast::<PyObject>()
 }
 
-fn alloc_direntry(parent: &str, entry: std::fs::DirEntry) -> *mut PyObject {
-	let name = entry.file_name().to_string_lossy().into_owned();
-	let path = walk_join(parent, &name);
+fn alloc_direntry(binary: bool, parent: &Path, entry: std::fs::DirEntry) -> *mut PyObject {
+	let name = PathBuf::from(entry.file_name());
+	let path = parent.join(&name);
 	Box::into_raw(Box::new(PyDirEntry {
 		ob_base: crate::object::PyObjectHeader::new(direntry_type()),
+		binary,
 		name,
 		path,
 		inode: direntry_inode(&entry),
@@ -2494,9 +2527,9 @@ unsafe extern "C" fn scandir_next(object: *mut PyObject) -> *mut PyObject {
 		return unsafe { crate::abi::exc::pon_raise_stop_iteration(std::ptr::null_mut()) };
 	};
 	match entries.next() {
-		Some(Ok(entry)) => alloc_direntry(&iterator.path, entry),
+		Some(Ok(entry)) => alloc_direntry(iterator.binary, &iterator.path, entry),
 		Some(Err(error)) => {
-			raise_errno(error.raw_os_error().unwrap_or(libc::EIO), Some(&iterator.path))
+			raise_errno(error.raw_os_error().unwrap_or(libc::EIO), iterator.path.to_str())
 		},
 		None => {
 			iterator.entries = None;
@@ -2532,8 +2565,8 @@ unsafe extern "C" fn direntry_getattro(
 		return raise_type_error("os.DirEntry receiver is invalid");
 	};
 	match name_text {
-		"name" => walk_str(&entry.name),
-		"path" => walk_str(&entry.path),
+		"name" => path_result(entry.name.as_os_str().as_bytes(), entry.binary),
+		"path" => path_result(entry.path.as_os_str().as_bytes(), entry.binary),
 		"inode" => bound_os_method(object, "inode", direntry_inode_method),
 		"is_dir" => bound_direntry_follow_method(object, "is_dir", direntry_is_dir_method),
 		"is_file" => bound_direntry_follow_method(object, "is_file", direntry_is_file_method),
@@ -2777,7 +2810,7 @@ unsafe extern "C" fn direntry_inode_method(argv: *mut *mut PyObject, argc: usize
 		None => match entry.cached_stat(false) {
 			Ok(stat) => stat.fields.st_ino,
 			Err(error) => {
-				return raise_errno(error.raw_os_error().unwrap_or(libc::EIO), Some(&entry.path));
+				return raise_errno(error.raw_os_error().unwrap_or(libc::EIO), entry.path.to_str());
 			},
 		},
 	};
@@ -2815,7 +2848,7 @@ fn direntry_kind_predicate(
 	match entry.cached_stat(follow_symlinks) {
 		Ok(stat) => bool_object(stat.kind == expected),
 		Err(error) if is_missing_entry_error(&error) => bool_object(false),
-		Err(error) => raise_errno(error.raw_os_error().unwrap_or(libc::EIO), Some(&entry.path)),
+		Err(error) => raise_errno(error.raw_os_error().unwrap_or(libc::EIO), entry.path.to_str()),
 	}
 }
 
@@ -2833,7 +2866,7 @@ unsafe extern "C" fn direntry_is_symlink_method(
 	match entry.cached_stat(false) {
 		Ok(stat) => bool_object(stat.kind == CachedFileKind::Symlink),
 		Err(error) if is_missing_entry_error(&error) => bool_object(false),
-		Err(error) => raise_errno(error.raw_os_error().unwrap_or(libc::EIO), Some(&entry.path)),
+		Err(error) => raise_errno(error.raw_os_error().unwrap_or(libc::EIO), entry.path.to_str()),
 	}
 }
 
@@ -2848,7 +2881,7 @@ unsafe extern "C" fn direntry_stat_method(argv: *mut *mut PyObject, argc: usize)
 	};
 	match entry.cached_stat(follow_symlinks) {
 		Ok(stat) => stat_result_from_fields(stat.fields),
-		Err(error) => raise_errno(error.raw_os_error().unwrap_or(libc::EIO), Some(&entry.path)),
+		Err(error) => raise_errno(error.raw_os_error().unwrap_or(libc::EIO), entry.path.to_str()),
 	}
 }
 
@@ -2863,7 +2896,7 @@ unsafe extern "C" fn direntry_fspath_method(
 	if !args.is_empty() {
 		return raise_type_error("__fspath__() takes no arguments");
 	}
-	walk_str(&entry.path)
+	path_result(entry.path.as_os_str().as_bytes(), entry.binary)
 }
 
 unsafe extern "C" fn direntry_repr_method(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
@@ -2881,8 +2914,10 @@ unsafe extern "C" fn direntry_repr(object: *mut PyObject) -> *mut PyObject {
 	let Some(entry) = (unsafe { direntry_receiver(object) }) else {
 		return raise_type_error("os.DirEntry receiver is invalid");
 	};
-	let text = format!("<DirEntry '{}'>", entry.name);
-	walk_str(&text)
+	let mut text = b"<DirEntry '".to_vec();
+	text.extend_from_slice(entry.name.as_os_str().as_bytes());
+	text.extend_from_slice(b"'>");
+	super::codecs::decode_object(&text, "utf-8", "surrogateescape")
 }
 
 fn raise_type_error(message: &str) -> *mut PyObject {
@@ -2892,6 +2927,7 @@ fn raise_type_error(message: &str) -> *mut PyObject {
 #[repr(C)]
 struct PyWalk {
 	ob_base:           crate::object::PyObjectHeader,
+	binary:            bool,
 	stack:             Vec<WalkStackEntry>,
 	pending_topdown:   Option<PendingTopDown>,
 	topdown:           bool,
@@ -2901,24 +2937,24 @@ struct PyWalk {
 }
 
 enum WalkStackEntry {
-	Path(String),
-	Yield { top: String, dirs: Vec<String>, files: Vec<String> },
+	Path(PathBuf),
+	Yield { top: PathBuf, dirs: Vec<PathBuf>, files: Vec<PathBuf> },
 }
 
 struct PendingTopDown {
-	top:      String,
+	top:      PathBuf,
 	dirnames: *mut PyObject,
 }
 
 struct WalkScan {
-	dirs:      Vec<String>,
-	files:     Vec<String>,
-	walk_dirs: Vec<String>,
+	dirs:      Vec<PathBuf>,
+	files:     Vec<PathBuf>,
+	walk_dirs: Vec<PathBuf>,
 }
 
 struct WalkIoError {
 	errno: i32,
-	path:  String,
+	path:  PathBuf,
 }
 
 impl crate::gcroot::HeldRoots for PyWalk {
@@ -2962,7 +2998,8 @@ unsafe fn walk_receiver<'a>(object: *mut PyObject) -> Option<&'a mut PyWalk> {
 }
 
 fn alloc_walk(
-	top: String,
+	binary: bool,
+	top: PathBuf,
 	topdown: bool,
 	onerror: *mut PyObject,
 	followlinks: bool,
@@ -2970,6 +3007,7 @@ fn alloc_walk(
 ) -> *mut PyObject {
 	let object = Box::into_raw(Box::new(PyWalk {
 		ob_base: crate::object::PyObjectHeader::new(walk_type()),
+		binary,
 		stack: vec![WalkStackEntry::Path(top)],
 		pending_topdown: None,
 		topdown,
@@ -2987,7 +3025,7 @@ unsafe extern "C" fn os_walk(argv: *mut *mut PyObject, argc: usize) -> *mut PyOb
 	if args.len() != 4 {
 		return crate::abi::return_null_with_error("os.walk expected 1 to 4 arguments");
 	}
-	let top = match path_arg(args[0], "walk") {
+	let top = match native_path(args[0]) {
 		Ok(path) => path,
 		Err(error) => return error,
 	};
@@ -3009,7 +3047,7 @@ unsafe extern "C" fn os_walk(argv: *mut *mut PyObject, argc: usize) -> *mut PyOb
 			Err(error) => return error,
 		}
 	};
-	alloc_walk(top, topdown, onerror, followlinks, symlinks_as_files)
+	alloc_walk(bytes_path(args[0]), top, topdown, onerror, followlinks, symlinks_as_files)
 }
 
 fn truth_arg(object: *mut PyObject) -> Result<bool, *mut PyObject> {
@@ -3032,7 +3070,9 @@ unsafe extern "C" fn walk_next(object: *mut PyObject) -> *mut PyObject {
 			return unsafe { crate::abi::exc::pon_raise_stop_iteration(std::ptr::null_mut()) };
 		};
 		match entry {
-			WalkStackEntry::Yield { top, dirs, files } => return build_walk_tuple(&top, dirs, files),
+			WalkStackEntry::Yield { top, dirs, files } => {
+				return build_walk_tuple(walk.binary, &top, dirs, files);
+			},
 			WalkStackEntry::Path(top) => {
 				let scan =
 					match scan_walk_dir(&top, walk.topdown, walk.followlinks, walk.symlinks_as_files) {
@@ -3067,11 +3107,11 @@ fn enqueue_pending_topdown(walk: &mut PyWalk) -> Result<(), *mut PyObject> {
 		Err(message) => return Err(crate::abi::return_null_with_error(message)),
 	};
 	for name_object in names.into_iter().rev() {
-		let name = match path_arg(name_object, "walk") {
+		let name = match native_path(name_object) {
 			Ok(name) => name,
 			Err(error) => return Err(error),
 		};
-		let child = walk_join(&pending.top, &name);
+		let child = pending.top.join(&name);
 		if walk.followlinks || walk.symlinks_as_files || !path_is_symlink(&child) {
 			walk.stack.push(WalkStackEntry::Path(child));
 		}
@@ -3079,10 +3119,10 @@ fn enqueue_pending_topdown(walk: &mut PyWalk) -> Result<(), *mut PyObject> {
 	Ok(())
 }
 
-fn yield_topdown(walk: &mut PyWalk, top: String, scan: WalkScan) -> *mut PyObject {
-	let top_object = walk_str(&top);
-	let dirnames = super::builtins_batch::build_str_list(scan.dirs);
-	let filenames = super::builtins_batch::build_str_list(scan.files);
+fn yield_topdown(walk: &mut PyWalk, top: PathBuf, scan: WalkScan) -> *mut PyObject {
+	let top_object = path_result(top.as_os_str().as_bytes(), walk.binary);
+	let dirnames = walk_names(walk.binary, scan.dirs);
+	let filenames = walk_names(walk.binary, scan.files);
 	if top_object.is_null() || dirnames.is_null() || filenames.is_null() {
 		return std::ptr::null_mut();
 	}
@@ -3090,10 +3130,15 @@ fn yield_topdown(walk: &mut PyWalk, top: String, scan: WalkScan) -> *mut PyObjec
 	build_walk_tuple_objects(top_object, dirnames, filenames)
 }
 
-fn build_walk_tuple(top: &str, dirs: Vec<String>, files: Vec<String>) -> *mut PyObject {
-	let top_object = walk_str(top);
-	let dirnames = super::builtins_batch::build_str_list(dirs);
-	let filenames = super::builtins_batch::build_str_list(files);
+fn build_walk_tuple(
+	binary: bool,
+	top: &Path,
+	dirs: Vec<PathBuf>,
+	files: Vec<PathBuf>,
+) -> *mut PyObject {
+	let top_object = path_result(top.as_os_str().as_bytes(), binary);
+	let dirnames = walk_names(binary, dirs);
+	let filenames = walk_names(binary, files);
 	build_walk_tuple_objects(top_object, dirnames, filenames)
 }
 
@@ -3109,12 +3154,43 @@ fn build_walk_tuple_objects(
 	unsafe { crate::abi::seq::pon_build_tuple(items.as_mut_ptr(), items.len()) }
 }
 
-fn walk_str(text: &str) -> *mut PyObject {
-	unsafe { pon_const_str(text.as_ptr(), text.len()) }
+fn native_path(object: *mut PyObject) -> Result<PathBuf, *mut PyObject> {
+	let bytes = path_bytes(object)?;
+	c_path(&bytes)?;
+	Ok(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
+}
+
+fn walk_str(path: &Path) -> *mut PyObject {
+	super::codecs::decode_object(path.as_os_str().as_bytes(), "utf-8", "surrogateescape")
+}
+
+fn walk_names(binary: bool, names: Vec<PathBuf>) -> *mut PyObject {
+	let mut items: Vec<_> = names
+		.iter()
+		.map(|path| path_result(path.as_os_str().as_bytes(), binary))
+		.collect();
+	if items.iter().any(|obj| obj.is_null()) {
+		return std::ptr::null_mut();
+	}
+	unsafe { crate::abi::seq::pon_build_list(items.as_mut_ptr(), items.len()) }
+}
+
+pub(super) fn bytes_path(object: *mut PyObject) -> bool {
+	!object.is_null()
+		&& crate::tag::is_heap(object)
+		&& crate::types::bytes_::is_bytes_type(unsafe { (*object).ob_type })
+}
+
+fn path_result(bytes: &[u8], binary: bool) -> *mut PyObject {
+	if binary {
+		unsafe { crate::abi::str_::pon_const_bytes(bytes.as_ptr(), bytes.len()) }
+	} else {
+		super::codecs::decode_object(bytes, "utf-8", "surrogateescape")
+	}
 }
 
 fn scan_walk_dir(
-	top: &str,
+	top: &Path,
 	topdown: bool,
 	followlinks: bool,
 	symlinks_as_files: bool,
@@ -3133,7 +3209,7 @@ fn scan_walk_dir(
 			},
 			Ok(_) | Err(_) => false,
 		};
-		let name = entry.file_name().to_string_lossy().into_owned();
+		let name = PathBuf::from(entry.file_name());
 		if is_dir {
 			dirs.push(name);
 			if !topdown {
@@ -3141,7 +3217,7 @@ fn scan_walk_dir(
 					.as_ref()
 					.is_ok_and(|file_type| file_type.is_symlink());
 				if followlinks || !is_symlink {
-					walk_dirs.push(entry.path().to_string_lossy().into_owned());
+					walk_dirs.push(entry.path());
 				}
 			}
 		} else {
@@ -3151,7 +3227,7 @@ fn scan_walk_dir(
 	Ok(WalkScan { dirs, files, walk_dirs })
 }
 
-fn walk_io_error(error: std::io::Error, path: &str) -> WalkIoError {
+fn walk_io_error(error: std::io::Error, path: &Path) -> WalkIoError {
 	WalkIoError { errno: error.raw_os_error().unwrap_or(libc::EIO), path: path.to_owned() }
 }
 
@@ -3159,7 +3235,7 @@ fn call_walk_onerror(walk: &PyWalk, error: WalkIoError) -> Result<(), *mut PyObj
 	if walk.onerror.is_null() {
 		return Ok(());
 	}
-	let exception = match alloc_errno_exception(error.errno, Some(&error.path)) {
+	let exception = match alloc_errno_exception(error.errno, error.path.to_str()) {
 		Ok(exception) => exception,
 		Err(raised) => return Err(raised),
 	};
@@ -3216,7 +3292,7 @@ unsafe extern "C" fn os_listdir(argv: *mut *mut PyObject, argc: usize) -> *mut P
 		if name == "." || name == ".." {
 			continue;
 		}
-		let object = super::codecs::decode_object(name.as_bytes(), "utf-8", "surrogateescape");
+		let object = path_result(name.as_bytes(), args.first().copied().is_some_and(bytes_path));
 		if object.is_null() {
 			return std::ptr::null_mut();
 		}
@@ -3225,17 +3301,7 @@ unsafe extern "C" fn os_listdir(argv: *mut *mut PyObject, argc: usize) -> *mut P
 	unsafe { crate::abi::seq::pon_build_list(names.as_mut_ptr(), names.len()) }
 }
 
-fn walk_join(top: &str, name: &str) -> String {
-	if name.starts_with('/') {
-		name.to_owned()
-	} else if top.is_empty() || top.ends_with('/') {
-		format!("{top}{name}")
-	} else {
-		format!("{top}/{name}")
-	}
-}
-
-fn path_is_symlink(path: &str) -> bool {
+fn path_is_symlink(path: &Path) -> bool {
 	std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
 }
 
@@ -4824,11 +4890,7 @@ unsafe extern "C" fn os_chdir(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 /// are decoded lossily rather than with CPython's `surrogateescape`.
 unsafe extern "C" fn os_getcwd(_argv: *mut *mut PyObject, _argc: usize) -> *mut PyObject {
 	match std::env::current_dir() {
-		Ok(path) => {
-			let text = path.to_string_lossy();
-			// SAFETY: String allocation helper follows the NULL-sentinel contract.
-			unsafe { pon_const_str(text.as_ptr(), text.len()) }
-		},
+		Ok(path) => walk_str(&path),
 		Err(error) => raise_errno(error.raw_os_error().unwrap_or(libc::EIO), None),
 	}
 }
@@ -5249,17 +5311,13 @@ unsafe extern "C" fn os_readlink(argv: *mut *mut PyObject, argc: usize) -> *mut 
 	if args.len() != 1 {
 		return crate::abi::return_null_with_error("os.readlink expected one argument");
 	}
-	let path = match path_arg(args[0], "readlink") {
-		Ok(path) => path,
-		Err(error) => return error,
+	let path = match native_path(args[0]) {
+		Ok(p) => p,
+		Err(e) => return e,
 	};
 	match std::fs::read_link(&path) {
-		Ok(target) => {
-			let text = target.to_string_lossy();
-			// SAFETY: String allocation helper follows the NULL-sentinel contract.
-			unsafe { pon_const_str(text.as_ptr(), text.len()) }
-		},
-		Err(error) => raise_errno(error.raw_os_error().unwrap_or(libc::EIO), Some(&path)),
+		Ok(target) => path_result(target.as_os_str().as_bytes(), bytes_path(args[0])),
+		Err(error) => raise_errno(error.raw_os_error().unwrap_or(libc::EIO), path.to_str()),
 	}
 }
 unsafe extern "C" fn os_fchdir(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
@@ -6283,17 +6341,15 @@ fn confname_arg(
 				});
 		}
 	}
-	let value = if crate::tag::is_small_int(object) {
-		libc::c_int::try_from(crate::tag::untag_small_int(object)).ok()
+	// CPython accepts integer-like selectors via the __index__ protocol.
+	let int = unsafe { crate::abi::number::pon_index(object) };
+	if int.is_null() {
+		return Err(int);
+	}
+	let value = if crate::tag::is_small_int(int) {
+		libc::c_int::try_from(crate::tag::untag_small_int(int)).ok()
 	} else {
-		// SAFETY: The caller supplies a live, non-immediate Python argument.
-		let Some(number) = (unsafe { crate::types::int::to_bigint_including_bool(object) }) else {
-			return Err(crate::abi::exc::raise_kind_error_text(
-				ExceptionKind::TypeError,
-				"configuration names must be strings or integers",
-			));
-		};
-		number.to_i32()
+		unsafe { crate::types::int::to_bigint_including_bool(int) }.and_then(|n| n.to_i32())
 	};
 	value.ok_or_else(|| {
 		crate::abi::exc::raise_kind_error_text(
@@ -6344,11 +6400,16 @@ unsafe extern "C" fn os_pathconf(argv: *mut *mut PyObject, argc: usize) -> *mut 
 	if args.len() != 2 {
 		return crate::abi::return_null_with_error("os.pathconf expected two arguments");
 	}
+	if crate::tag::is_small_int(args[0])
+		|| unsafe { crate::types::int::to_bigint_including_bool(args[0]) }.is_some()
+	{
+		return unsafe { os_fpathconf(argv, argc) };
+	}
 	let path = match path_arg(args[0], "pathconf") {
 		Ok(path) => path,
 		Err(error) => return error,
 	};
-	let name = match int_arg(args[1], "pathconf name") {
+	let name = match confname_arg(args[1], PATHCONF_NAMES) {
 		Ok(value) => value,
 		Err(error) => return error,
 	};
@@ -6370,7 +6431,7 @@ unsafe extern "C" fn os_fpathconf(argv: *mut *mut PyObject, argc: usize) -> *mut
 		Ok(value) => value,
 		Err(error) => return error,
 	};
-	let name = match int_arg(args[1], "fpathconf name") {
+	let name = match confname_arg(args[1], PATHCONF_NAMES) {
 		Ok(value) => value,
 		Err(error) => return error,
 	};
@@ -7295,19 +7356,19 @@ unsafe extern "C" fn os_scandir(argv: *mut *mut PyObject, argc: usize) -> *mut P
 		return crate::abi::return_null_with_error("os.scandir expected at most one argument");
 	}
 	let path = if args.first().copied().is_none_or(is_none_value) {
-		".".to_owned()
+		PathBuf::from(".")
 	} else {
-		match path_arg(args[0], "scandir") {
+		match native_path(args[0]) {
 			Ok(path) => path,
 			Err(error) => return error,
 		}
 	};
-	if let Err(error) = c_path(&path) {
-		return error;
-	}
+
 	match std::fs::read_dir(&path) {
-		Ok(entries) => alloc_scandir_iterator(path, entries),
-		Err(error) => raise_errno(error.raw_os_error().unwrap_or(libc::EIO), Some(&path)),
+		Ok(entries) => {
+			alloc_scandir_iterator(args.first().copied().is_some_and(bytes_path), path, entries)
+		},
+		Err(error) => raise_errno(error.raw_os_error().unwrap_or(libc::EIO), path.to_str()),
 	}
 }
 

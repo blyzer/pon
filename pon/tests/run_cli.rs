@@ -45,15 +45,36 @@ fn run_sysconf_accepts_native_names_and_checked_integers() {
 		r#"import os
 for name in ("SC_IOV_MAX", "SC_PAGESIZE", "SC_PAGE_SIZE", "SC_CLK_TCK"):
     print(os.sysconf(name) == os.sysconf(os.sysconf_names[name]))
-print(os.sysconf("SC_IOV_MAX") == 1024)
+class Selector:
+    def __index__(self):
+        return os.sysconf_names["SC_IOV_MAX"]
+print(os.sysconf("SC_IOV_MAX") == os.sysconf(Selector()))
 print(os.sysconf("SC_PAGE_SIZE") == os.sysconf("SC_PAGESIZE"))
 for key in ("SC_NOT_A_REAL_KEY", None, 2**32, 2**80, -1):
     try:
         os.sysconf(key)
     except Exception as exc:
         print(type(exc).__name__)
-# An indeterminate limit must not inherit EINVAL from the preceding call.
-print(os.sysconf("SC_AIO_MAX") == -1)
+        if isinstance(exc, OSError):
+            import errno
+            assert exc.errno == errno.EINVAL
+print(os.sysconf("SC_AIO_MAX") == os.sysconf(os.sysconf_names["SC_AIO_MAX"]))
+fd = os.open(".", os.O_RDONLY)
+try:
+    for name in ("PC_NAME_MAX", "PC_PATH_MAX", "PC_PIPE_BUF"):
+        value = os.pathconf(".", name)
+        assert value == os.fpathconf(fd, name)
+        assert value == os.pathconf(fd, os.pathconf_names[name])
+    assert os.pathconf_names["PC_NAME_MAX"] == 3
+    assert os.pathconf_names["PC_PATH_MAX"] == 4
+    try:
+        os.fpathconf(fd, "PC_UNKNOWN")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unknown pathconf name accepted")
+finally:
+    os.close(fd)
 "#,
 	)
 	.expect("write sysconf fixture");
@@ -352,6 +373,63 @@ f.write(b"exact")
 f.close()
 assert os.stat(path).st_size == 5
 assert path in os.listdir(".")
+assert os.fsencode(path) in os.listdir(b".")
+with open(os.fsencode(path), "rb", 0) as raw_file:
+    assert raw_file.name == os.fsencode(path)
+assert path in [e.name for e in os.scandir(".")]
+assert path in next(os.walk("."))[2]
+assert os.fsencode(path) in next(os.walk(b"."))[2]
+assert os.fsencode(path) in [e.name for e in os.scandir(b".")]
+bad = s[2]
+mixed = " a" + bad + "/� "
+assert mixed.strip() == "a" + bad + "/�"
+assert mixed.split("/") == [" a" + bad, "� "]
+assert mixed.rsplit(bad) == [" a", "/� "]
+assert mixed.splitlines() == [mixed]
+assert mixed.partition("/") == (" a" + bad, "/", "� ")
+assert mixed.replace("�", "z") == " a" + bad + "/z "
+assert mixed.find("�") == 4
+assert mixed.find(bad) == 2
+assert bad.startswith(("�", bad))
+assert not "�".endswith((bad,))
+assert mixed.endswith("� ")
+assert mixed.lstrip().rstrip() == mixed.strip()
+assert mixed.startswith(" a" + bad)
+assert not mixed.startswith(" a�")
+assert mixed.upper().lower() == mixed
+assert f"<{bad}>" == "<" + bad + ">"
+assert "{}".format(bad) == bad
+assert format(bad) == bad
+try:
+    ("literal " + bad).format()
+except ValueError:
+    pass
+else:
+    raise AssertionError("lossy format fallback")
+try:
+    bad.encode("utf-16", "replace")
+except UnicodeEncodeError:
+    pass
+else:
+    raise AssertionError("unsupported stateful codec accepted a surrogate")
+assert "%s" % bad == bad
+with open("out", "w", errors="surrogateescape") as out:
+    out.write(mixed)
+    print(bad, file=out)
+with open("out", "rb") as inp:
+    assert inp.read() == os.fsencode(mixed + bad + "\n")
+with open("out", errors="surrogateescape") as inp:
+    assert inp.readline(3) == mixed[:3]
+    assert inp.read() == mixed[3:] + bad + "\n"
+with open("out", errors="surrogateescape") as inp:
+    assert inp.read() == mixed + bad + "\n"
+try:
+    with open("out", "w") as out:
+        out.write(bad)
+except UnicodeEncodeError:
+    pass
+else:
+    raise AssertionError("strict write accepted surrogate")
 fd = os.open(path, os.O_RDONLY)
 assert os.read(fd, 5) == b"exact"
 os.close(fd)

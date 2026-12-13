@@ -545,8 +545,10 @@ unsafe extern "C" fn str_iter_next_slot(object: *mut PyObject) -> *mut PyObject 
 	let start = iter.byte_index;
 	iter.byte_index += ch.len_utf8();
 	if ch == char::REPLACEMENT_CHARACTER {
-		if let Some(raw) = super::surrogate::raw(iter.text) {
-			return super::surrogate::alloc(raw[start..iter.byte_index].to_vec());
+		if let Some(item) = super::surrogate::with_raw(iter.text, |raw| {
+			raw.map(|r| r[start..iter.byte_index].to_vec())
+		}) {
+			return super::surrogate::alloc(item);
 		}
 	}
 	let mut buf = [0u8; 4];
@@ -2379,7 +2381,18 @@ pub unsafe extern "C" fn pon_str_repeat(value: *mut PyObject, count: isize) -> *
 	crate::untag_prelude!(value);
 	super::catch_object_helper(|| match expect_str(value) {
 		Ok(text) => match super::surrogate::raw(value) {
-			Some(raw) => super::surrogate::alloc(raw.repeat(count.max(0) as usize)),
+			Some(raw) => {
+				let count = count.max(0) as usize;
+				let mut out = Vec::new();
+				let capacity = raw.len().saturating_mul(count).saturating_mul(2);
+				if out.try_reserve_exact(capacity).is_err() {
+					return raise_value_error("repeated string is too long");
+				}
+				for _ in 0..count {
+					out.extend_from_slice(&raw);
+				}
+				super::surrogate::alloc(out)
+			},
 			None => alloc_str_object(&str_type::repeat(&text, count)),
 		},
 		Err(message) => super::return_null_with_error(message),
@@ -2463,7 +2476,7 @@ pub unsafe extern "C" fn pon_build_fstring(
 	len: usize,
 ) -> *mut PyObject {
 	super::catch_object_helper(|| match render_fstring(parts, len) {
-		Ok(text) => alloc_str_object(&text),
+		Ok(text) => super::surrogate::alloc(text),
 		Err(message) => super::return_null_with_error(message),
 	})
 }
@@ -2489,6 +2502,107 @@ pub unsafe extern "C" fn pon_build_template(
 			Err(message) => super::return_null_with_error(message),
 		}
 	})
+}
+
+// Rust strings cannot represent lone surrogates. For operations that only
+// copy, compare or case-map characters, use a collision-checked private-use
+// range for this call only. Never expose that representation to format hooks.
+fn escaped_method(
+	method: StrMethodId,
+	receiver: *mut PyObject,
+	args: &[*mut PyObject],
+) -> *mut PyObject {
+	if matches!(
+		method,
+		STR_METHOD_FORMAT | STR_METHOD_FORMAT_MAP | STR_METHOD_TRANSLATE | STR_METHOD_MAKETRANS
+	) {
+		if method == STR_METHOD_FORMAT
+			&& borrow_str(receiver) == Ok("{}")
+			&& args.len() == 1
+			&& super::surrogate::has(args[0])
+		{
+			return args[0];
+		}
+		return raise_value_error("unsupported operation on a surrogate string");
+	}
+	const BASE: u32 = 0xf0000;
+	let project = |obj| -> Result<*mut PyObject, ()> {
+		if !crate::tag::is_heap(obj) {
+			return Ok(obj);
+		}
+		let Ok(view) = borrow_str(obj) else {
+			return Ok(obj);
+		};
+		if view
+			.chars()
+			.any(|c| (BASE..BASE + 128).contains(&(c as u32)))
+		{
+			return Err(());
+		}
+		let Some(raw) = super::surrogate::raw(obj) else {
+			return Ok(obj);
+		};
+		let text: String = view
+			.char_indices()
+			.map(|(i, c)| match super::surrogate::escaped_byte(&raw[i..]) {
+				Some(b) => char::from_u32(BASE + u32::from(b - 128)).unwrap(),
+				None => c,
+			})
+			.collect();
+		Ok(alloc_str_object(&text))
+	};
+	let Ok(projected) = project(receiver) else {
+		return raise_value_error("surrogate projection collides with private-use text");
+	};
+	let Ok(mut inputs) = args
+		.iter()
+		.copied()
+		.map(project)
+		.collect::<Result<Vec<_>, _>>()
+	else {
+		return raise_value_error("surrogate projection collides with private-use text");
+	};
+	if projected.is_null() || inputs.iter().any(|v| v.is_null()) {
+		return ptr::null_mut();
+	}
+	let result = unsafe { pon_str_method(method, projected, inputs.as_mut_ptr(), inputs.len()) };
+	if result.is_null() {
+		return result;
+	}
+	let restore = |obj| {
+		let Ok(text) = borrow_str(obj) else {
+			return obj;
+		};
+		let mut bytes = Vec::with_capacity(text.len());
+		for ch in text.chars() {
+			if (BASE..BASE + 128).contains(&(ch as u32)) {
+				super::surrogate::push_byte(&mut bytes, (ch as u32 - BASE) as u8 + 128);
+			} else {
+				bytes.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+			}
+		}
+		super::surrogate::alloc(bytes)
+	};
+	if matches!(method, STR_METHOD_SPLIT | STR_METHOD_RSPLIT | STR_METHOD_SPLITLINES) {
+		let Some(items) = (unsafe { super::seq::exact_list_slice(result) }) else {
+			return result;
+		};
+		let mut values: Vec<_> = items.iter().copied().map(restore).collect();
+		if values.iter().any(|v| v.is_null()) {
+			return ptr::null_mut();
+		}
+		return unsafe { super::seq::pon_build_list(values.as_mut_ptr(), values.len()) };
+	}
+	if matches!(method, STR_METHOD_PARTITION | STR_METHOD_RPARTITION) {
+		if let Some([a, b, c]) = unsafe { super::seq::exact_tuple_slice(result) } {
+			return alloc_tuple3(restore(*a), restore(*b), restore(*c));
+		}
+	}
+	if crate::tag::is_heap(result) {
+		restore(result)
+	} else {
+		result
+	}
 }
 
 /// Dispatches representative `str` methods.
@@ -2520,6 +2634,28 @@ pub unsafe extern "C" fn pon_str_method(
 		let Some(args) = raw_args(argv, argc) else {
 			return super::return_null_with_error("str method argv pointer is null");
 		};
+		// Tuple affixes may contain escaped strings even if the receiver is plain.
+		if matches!(method, STR_METHOD_STARTSWITH | STR_METHOD_ENDSWITH)
+			&& let Some(&first) = args.first()
+			&& crate::tag::is_heap(first)
+			&& let Some(items) = unsafe { super::seq::exact_tuple_slice(first) }
+			&& (super::surrogate::has(original) || items.iter().copied().any(super::surrogate::has))
+		{
+			let mut one = args.to_vec();
+			for &item in items {
+				one[0] = item;
+				let result = unsafe { pon_str_method(method, original, one.as_mut_ptr(), one.len()) };
+				if result.is_null() || unsafe { super::pon_is_true(result) } != 0 {
+					return result;
+				}
+			}
+			return unsafe { super::pon_const_bool(0) };
+		}
+		if !matches!(method, STR_METHOD_JOIN | STR_METHOD_ENCODE)
+			&& (super::surrogate::has(original) || args.iter().copied().any(super::surrogate::has))
+		{
+			return escaped_method(method, original, args);
+		}
 		match method {
 			STR_METHOD_SPLIT => str_split_method(&receiver, args),
 			STR_METHOD_JOIN => str_join_method(original, &receiver, args),
@@ -2668,18 +2804,26 @@ pub unsafe extern "C" fn pon_bytes_method(
 	})
 }
 
-fn render_fstring(parts: *const super::FStrPartRaw, len: usize) -> Result<String, String> {
-	let parts = raw_fstring_parts(parts, len)?;
-	let mut out = String::new();
-	for part in parts {
+fn render_fstring(parts: *const super::FStrPartRaw, len: usize) -> Result<Vec<u8>, String> {
+	let mut out = Vec::new();
+	for part in raw_fstring_parts(parts, len)? {
 		if part.value.is_null() {
-			out.push_str(raw_utf8(part.literal, part.literal_len)?);
+			out.extend_from_slice(raw_utf8(part.literal, part.literal_len)?.as_bytes());
+			continue;
+		}
+		if matches!(part.conversion, 0 | b's')
+			&& let Some(raw) = super::surrogate::raw(part.value)
+		{
+			if !part.format_spec.is_null() && !borrow_str(part.format_spec)?.is_empty() {
+				raise_value_error("format specifiers on surrogate strings are unsupported");
+				return Err("unsupported surrogate format".to_owned());
+			}
+			out.extend(raw);
 		} else {
-			out.push_str(&super::format::format_value_to_text(
-				part.value,
-				part.conversion,
-				part.format_spec,
-			)?);
+			out.extend(
+				super::format::format_value_to_text(part.value, part.conversion, part.format_spec)?
+					.bytes(),
+			);
 		}
 	}
 	Ok(out)
@@ -3160,9 +3304,7 @@ fn str_maketrans_method(args: &[*mut PyObject]) -> *mut PyObject {
 /// CPython defers value checking to `str.translate`, and the dict leg of
 /// [`expect_translate_table`] applies the same deferred contract.  Both this
 /// form and the two/three-argument form return a REAL dict exactly like
-/// CPython.  Error messages reproduce the
-/// CPython 3.14.6 oracle byte-for-byte, historical typos included
-/// ("mustbe", "translatetable").  Consumed at import by `_pyrepl.utils`
+/// CPython.  Consumed at import by `_pyrepl.utils`
 /// (`ZERO_WIDTH_TRANS = str.maketrans({"\x01": "", "\x02": ""})`) on the
 /// `doctest -> pdb` chain.
 fn str_maketrans_dict_form(mapping: *mut PyObject) -> *mut PyObject {
@@ -3190,12 +3332,12 @@ fn str_maketrans_dict_form(mapping: *mut PyObject) -> *mut PyObject {
 					}
 					key
 				},
-				_ => return raise_value_error("string keys in translatetable must be of length 1"),
+				_ => return raise_value_error("string keys in translate table must be of length 1"),
 			}
 		} else if str_long_value(entry.key).is_ok() {
 			entry.key
 		} else {
-			return raise_type_error("keys in translate table mustbe strings or integers");
+			return raise_type_error("keys in translate table must be strings or integers");
 		};
 		flat.push(key);
 		flat.push(entry.value);
@@ -4899,13 +5041,15 @@ fn normalize_str_index(index: isize, len: usize) -> Result<usize, String> {
 }
 
 fn str_item_object(object: *mut PyObject, index: isize) -> Result<*mut PyObject, String> {
-	let text = expect_str(object)?;
-	let index = normalize_str_index(index, str_type::codepoint_len(&text))?;
+	let text = borrow_str(object)?;
+	let index = normalize_str_index(index, str_type::codepoint_len(text))?;
 	let Some((offset, ch)) = text.char_indices().nth(index) else {
 		return Err("string index out of range".to_owned());
 	};
-	if let Some(raw) = super::surrogate::raw(object) {
-		return Ok(super::surrogate::alloc(raw[offset..offset + ch.len_utf8()].to_vec()));
+	if let Some(item) = super::surrogate::with_raw(object, |raw| {
+		raw.map(|r| r[offset..offset + ch.len_utf8()].to_vec())
+	}) {
+		return Ok(super::surrogate::alloc(item));
 	}
 	let mut out = String::new();
 	out.push(ch);

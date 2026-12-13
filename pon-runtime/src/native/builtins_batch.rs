@@ -230,6 +230,14 @@ pub unsafe extern "C" fn builtin_format(argv: *mut *mut PyObject, argc: usize) -
 		return ptr::null_mut();
 	}
 	let spec = unsafe { object_to_string(spec_object) }.unwrap_or_default();
+	if abi::surrogate::has(args[0])
+		&& unsafe { crate::object::is_exact_type(args[0], abi::runtime_unicode_type()) }
+	{
+		if spec.is_empty() {
+			return args[0];
+		}
+		return raise_value_error("unsupported format specifier on surrogate string");
+	}
 
 	// A `__format__` resolving to object's default carrier is "no user
 	// override": the carrier rejects every non-empty spec, while the native

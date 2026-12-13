@@ -9,11 +9,11 @@ jobs:
   fast-gate:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install AOT link dependencies
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends liblzma-dev libncurses-dev
       - name: Set up Python 3.14
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.14.0'
       - name: Verify reference interpreter
@@ -22,16 +22,16 @@ jobs:
       - name: Fast gate
         run: bash scripts/gate.sh fast
       - name: Fuzz smoke
-        run: cargo run -p pon-conformance -- --suite fuzz --seed 42 --count 50 --jobs 4
+        run: cargo run --locked -p pon-conformance -- --suite fuzz --seed 42 --count 50 --jobs 4
 
   cpython-full-floor:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install AOT link dependencies
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends liblzma-dev libncurses-dev
       - name: Set up Python 3.14
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.14.0'
       - name: Verify reference interpreter
@@ -41,13 +41,20 @@ jobs:
         run: python3.14 -m unittest discover -s scripts -p 'test_*.py'
       - name: CPython full floor
         id: baseline
-        run: cargo run --locked -p pon-conformance -- --suite cpython-full --check-floor --jobs 4 > cpython-full.json
+        run: cargo run --locked -p pon-conformance -- --suite cpython-full --check-floor --jobs 2 > cpython-full.json
       - name: Summarize compatibility
         if: always() && steps.baseline.outcome != 'skipped'
-        run: python3.14 scripts/conformance_report.py cpython-full.json | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          if [[ -s cpython-full.json ]]; then
+            python3.14 scripts/conformance_report.py cpython-full.json | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No scoreboard produced. See the full floor step." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
         shell: bash
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: cpython-full
           path: cpython-full.json
+          if-no-files-found: warn
