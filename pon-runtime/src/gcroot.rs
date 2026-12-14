@@ -56,11 +56,11 @@ unsafe fn roots_thunk<T: HeldRoots>(object: *mut PyObject, push: &mut dyn FnMut(
 	unsafe { (*object.cast::<T>()).held_roots(push) }
 }
 
-/// Addresses of every named registry that has received an entry, so
+/// Every named registry that has received an entry, so
 /// [`snapshot_named_registries`] can report on all families without each
-/// module exposing its own hook.  Only `static` registries are ever listed
-/// (see [`RootRegistry::named`]).
-static NAMED_REGISTRIES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// module exposing its own hook.  `register` takes `&'static self`, so a
+/// registry can only be listed if it lives for the whole process.
+static NAMED_REGISTRIES: Mutex<Vec<&'static RootRegistry>> = Mutex::new(Vec::new());
 
 /// Append-only registry of one native family's leaked-box allocations.
 pub(crate) struct RootRegistry {
@@ -79,15 +79,16 @@ impl RootRegistry {
 
 	/// A registry that reports under `name` in `PON_GC_STATS` diagnostics.
 	///
-	/// Must only initialize a `static` item: the diagnostics keep its address
-	/// for the life of the process.
+	/// Initialize a `static` item with it: [`RootRegistry::register`] needs a
+	/// `&'static` registry, and the diagnostics keep that reference for the life
+	/// of the process.
 	pub(crate) const fn named(name: &'static str) -> Self {
 		Self { name: Some(name), listed: AtomicBool::new(false), entries: Mutex::new(Vec::new()) }
 	}
 
 	/// Records a freshly leaked `T` allocation and echoes the pointer, so
 	/// allocation sites can wrap their `Box::into_raw(..).cast()` expression.
-	pub(crate) fn register<T: HeldRoots>(&self, object: *mut PyObject) -> *mut PyObject {
+	pub(crate) fn register<T: HeldRoots>(&'static self, object: *mut PyObject) -> *mut PyObject {
 		self
 			.entries
 			.lock()
@@ -97,7 +98,7 @@ impl RootRegistry {
 			NAMED_REGISTRIES
 				.lock()
 				.unwrap_or_else(|poison| poison.into_inner())
-				.push(std::ptr::from_ref(self) as usize);
+				.push(self);
 		}
 		object
 	}
@@ -149,16 +150,13 @@ pub(crate) struct RegistrySnapshot {
 /// under the same conditions: with the runtime lock held, from a thread that
 /// is allowed to read the holders' fields.
 pub(crate) fn snapshot_named_registries() -> Vec<RegistrySnapshot> {
-	let addresses = NAMED_REGISTRIES
+	let registries = NAMED_REGISTRIES
 		.lock()
 		.unwrap_or_else(|poison| poison.into_inner())
 		.clone();
-	addresses
+	registries
 		.into_iter()
-		.filter_map(|address| {
-			// SAFETY: Only `static` registries built with `RootRegistry::named`
-			// list their address, and statics are never moved or dropped.
-			let registry = unsafe { &*(address as *const RootRegistry) };
+		.filter_map(|registry| {
 			let name = registry.name?;
 			let mut held = registry.held_roots();
 			held.sort_unstable();
@@ -224,6 +222,11 @@ mod tests {
 		}
 	}
 
+	/// `register` needs a `&'static` registry; tests leak one per case.
+	fn leak_registry() -> &'static RootRegistry {
+		Box::leak(Box::new(RootRegistry::new()))
+	}
+
 	fn leak_skew(decoy: *mut PyObject, held: *mut PyObject) -> *mut PyObject {
 		let header = PyObject::new(core::ptr::null());
 		Box::into_raw(Box::new(SkewHolder { header, decoy, held })).cast()
@@ -231,7 +234,7 @@ mod tests {
 
 	#[test]
 	fn register_echoes_the_pointer_it_was_given() {
-		let registry = RootRegistry::new();
+		let registry = leak_registry();
 		assert!(registry.held_roots().is_empty());
 
 		let object = leak_pair(heap_value(), heap_value());
@@ -240,7 +243,7 @@ mod tests {
 
 	#[test]
 	fn held_roots_dispatches_each_entry_through_its_own_layout() {
-		let registry = RootRegistry::new();
+		let registry = leak_registry();
 		let (a, b, c) = (heap_value(), heap_value(), heap_value());
 		let decoy = heap_value();
 
@@ -255,7 +258,7 @@ mod tests {
 
 	#[test]
 	fn held_roots_drops_null_fields_on_every_replay() {
-		let registry = RootRegistry::new();
+		let registry = leak_registry();
 		let kept = heap_value();
 		let released = heap_value();
 		let holder = leak_pair(kept, released);
@@ -271,7 +274,7 @@ mod tests {
 
 	#[test]
 	fn held_roots_drops_tagged_immediates() {
-		let registry = RootRegistry::new();
+		let registry = leak_registry();
 		let boxed = heap_value();
 		registry.register::<PairHolder>(leak_pair(crate::tag::tag_small_int(7), boxed));
 		assert_eq!(registry.held_roots(), vec![boxed]);
@@ -297,10 +300,9 @@ mod tests {
 
 	#[test]
 	fn anonymous_registries_are_never_listed() {
-		let registry = RootRegistry::new();
+		let registry = leak_registry();
 		registry.register::<PairHolder>(leak_pair(heap_value(), heap_value()));
-		// The anonymous registry is a local, so a listed address would dangle:
-		// it must not be reachable through the snapshot at all.
+		// Anonymous registries must stay out of the snapshot even after use.
 		assert!(registry.name.is_none());
 		assert!(!registry.listed.load(Ordering::Acquire));
 	}

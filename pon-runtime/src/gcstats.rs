@@ -4,12 +4,22 @@
 //! per-family and per-type table. Unset (or `0`) costs one cached environment
 //! read per collection and nothing else.
 //!
+//! **Not free when enabled.** Every collection then takes the heap lock and
+//! walks every span for the census, and replays every registry entry a second
+//! time. On a large heap with frequent collections that is a measurable
+//! slowdown, so use it to investigate, not as a default. See
+//! `docs/gc-diagnostics.md`.
+//!
 //! The report answers two questions a valgrind run cannot, because everything
 //! the root registries reference is still reachable at exit:
 //!
 //! * What is the heap made of after this collection, by type?
 //! * How many leaked-box holders has each [`crate::gcroot::RootRegistry`]
 //!   family accumulated, and which GC-heap objects do they keep pinned?
+//!
+//! The "pinned" figures are a lower bound: only registries built with
+//! [`crate::gcroot::RootRegistry::named`] are counted. Leaked boxes that are
+//! rooted some other way, or not rooted at all, are invisible here.
 //!
 //! Registry numbers are sampled just before marking, with the runtime lock held
 //! (the same conditions under which a collection replays the holders). The heap
@@ -91,11 +101,9 @@ pub(crate) fn begin(heap: &Heap) -> Option<Sample> {
 					entry.objects += 1;
 					entry.bytes += info.bytes;
 				},
-				None => by_type.push(PinnedType {
-					type_id: info.type_id,
-					objects: 1,
-					bytes:   info.bytes,
-				}),
+				None => {
+					by_type.push(PinnedType { type_id: info.type_id, objects: 1, bytes: info.bytes })
+				},
 			}
 		}
 		by_type.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.type_id.cmp(&b.type_id)));
@@ -121,13 +129,7 @@ pub(crate) fn finish(heap: &Heap, sample: Option<Sample>) {
 	};
 	let number = COLLECTION.fetch_add(1, Ordering::Relaxed) + 1;
 	let stats = heap.stats();
-	let text = render(
-		number,
-		level(),
-		&stats,
-		heap.live_bytes(),
-		&sample.families,
-	);
+	let text = render(number, level(), &stats, heap.live_bytes(), &sample.families);
 	let _guard = PRINT.lock().unwrap_or_else(|poison| poison.into_inner());
 	eprint!("{text}");
 }
@@ -145,7 +147,8 @@ fn render(
 	let mut out = String::new();
 	let _ = writeln!(
 		out,
-		"[pon-gc #{number}] heap {} objects {} (large {}, est. live {}) | root registries {entries} holders pin {pinned} objects {}",
+		"[pon-gc #{number}] heap {} objects {} (large {}, est. live {}) | named root registries \
+		 {entries} holders pin {pinned} objects {} (lower bound)",
 		stats.objects,
 		human(stats.bytes),
 		stats.large_objects,
@@ -165,7 +168,10 @@ fn render(
 			human(t.bytes),
 		);
 	}
-	let _ = writeln!(out, "  root registries (holders never shrink):");
+	let _ = writeln!(
+		out,
+		"  named root registries (holders never shrink; pinned figures are a lower bound):"
+	);
 	for f in families {
 		let _ = writeln!(
 			out,
@@ -204,8 +210,10 @@ fn human(bytes: usize) -> String {
 	}
 }
 
-/// Registered GC type ids with a readable name, generated from the
-/// `TYPE_ID_*` constants in this crate. Ids not listed print as `type#N`.
+/// Registered GC type ids with a readable name, copied by hand from the
+/// `TYPE_ID_*` constants in this crate (the
+/// `type_names_match_every_type_id_constant` test fails when they drift). Ids
+/// not listed print as `type#N`.
 const TYPE_NAMES: &[(u32, &str)] = &[
 	(1, "type"),
 	(2, "long"),
@@ -286,19 +294,19 @@ mod tests {
 	#[test]
 	fn render_summarizes_holders_and_lists_families_at_level_two() {
 		let stats = pon_gc::HeapStats {
-			objects: 10,
-			bytes: 2048,
+			objects:       10,
+			bytes:         2048,
 			large_objects: 1,
-			spans: 1,
-			types: vec![pon_gc::TypeStats { type_id: 3, objects: 10, bytes: 2048 }],
+			spans:         1,
+			types:         vec![pon_gc::TypeStats { type_id: 3, objects: 10, bytes: 2048 }],
 		};
 		let families = vec![Family {
-			name: "str_iterator",
-			entries: 1_000,
-			pinned: 4,
+			name:         "str_iterator",
+			entries:      1_000,
+			pinned:       4,
 			pinned_bytes: 256,
-			non_heap: 0,
-			by_type: vec![PinnedType { type_id: 3, objects: 4, bytes: 256 }],
+			non_heap:     0,
+			by_type:      vec![PinnedType { type_id: 3, objects: 4, bytes: 256 }],
 		}];
 		let one = render(7, 1, &stats, 4096, &families);
 		assert_eq!(one.lines().count(), 1);
@@ -307,5 +315,67 @@ mod tests {
 		let two = render(7, 2, &stats, 4096, &families);
 		assert!(two.contains("str_iterator"));
 		assert!(two.contains("pins unicode"));
+	}
+
+	/// Collects every `const TYPE_ID_<NAME>: ... = ...TypeId(<N>);` under
+	/// `src/`, so a new GC type id cannot silently print as `type#N`.
+	fn declared_type_ids() -> Vec<(u32, String)> {
+		fn walk(dir: &std::path::Path, out: &mut Vec<(u32, String)>) {
+			for entry in std::fs::read_dir(dir).expect("read source dir") {
+				let path = entry.expect("dir entry").path();
+				if path.is_dir() {
+					walk(&path, out);
+				} else if path.extension().is_some_and(|ext| ext == "rs") {
+					let text = std::fs::read_to_string(&path).expect("read source");
+					for line in text.lines() {
+						let line = line.trim_start();
+						let Some(rest) = line
+							.strip_prefix("pub(crate) const TYPE_ID_")
+							.or_else(|| line.strip_prefix("pub const TYPE_ID_"))
+							.or_else(|| line.strip_prefix("const TYPE_ID_"))
+						else {
+							continue;
+						};
+						let Some((name, tail)) = rest.split_once(':') else {
+							continue;
+						};
+						let Some(open) = tail.find("TypeId(") else {
+							continue;
+						};
+						let digits: String = tail[open + 7..]
+							.chars()
+							.take_while(char::is_ascii_digit)
+							.collect();
+						if let Ok(id) = digits.parse() {
+							out.push((id, name.to_ascii_lowercase()));
+						}
+					}
+				}
+			}
+		}
+		let mut out = Vec::new();
+		walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut out);
+		out
+	}
+
+	#[test]
+	fn type_names_match_every_type_id_constant() {
+		let declared = declared_type_ids();
+		assert!(declared.len() >= 40, "found only {} TYPE_ID constants", declared.len());
+		for (id, name) in &declared {
+			let listed = TYPE_NAMES.iter().find(|(listed_id, _)| listed_id == id);
+			assert_eq!(
+				listed.map(|(_, listed_name)| *listed_name),
+				Some(name.as_str()),
+				"TYPE_ID_{} ({id}) is missing from or misnamed in TYPE_NAMES",
+				name.to_ascii_uppercase(),
+			);
+		}
+		for (id, name) in TYPE_NAMES {
+			assert!(
+				declared.iter().any(|(declared_id, _)| declared_id == id),
+				"TYPE_NAMES lists {name} ({id}) but no TYPE_ID constant has that id"
+			);
+		}
 	}
 }
