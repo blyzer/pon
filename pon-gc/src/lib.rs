@@ -1782,6 +1782,32 @@ mod tests {
 	}
 
 	#[test]
+	fn finalizer_roots_are_released_after_a_large_batch() {
+		static FINALIZED: AtomicUsize = AtomicUsize::new(0);
+
+		unsafe extern "C" fn finalize(_object: *mut u8) {
+			FINALIZED.fetch_add(1, Ordering::SeqCst);
+		}
+
+		const OBJECTS: usize = 8_192;
+		FINALIZED.store(0, Ordering::SeqCst);
+		let heap = Heap::new();
+		heap.register_type(TYPE_ID, type_info(8, Some(finalize)));
+		for _ in 0..OBJECTS {
+			heap.alloc(8, TYPE_ID);
+		}
+
+		heap.collect(&mut Roots(Vec::new()));
+		heap.collect(&mut Roots(Vec::new()));
+
+		assert_eq!(FINALIZED.load(Ordering::SeqCst), OBJECTS);
+		assert!(
+			heap.lock_state().pending_finalizer_roots.is_empty(),
+			"every finalizer root must be released once its callback returns"
+		);
+	}
+
+	#[test]
 	fn finalizer_runs_once_when_allocation_is_swept() {
 		static FINALIZED: AtomicUsize = AtomicUsize::new(0);
 
