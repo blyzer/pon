@@ -301,6 +301,37 @@ fn select_units(units: &[Unit], selectors: &[String]) -> Result<Vec<Unit>> {
 		.collect())
 }
 
+/// Rebuild the summary from individual records. A partial run must never
+/// satisfy the floor, even if it includes every protected module.
+pub fn merge_shards(root: &Path, dir: &Path) -> Result<Scoreboard> {
+	let units = discover_units(&root.join(suite::CPYTHON_VENDOR_DIR).join("Lib/test"))?;
+	check_ledger_staleness(&ledger::load_ledger(root)?, &units)?;
+	let mut merged = Scoreboard::new("cpython-full", Some(suite::cpython_revision(root)));
+	for entry in fs::read_dir(dir)? {
+		let path = entry?.path();
+		let part: Scoreboard = serde_json::from_reader(fs::File::open(&path)?)
+			.with_context(|| format!("invalid scoreboard {}", path.display()))?;
+		if part.suite != merged.suite || part.cpython_tag != merged.cpython_tag {
+			bail!("unexpected suite or CPython revision in {}", path.display());
+		}
+		merged.records.extend(part.records);
+	}
+	merged.records.sort_by(|a, b| a.module.cmp(&b.module));
+	if merged
+		.records
+		.iter()
+		.map(|r| &r.module)
+		.ne(units.iter().map(|u| &u.dotted))
+	{
+		bail!(
+			"shard records must cover every discovered module exactly once (expected {}, received {})",
+			units.len(),
+			merged.records.len()
+		);
+	}
+	Ok(merged)
+}
+
 /// Unit at index `k` belongs to shard `i` iff `k % N == i` (§4.4).
 fn shard_units(units: Vec<Unit>, index: u32, count: u32) -> Vec<Unit> {
 	units
@@ -389,7 +420,7 @@ fn execute_unit(
 	let mut oracle_cmd = Command::new("python3.14");
 	oracle_cmd.arg(oracle_dir.join("driver.py"));
 	configure_side(&mut oracle_cmd, ctx, &oracle_dir, "PYTHONPATH")?;
-	let oracle = match run_with_timeout(&mut oracle_cmd, ctx.timeout) {
+	let oracle = match run_side(&mut oracle_cmd, ctx.timeout, &unit.dotted, "oracle") {
 		Err(error) => return Ok((Status::Unsupported, Some(format!("oracle: {error}")))),
 		Ok(RunOutcome::TimedOut) => {
 			return Ok((
@@ -414,7 +445,7 @@ fn execute_unit(
 	pon_cmd.arg("run").arg(pon_dir.join("driver.py"));
 	configure_side(&mut pon_cmd, ctx, &pon_dir, "PONPATH")?;
 	pon_cmd.env("PON_STDLIB_PATH", &ctx.lib_dir);
-	let pon = match run_with_timeout(&mut pon_cmd, ctx.timeout) {
+	let pon = match run_side(&mut pon_cmd, ctx.timeout, &unit.dotted, "pon") {
 		Err(error) => return Ok((Status::Fail, Some(format!("failed to run pon: {error}")))),
 		Ok(RunOutcome::TimedOut) => {
 			return Ok((Status::Fail, Some(format!("pon timed out after {timeout_secs}s"))));
@@ -462,6 +493,10 @@ fn configure_side(
 		cmd.env("HOME", home);
 	}
 	apply_unix_isolation(cmd, ctx.timeout);
+	#[cfg(target_os = "linux")]
+	if env::var("PON_FULL_LIMIT_MEMORY").as_deref() == Ok("1") {
+		limit_address_space(cmd);
+	}
 	Ok(())
 }
 
@@ -482,9 +517,82 @@ pub(crate) enum RunOutcome {
 	TimedOut,
 }
 
+// Keep stdout reserved for the machine-readable scoreboard. A runner
+// shutdown may leave the start message as the only evidence for a module.
+fn run_side(
+	cmd: &mut Command,
+	timeout: Duration,
+	module: &str,
+	side: &str,
+) -> std::io::Result<RunOutcome> {
+	if env::var("PON_FULL_DIAGNOSTICS").as_deref() != Ok("1") {
+		return run_monitored(cmd, timeout, OUTPUT_LIMIT, |_| {});
+	}
+	let start = Instant::now();
+	eprintln!("starting {module} {side}");
+	let mut rss = None;
+	let mut virtual_mem = None;
+	let result = run_monitored(cmd, timeout, OUTPUT_LIMIT, |pid| {
+		if let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) {
+			let report_rss = update_peak(&mut rss, &status, "VmHWM:");
+			let report_virtual = update_peak(&mut virtual_mem, &status, "VmPeak:");
+			if report_rss || report_virtual {
+				eprintln!("{module} {side} {}", memory_summary(rss, virtual_mem));
+			}
+		}
+	});
+	let status = match &result {
+		Ok(RunOutcome::Completed(side)) => format!("exit {:?}", side.exit),
+		Ok(RunOutcome::TimedOut) => "timed out".to_owned(),
+		Err(err) => err.to_string(),
+	};
+	eprintln!(
+		"finished {module} {side} in {:?}, {status}, {}",
+		start.elapsed(),
+		memory_summary(rss, virtual_mem)
+	);
+	result
+}
+
+// Report each new 512 MiB band even if the child exits before the final sample.
+fn update_peak(peak: &mut Option<u64>, status: &str, field: &str) -> bool {
+	let Some(kib) = status.lines().find_map(|line| {
+		line
+			.strip_prefix(field)?
+			.split_whitespace()
+			.next()?
+			.parse::<u64>()
+			.ok()
+	}) else {
+		return false;
+	};
+	const BAND: u64 = 512 * 1024;
+	let previous = peak.unwrap_or_default();
+	*peak = Some(previous.max(kib));
+	kib / BAND > previous / BAND
+}
+
+fn memory_summary(rss: Option<u64>, virtual_mem: Option<u64>) -> String {
+	let show =
+		|value: Option<u64>| value.map_or_else(|| "unavailable".to_owned(), |n| format!("{n} KiB"));
+	format!("sampled peak RSS {}, peak virtual memory {}", show(rss), show(virtual_mem))
+}
+
 pub(crate) fn run_with_timeout(
 	cmd: &mut Command,
 	timeout: Duration,
+) -> std::io::Result<RunOutcome> {
+	run_monitored(cmd, timeout, u64::MAX, |_| {})
+}
+
+// Bound each pipe independently so a noisy child cannot exhaust the parent.
+const OUTPUT_LIMIT: u64 = 16 * 1024 * 1024;
+
+fn run_monitored(
+	cmd: &mut Command,
+	timeout: Duration,
+	output_limit: u64,
+	mut sample: impl FnMut(u32),
 ) -> std::io::Result<RunOutcome> {
 	cmd.stdin(Stdio::null())
 		.stdout(Stdio::piped())
@@ -494,10 +602,15 @@ pub(crate) fn run_with_timeout(
 
 	let stdout_buf = Arc::new(Mutex::new(Vec::new()));
 	let stderr_buf = Arc::new(Mutex::new(Vec::new()));
-	let stdout_reader = spawn_reader(child.stdout.take(), Arc::clone(&stdout_buf));
-	let stderr_reader = spawn_reader(child.stderr.take(), Arc::clone(&stderr_buf));
+	let stdout_reader = spawn_reader(child.stdout.take(), Arc::clone(&stdout_buf), output_limit);
+	let stderr_reader = spawn_reader(child.stderr.take(), Arc::clone(&stderr_buf), output_limit);
 
+	let mut next_sample = Instant::now();
 	let status = loop {
+		if Instant::now() >= next_sample {
+			sample(child.id());
+			next_sample = Instant::now() + Duration::from_millis(250);
+		}
 		if let Some(status) = child.try_wait()? {
 			break status;
 		}
@@ -521,14 +634,21 @@ pub(crate) fn run_with_timeout(
 	kill_process_group(child.id());
 	let stdout = finish_reader(stdout_reader, &stdout_buf);
 	let stderr = finish_reader(stderr_reader, &stderr_buf);
+	if stdout.len() as u64 > output_limit || stderr.len() as u64 > output_limit {
+		return Err(std::io::Error::other(format!(
+			"child output exceeded {output_limit} bytes per stream"
+		)));
+	}
 	Ok(RunOutcome::Completed(SideResult { exit: status.code(), stdout, stderr }))
 }
 
 fn spawn_reader<R: Read + Send + 'static>(
 	source: Option<R>,
 	buffer: Arc<Mutex<Vec<u8>>>,
+	output_limit: u64,
 ) -> Option<thread::JoinHandle<()>> {
-	source.map(|mut source| {
+	source.map(|source| {
+		let mut source = source.take(output_limit.saturating_add(1));
 		thread::spawn(move || {
 			let mut chunk = [0u8; 8192];
 			loop {
@@ -564,6 +684,29 @@ fn finish_reader(handle: Option<thread::JoinHandle<()>>, buffer: &Arc<Mutex<Vec<
 			.lock()
 			.unwrap_or_else(std::sync::PoisonError::into_inner),
 	)
+}
+
+/// Apply only to the full-suite subprocesses, never to Cargo or the
+/// scoreboard process. Preserve stricter limits inherited from the host.
+#[cfg(target_os = "linux")]
+fn limit_address_space(cmd: &mut Command) {
+	use std::os::unix::process::CommandExt;
+	let cap = libc::rlim_t::try_from(4_u64 << 30).unwrap_or(libc::RLIM_INFINITY);
+	// SAFETY: Only async-signal-safe rlimit calls run between fork and exec.
+	unsafe {
+		cmd.pre_exec(move || {
+			let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+			if libc::getrlimit(libc::RLIMIT_AS, &mut limit) != 0 {
+				return Err(std::io::Error::last_os_error());
+			}
+			limit.rlim_max = limit.rlim_max.min(cap);
+			limit.rlim_cur = limit.rlim_cur.min(limit.rlim_max);
+			if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
+				return Err(std::io::Error::last_os_error());
+			}
+			Ok(())
+		});
+	}
 }
 
 #[cfg(unix)]
@@ -832,6 +975,78 @@ fn first_unsupported_line(stderr: &[u8]) -> String {
 mod tests {
 	use super::*;
 	use crate::ledger::{DivergenceEntry, DivergenceReason};
+
+	#[test]
+	fn memory_peaks_are_independent_and_survive_missing_samples() {
+		let status = "VmPeak:\t4100000 kB\nVmHWM: 12000 kB\nVmSize: 3100000 kB";
+		let (mut rss, mut virt) = (None, None);
+		assert!(!update_peak(&mut rss, status, "VmHWM:"));
+		assert!(update_peak(&mut virt, status, "VmPeak:"));
+		assert!(!update_peak(&mut virt, "VmPeak: 100 kB", "VmPeak:"));
+		assert!(!update_peak(&mut rss, "", "VmHWM:"));
+		assert_eq!((rss, virt), (Some(12000), Some(4100000)));
+		assert!(memory_summary(None, virt).contains("RSS unavailable"));
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn full_suite_caps_child_address_space() {
+		let mut cmd = Command::new("sh");
+		cmd.args(["-c", "ulimit -v"]);
+		limit_address_space(&mut cmd);
+		let out = cmd.output().unwrap();
+		assert!(out.status.success());
+		let kib = std::str::from_utf8(&out.stdout)
+			.unwrap()
+			.trim()
+			.parse::<u64>()
+			.unwrap();
+		assert!(kib <= 4 * 1024 * 1024);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn oversized_output_never_becomes_a_partial_success() {
+		for script in ["printf 12345", "printf 12345 >&2"] {
+			let mut cmd = Command::new("sh");
+			cmd.args(["-c", script]);
+			apply_unix_isolation(&mut cmd, Duration::from_secs(3));
+			let err = run_monitored(&mut cmd, Duration::from_secs(3), 4, |_| {})
+				.err()
+				.unwrap();
+			assert!(err.to_string().contains("child output exceeded"));
+		}
+	}
+
+	#[test]
+	fn merged_shards_require_exact_coverage_and_revision() {
+		let root = suite::workspace_root();
+		let units = discover_units(&root.join(suite::CPYTHON_VENDOR_DIR).join("Lib/test")).unwrap();
+		let dir = env::temp_dir().join(format!("pon-shards-test-{}", std::process::id()));
+		fs::create_dir(&dir).unwrap();
+		let mut parts =
+			[0, 1].map(|_| Scoreboard::new("cpython-full", Some(suite::cpython_revision(&root))));
+		for (i, unit) in units.iter().enumerate() {
+			parts[i % 2].push(unit.dotted.clone(), Status::Pass, None);
+		}
+		let write = |index: usize, part: &Scoreboard| {
+			fs::write(dir.join(format!("{index}.json")), part.to_json()).unwrap()
+		};
+		write(0, &parts[0]);
+		assert!(merge_shards(&root, &dir).is_err());
+		write(1, &parts[1]);
+		assert_eq!(merge_shards(&root, &dir).unwrap().pass_count(), units.len());
+		let mut wrong = parts[1].clone();
+		wrong.records[0]
+			.module
+			.clone_from(&parts[0].records[0].module);
+		write(1, &wrong);
+		assert!(merge_shards(&root, &dir).is_err());
+		parts[1].cpython_tag = None;
+		write(1, &parts[1]);
+		assert!(merge_shards(&root, &dir).is_err());
+		fs::remove_dir_all(dir).unwrap();
+	}
 
 	#[test]
 	fn malformed_block_retains_final_exception() {

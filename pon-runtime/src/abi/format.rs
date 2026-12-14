@@ -211,6 +211,9 @@ fn format_value_with_spec_text(
 	spec: &str,
 	_has_spec: bool,
 ) -> Result<String, String> {
+	if matches!(conversion, 0 | b's') && super::surrogate::has(value) {
+		return Err("unsupported formatting with surrogate strings".to_owned());
+	}
 	match conversion {
 		0 => format_object_with_spec(value, spec),
 		b's' => format_str(&object_to_str(value)?, spec),
@@ -1239,7 +1242,7 @@ fn object_to_repr(value: *mut PyObject) -> Result<String, String> {
 		return Ok(bytearray_type::repr(bytearray.as_slice()));
 	}
 	if let Some(text) = exact_str(value)? {
-		return Ok(str_type::repr(&text));
+		return Ok(str_type::repr_with_bytes(&text, crate::abi::surrogate::raw(value).as_deref()));
 	}
 	if let Some(value) = unsafe { bool_type::to_bool(value) } {
 		return Ok(if value {
@@ -1988,6 +1991,15 @@ pub(crate) unsafe fn percent_format(format: *mut PyObject, args: *mut PyObject) 
 	// CPython `PyTuple_Check`: tuple SUBCLASS operands (namedtuple) spread as
 	// individual args too; the storage view covers both tuple layouts.
 	let items = unsafe { crate::abi::seq::tuple_storage_slice(args) };
+	if super::surrogate::has(format)
+		|| super::surrogate::has(args)
+		|| items.is_some_and(|items| items.iter().copied().any(super::surrogate::has))
+	{
+		if template == "%s" && super::surrogate::has(args) {
+			return args;
+		}
+		return raise_percent_value_error("unsupported percent formatting with surrogate strings");
+	}
 	let (arglen, argidx) = match items {
 		Some(items) => (items.len() as isize, 0),
 		None => (-1, -2),

@@ -24,7 +24,12 @@ jobs:
       - name: Fuzz smoke
         run: cargo run --locked -p pon-conformance -- --suite fuzz --seed 42 --count 50 --jobs 4
 
-  cpython-full-floor:
+  cpython-full-shard:
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -37,11 +42,46 @@ jobs:
       - name: Verify reference interpreter
         run: |
           python3.14 -c 'import sys; assert sys.version_info[:3] == (3, 14, 0)'
+      - name: Run CPython shard
+        env:
+          PON_FULL_LIMIT_MEMORY: '1'
+          PON_FULL_DIAGNOSTICS: '1'
+        run: |
+          cargo run --locked -p pon-conformance -- --suite cpython-full \
+            --shard ${{ matrix.shard }}/${{ strategy.job-total }} --jobs 2 > shard-${{ matrix.shard }}.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cpython-shard-${{ matrix.shard }}
+          path: shard-${{ matrix.shard }}.json
+          if-no-files-found: error
+          overwrite: true
+
+  cpython-full-floor:
+    needs: cpython-full-shard
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require all shards to succeed
+        if: needs.cpython-full-shard.result != 'success'
+        run: exit 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Set up Python 3.14
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.14.0'
+      - name: Verify reference interpreter
+        run: |
+          python3.14 -c 'import sys; assert sys.version_info[:3] == (3, 14, 0)'
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          pattern: cpython-shard-*
+          path: shards
+          merge-multiple: true
       - name: Test report generation
         run: python3.14 -m unittest discover -s scripts -p 'test_*.py'
       - name: CPython full floor
         id: baseline
-        run: cargo run --locked -p pon-conformance -- --suite cpython-full --check-floor --jobs 2 > cpython-full.json
+        run: cargo run --locked -p pon-conformance -- --suite cpython-full --check-floor --merge-shards shards > cpython-full.json
       - name: Summarize compatibility
         if: always() && steps.baseline.outcome != 'skipped'
         run: |

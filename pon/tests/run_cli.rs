@@ -333,3 +333,120 @@ impl Drop for TempDir {
 		let _ = fs::remove_dir_all(&self.path);
 	}
 }
+
+#[cfg(unix)]
+#[test]
+fn surrogateescape_preserves_bytes_and_distinct_filenames() {
+	let dir = TempDir::new("pon-surrogateescape");
+	let script = dir.path().join("check.py");
+	let other = dir.path().join("file-�");
+	fs::write(&other, b"original").unwrap();
+	fs::write(
+		&script,
+		r#"
+import os
+import _codecs
+raw = bytes([97, 195, 169, 255, 128, 237, 178, 128, 226, 130])
+s = raw.decode("utf-8", "surrogateescape")
+all_bytes = bytes(range(256))
+assert all_bytes.decode(errors="surrogateescape").encode(errors="surrogateescape") == all_bytes
+assert os.fsencode(os.fsdecode(all_bytes)) == all_bytes
+assert [ord(c) for c in s] == [97, 233, 56575, 56448, 56557, 56498, 56448, 56546, 56450]
+assert s.encode("utf8", "surrogateescape") == raw
+assert os.fsencode(os.fsdecode(raw)) == raw
+assert _codecs.utf_8_decode(raw, "surrogateescape", False) == (s[:-2], 8)
+assert _codecs.utf_8_encode(s, "surrogateescape") == (raw, 9)
+assert raw.decode("ascii", "surrogateescape").encode("ascii", "surrogateescape") == raw
+assert repr(s[2]) == "'\\udcff'"
+assert s[2] == chr(0xdcff)
+assert len({s[2], s[3], "�"}) == 3
+assert os.fsencode("".join([s[2], s[3]])) == bytes([255, 128])
+assert os.fsencode(s[2:4][::-1]) == bytes([128, 255])
+try:
+    s.encode()
+except UnicodeEncodeError:
+    pass
+else:
+    raise AssertionError("strict encoding accepted a surrogate")
+path = "file-" + s[2]
+f = open(path, "wb", 0)
+assert f.name == path
+f.write(b"exact")
+f.close()
+assert os.stat(path).st_size == 5
+assert path in os.listdir(".")
+assert os.fsencode(path) in os.listdir(b".")
+with open(os.fsencode(path), "rb", 0) as raw_file:
+    assert raw_file.name == os.fsencode(path)
+assert path in [e.name for e in os.scandir(".")]
+assert path in next(os.walk("."))[2]
+assert os.fsencode(path) in next(os.walk(b"."))[2]
+assert os.fsencode(path) in [e.name for e in os.scandir(b".")]
+bad = s[2]
+mixed = " a" + bad + "/� "
+assert mixed.strip() == "a" + bad + "/�"
+assert mixed.split("/") == [" a" + bad, "� "]
+assert mixed.rsplit(bad) == [" a", "/� "]
+assert mixed.splitlines() == [mixed]
+assert mixed.partition("/") == (" a" + bad, "/", "� ")
+assert mixed.replace("�", "z") == " a" + bad + "/z "
+assert mixed.find("�") == 4
+assert mixed.find(bad) == 2
+assert bad.startswith(("�", bad))
+assert not "�".endswith((bad,))
+assert mixed.endswith("� ")
+assert mixed.lstrip().rstrip() == mixed.strip()
+assert mixed.startswith(" a" + bad)
+assert not mixed.startswith(" a�")
+assert mixed.upper().lower() == mixed
+assert f"<{bad}>" == "<" + bad + ">"
+assert "{}".format(bad) == bad
+assert format(bad) == bad
+try:
+    ("literal " + bad).format()
+except ValueError:
+    pass
+else:
+    raise AssertionError("lossy format fallback")
+try:
+    bad.encode("utf-16", "replace")
+except UnicodeEncodeError:
+    pass
+else:
+    raise AssertionError("unsupported stateful codec accepted a surrogate")
+assert "%s" % bad == bad
+with open("out", "w", errors="surrogateescape") as out:
+    out.write(mixed)
+    print(bad, file=out)
+with open("out", "rb") as inp:
+    assert inp.read() == os.fsencode(mixed + bad + "\n")
+with open("out", errors="surrogateescape") as inp:
+    assert inp.readline(3) == mixed[:3]
+    assert inp.read() == mixed[3:] + bad + "\n"
+with open("out", errors="surrogateescape") as inp:
+    assert inp.read() == mixed + bad + "\n"
+try:
+    with open("out", "w") as out:
+        out.write(bad)
+except UnicodeEncodeError:
+    pass
+else:
+    raise AssertionError("strict write accepted surrogate")
+fd = os.open(path, os.O_RDONLY)
+assert os.read(fd, 5) == b"exact"
+os.close(fd)
+os.unlink(path)
+print("ok")
+"#,
+	)
+	.unwrap();
+	let result = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(script)
+		.current_dir(dir.path())
+		.output()
+		.unwrap();
+	assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+	assert_eq!(result.stdout, b"ok\n");
+	assert_eq!(fs::read(other).unwrap(), b"original");
+}

@@ -345,6 +345,17 @@ unsafe extern "C" fn str_contains_slot(object: *mut PyObject, item: *mut PyObjec
 		unsafe { super::exc::pon_raise_type_error(message.as_ptr(), message.len()) };
 		return -1;
 	};
+	if needle.contains(char::REPLACEMENT_CHARACTER) {
+		let raw = super::surrogate::raw(object);
+		let part = super::surrogate::raw(item);
+		let part = part.as_deref().unwrap_or(needle.as_bytes());
+		return c_int::from(
+			raw.as_deref()
+				.unwrap_or(haystack.as_bytes())
+				.windows(part.len())
+				.any(|w| w == part),
+		);
+	}
 	c_int::from(haystack.contains(needle))
 }
 
@@ -531,7 +542,15 @@ unsafe extern "C" fn str_iter_next_slot(object: *mut PyObject) -> *mut PyObject 
 	else {
 		return unsafe { super::exc::pon_raise_stop_iteration(ptr::null_mut()) };
 	};
+	let start = iter.byte_index;
 	iter.byte_index += ch.len_utf8();
+	if ch == char::REPLACEMENT_CHARACTER {
+		if let Some(item) = super::surrogate::with_raw(iter.text, |raw| {
+			raw.map(|r| r[start..iter.byte_index].to_vec())
+		}) {
+			return super::surrogate::alloc(item);
+		}
+	}
 	let mut buf = [0u8; 4];
 	alloc_str_object(ch.encode_utf8(&mut buf))
 }
@@ -2321,10 +2340,11 @@ pub unsafe extern "C" fn pon_const_bytearray(ptr: *const u8, len: usize) -> *mut
 unsafe extern "C" fn str_concat_slot(left: *mut PyObject, right: *mut PyObject) -> *mut PyObject {
 	crate::untag_prelude!(left, right);
 	super::catch_object_helper(|| {
-		let (Ok(left), Ok(right)) = (expect_str(left), expect_str(right)) else {
+		let (Ok(left_text), Ok(right_text)) = (expect_str(left), expect_str(right)) else {
 			return unsafe { super::pon_not_implemented() };
 		};
-		alloc_str_object(&str_type::concat(&left, &right))
+		super::surrogate::concat(left, right, &left_text, &right_text)
+			.unwrap_or_else(|| alloc_str_object(&str_type::concat(&left_text, &right_text)))
 	})
 }
 
@@ -2350,7 +2370,8 @@ pub unsafe extern "C" fn pon_str_concat(
 				)
 			};
 		};
-		alloc_str_object(&str_type::concat(&left_text, &right_text))
+		super::surrogate::concat(left, right, &left_text, &right_text)
+			.unwrap_or_else(|| alloc_str_object(&str_type::concat(&left_text, &right_text)))
 	})
 }
 
@@ -2359,7 +2380,21 @@ pub unsafe extern "C" fn pon_str_concat(
 pub unsafe extern "C" fn pon_str_repeat(value: *mut PyObject, count: isize) -> *mut PyObject {
 	crate::untag_prelude!(value);
 	super::catch_object_helper(|| match expect_str(value) {
-		Ok(text) => alloc_str_object(&str_type::repeat(&text, count)),
+		Ok(text) => match super::surrogate::raw(value) {
+			Some(raw) => {
+				let count = count.max(0) as usize;
+				let mut out = Vec::new();
+				let capacity = raw.len().saturating_mul(count).saturating_mul(2);
+				if out.try_reserve_exact(capacity).is_err() {
+					return raise_value_error("repeated string is too long");
+				}
+				for _ in 0..count {
+					out.extend_from_slice(&raw);
+				}
+				super::surrogate::alloc(out)
+			},
+			None => alloc_str_object(&str_type::repeat(&text, count)),
+		},
 		Err(message) => super::return_null_with_error(message),
 	})
 }
@@ -2441,7 +2476,7 @@ pub unsafe extern "C" fn pon_build_fstring(
 	len: usize,
 ) -> *mut PyObject {
 	super::catch_object_helper(|| match render_fstring(parts, len) {
-		Ok(text) => alloc_str_object(&text),
+		Ok(text) => super::surrogate::alloc(text),
 		Err(message) => super::return_null_with_error(message),
 	})
 }
@@ -2469,6 +2504,107 @@ pub unsafe extern "C" fn pon_build_template(
 	})
 }
 
+// Rust strings cannot represent lone surrogates. For operations that only
+// copy, compare or case-map characters, use a collision-checked private-use
+// range for this call only. Never expose that representation to format hooks.
+fn escaped_method(
+	method: StrMethodId,
+	receiver: *mut PyObject,
+	args: &[*mut PyObject],
+) -> *mut PyObject {
+	if matches!(
+		method,
+		STR_METHOD_FORMAT | STR_METHOD_FORMAT_MAP | STR_METHOD_TRANSLATE | STR_METHOD_MAKETRANS
+	) {
+		if method == STR_METHOD_FORMAT
+			&& borrow_str(receiver) == Ok("{}")
+			&& args.len() == 1
+			&& super::surrogate::has(args[0])
+		{
+			return args[0];
+		}
+		return raise_value_error("unsupported operation on a surrogate string");
+	}
+	const BASE: u32 = 0xf0000;
+	let project = |obj| -> Result<*mut PyObject, ()> {
+		if !crate::tag::is_heap(obj) {
+			return Ok(obj);
+		}
+		let Ok(view) = borrow_str(obj) else {
+			return Ok(obj);
+		};
+		if view
+			.chars()
+			.any(|c| (BASE..BASE + 128).contains(&(c as u32)))
+		{
+			return Err(());
+		}
+		let Some(raw) = super::surrogate::raw(obj) else {
+			return Ok(obj);
+		};
+		let text: String = view
+			.char_indices()
+			.map(|(i, c)| match super::surrogate::escaped_byte(&raw[i..]) {
+				Some(b) => char::from_u32(BASE + u32::from(b - 128)).unwrap(),
+				None => c,
+			})
+			.collect();
+		Ok(alloc_str_object(&text))
+	};
+	let Ok(projected) = project(receiver) else {
+		return raise_value_error("surrogate projection collides with private-use text");
+	};
+	let Ok(mut inputs) = args
+		.iter()
+		.copied()
+		.map(project)
+		.collect::<Result<Vec<_>, _>>()
+	else {
+		return raise_value_error("surrogate projection collides with private-use text");
+	};
+	if projected.is_null() || inputs.iter().any(|v| v.is_null()) {
+		return ptr::null_mut();
+	}
+	let result = unsafe { pon_str_method(method, projected, inputs.as_mut_ptr(), inputs.len()) };
+	if result.is_null() {
+		return result;
+	}
+	let restore = |obj| {
+		let Ok(text) = borrow_str(obj) else {
+			return obj;
+		};
+		let mut bytes = Vec::with_capacity(text.len());
+		for ch in text.chars() {
+			if (BASE..BASE + 128).contains(&(ch as u32)) {
+				super::surrogate::push_byte(&mut bytes, (ch as u32 - BASE) as u8 + 128);
+			} else {
+				bytes.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+			}
+		}
+		super::surrogate::alloc(bytes)
+	};
+	if matches!(method, STR_METHOD_SPLIT | STR_METHOD_RSPLIT | STR_METHOD_SPLITLINES) {
+		let Some(items) = (unsafe { super::seq::exact_list_slice(result) }) else {
+			return result;
+		};
+		let mut values: Vec<_> = items.iter().copied().map(restore).collect();
+		if values.iter().any(|v| v.is_null()) {
+			return ptr::null_mut();
+		}
+		return unsafe { super::seq::pon_build_list(values.as_mut_ptr(), values.len()) };
+	}
+	if matches!(method, STR_METHOD_PARTITION | STR_METHOD_RPARTITION) {
+		if let Some([a, b, c]) = unsafe { super::seq::exact_tuple_slice(result) } {
+			return alloc_tuple3(restore(*a), restore(*b), restore(*c));
+		}
+	}
+	if crate::tag::is_heap(result) {
+		restore(result)
+	} else {
+		result
+	}
+}
+
 /// Dispatches representative `str` methods.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pon_str_method(
@@ -2479,6 +2615,7 @@ pub unsafe extern "C" fn pon_str_method(
 ) -> *mut PyObject {
 	crate::untag_prelude!(receiver);
 	super::catch_object_helper(|| {
+		let original = receiver;
 		let receiver = match expect_str(receiver) {
 			Ok(receiver) => receiver,
 			// A non-str receiver is the CPython method_descriptor receiver
@@ -2497,9 +2634,31 @@ pub unsafe extern "C" fn pon_str_method(
 		let Some(args) = raw_args(argv, argc) else {
 			return super::return_null_with_error("str method argv pointer is null");
 		};
+		// Tuple affixes may contain escaped strings even if the receiver is plain.
+		if matches!(method, STR_METHOD_STARTSWITH | STR_METHOD_ENDSWITH)
+			&& let Some(&first) = args.first()
+			&& crate::tag::is_heap(first)
+			&& let Some(items) = unsafe { super::seq::exact_tuple_slice(first) }
+			&& (super::surrogate::has(original) || items.iter().copied().any(super::surrogate::has))
+		{
+			let mut one = args.to_vec();
+			for &item in items {
+				one[0] = item;
+				let result = unsafe { pon_str_method(method, original, one.as_mut_ptr(), one.len()) };
+				if result.is_null() || unsafe { super::pon_is_true(result) } != 0 {
+					return result;
+				}
+			}
+			return unsafe { super::pon_const_bool(0) };
+		}
+		if !matches!(method, STR_METHOD_JOIN | STR_METHOD_ENCODE)
+			&& (super::surrogate::has(original) || args.iter().copied().any(super::surrogate::has))
+		{
+			return escaped_method(method, original, args);
+		}
 		match method {
 			STR_METHOD_SPLIT => str_split_method(&receiver, args),
-			STR_METHOD_JOIN => str_join_method(&receiver, args),
+			STR_METHOD_JOIN => str_join_method(original, &receiver, args),
 			STR_METHOD_REPLACE => str_replace_method(&receiver, args),
 			STR_METHOD_FIND => str_find_method(&receiver, args),
 			STR_METHOD_STARTSWITH => str_startswith_method(&receiver, args),
@@ -2508,7 +2667,7 @@ pub unsafe extern "C" fn pon_str_method(
 			STR_METHOD_LOWER => str_lower_method(&receiver, args),
 			STR_METHOD_UPPER => str_upper_method(&receiver, args),
 			STR_METHOD_TITLE => str_title_method(&receiver, args),
-			STR_METHOD_ENCODE => str_encode_method(&receiver, args),
+			STR_METHOD_ENCODE => str_encode_method(original, &receiver, args),
 			STR_METHOD_RSPLIT => str_rsplit_method(&receiver, args),
 			STR_METHOD_SPLITLINES => str_splitlines_method(&receiver, args),
 			STR_METHOD_LSTRIP => str_lstrip_method(&receiver, args),
@@ -2645,18 +2804,26 @@ pub unsafe extern "C" fn pon_bytes_method(
 	})
 }
 
-fn render_fstring(parts: *const super::FStrPartRaw, len: usize) -> Result<String, String> {
-	let parts = raw_fstring_parts(parts, len)?;
-	let mut out = String::new();
-	for part in parts {
+fn render_fstring(parts: *const super::FStrPartRaw, len: usize) -> Result<Vec<u8>, String> {
+	let mut out = Vec::new();
+	for part in raw_fstring_parts(parts, len)? {
 		if part.value.is_null() {
-			out.push_str(raw_utf8(part.literal, part.literal_len)?);
+			out.extend_from_slice(raw_utf8(part.literal, part.literal_len)?.as_bytes());
+			continue;
+		}
+		if matches!(part.conversion, 0 | b's')
+			&& let Some(raw) = super::surrogate::raw(part.value)
+		{
+			if !part.format_spec.is_null() && !borrow_str(part.format_spec)?.is_empty() {
+				raise_value_error("format specifiers on surrogate strings are unsupported");
+				return Err("unsupported surrogate format".to_owned());
+			}
+			out.extend(raw);
 		} else {
-			out.push_str(&super::format::format_value_to_text(
-				part.value,
-				part.conversion,
-				part.format_spec,
-			)?);
+			out.extend(
+				super::format::format_value_to_text(part.value, part.conversion, part.format_spec)?
+					.bytes(),
+			);
 		}
 	}
 	Ok(out)
@@ -2710,24 +2877,32 @@ fn str_splitlines_method(receiver: &str, args: &[*mut PyObject]) -> *mut PyObjec
 	alloc_str_list(str_type::splitlines(receiver, keepends))
 }
 
-fn str_join_method(receiver: &str, args: &[*mut PyObject]) -> *mut PyObject {
+fn str_join_method(
+	original: *mut PyObject,
+	receiver: &str,
+	args: &[*mut PyObject],
+) -> *mut PyObject {
 	if args.len() != 1 {
 		return raise_type_error("str.join expected exactly one argument");
 	}
 	if let Some(values) = unsafe { super::seq::exact_list_slice(args[0]) } {
-		return str_join_objects(receiver, values);
+		return str_join_objects(original, receiver, values);
 	}
 	if let Some(values) = unsafe { super::seq::exact_tuple_slice(args[0]) } {
-		return str_join_objects(receiver, values);
+		return str_join_objects(original, receiver, values);
 	}
 	let values = match super::seq::sequence_to_vec(args[0]) {
 		Ok(values) => values,
 		Err(message) => return raise_type_error(message),
 	};
-	str_join_objects(receiver, &values)
+	str_join_objects(original, receiver, &values)
 }
 
-fn str_join_objects(receiver: &str, values: &[*mut PyObject]) -> *mut PyObject {
+fn str_join_objects(
+	original: *mut PyObject,
+	receiver: &str,
+	values: &[*mut PyObject],
+) -> *mut PyObject {
 	let mut total = 0_usize;
 	for (index, value) in values.iter().copied().enumerate() {
 		let item = match borrow_str(value) {
@@ -2745,18 +2920,26 @@ fn str_join_objects(receiver: &str, values: &[*mut PyObject]) -> *mut PyObject {
 			};
 		}
 	}
-	let mut out = String::with_capacity(total);
+	let mut out = Vec::with_capacity(total);
+	let separator = super::surrogate::raw(original);
+	let separator = separator.as_deref().unwrap_or(receiver.as_bytes());
 	for (index, value) in values.iter().copied().enumerate() {
 		if index != 0 {
-			out.push_str(receiver);
+			out.extend_from_slice(separator);
 		}
 		let item = match borrow_str(value) {
 			Ok(item) => item,
 			Err(_) => return raise_type_error("str.join expected every item to be str"),
 		};
-		out.push_str(item);
+		if item.contains(char::REPLACEMENT_CHARACTER) {
+			if let Some(raw) = super::surrogate::raw(value) {
+				out.extend(raw);
+				continue;
+			}
+		}
+		out.extend_from_slice(item.as_bytes());
 	}
-	alloc_str_object(&out)
+	super::surrogate::alloc(out)
 }
 
 fn str_replace_method(receiver: &str, args: &[*mut PyObject]) -> *mut PyObject {
@@ -3209,7 +3392,11 @@ fn str_format_map_method(receiver: &str, args: &[*mut PyObject]) -> *mut PyObjec
 	}
 }
 
-fn str_encode_method(receiver: &str, args: &[*mut PyObject]) -> *mut PyObject {
+fn str_encode_method(
+	original: *mut PyObject,
+	receiver: &str,
+	args: &[*mut PyObject],
+) -> *mut PyObject {
 	if args.len() > 2 {
 		return raise_type_error("str.encode expected at most two arguments");
 	}
@@ -3235,7 +3422,7 @@ fn str_encode_method(receiver: &str, args: &[*mut PyObject]) -> *mut PyObject {
 			Err(message) => return raise_typed(ExceptionKind::UnicodeError, &message),
 		}
 	} else {
-		match crate::native::codecs::encode_str_to_vec(receiver, &encoding, &errors) {
+		match crate::native::codecs::encode_object(original, receiver, &encoding, &errors) {
 			Ok(encoded) => encoded,
 			Err(()) => return ptr::null_mut(),
 		}
@@ -3792,10 +3979,7 @@ fn bytes_decode_method(receiver: &[u8], args: &[*mut PyObject]) -> *mut PyObject
 		Ok(None) => "strict".to_owned(),
 		Err(message) => return raise_type_error(message),
 	};
-	match crate::native::codecs::decode_bytes_to_string(receiver, &encoding, &errors) {
-		Ok(text) => alloc_str_object(&text),
-		Err(()) => ptr::null_mut(),
-	}
+	crate::native::codecs::decode_object(receiver, &encoding, &errors)
 }
 
 fn bytes_strip_method(
@@ -4311,7 +4495,7 @@ pub unsafe extern "C" fn builtin_bytes(argv: *mut *mut PyObject, argc: usize) ->
 					Ok(None) => "strict".to_owned(),
 					Err(message) => return raise_type_error(message),
 				};
-				match crate::native::codecs::encode_str_to_vec(&text, &encoding, &errors) {
+				match crate::native::codecs::encode_object(args[0], &text, &encoding, &errors) {
 					Ok(bytes) => bytes,
 					Err(()) => return ptr::null_mut(),
 				}
@@ -4359,7 +4543,7 @@ pub unsafe extern "C" fn builtin_bytearray(argv: *mut *mut PyObject, argc: usize
 					Ok(None) => "strict".to_owned(),
 					Err(message) => return raise_type_error(message),
 				};
-				match crate::native::codecs::encode_str_to_vec(&text, &encoding, &errors) {
+				match crate::native::codecs::encode_object(args[0], &text, &encoding, &errors) {
 					Ok(bytes) => bytes,
 					Err(()) => return ptr::null_mut(),
 				}
@@ -4857,11 +5041,16 @@ fn normalize_str_index(index: isize, len: usize) -> Result<usize, String> {
 }
 
 fn str_item_object(object: *mut PyObject, index: isize) -> Result<*mut PyObject, String> {
-	let text = expect_str(object)?;
-	let index = normalize_str_index(index, str_type::codepoint_len(&text))?;
-	let Some(ch) = text.chars().nth(index) else {
+	let text = borrow_str(object)?;
+	let index = normalize_str_index(index, str_type::codepoint_len(text))?;
+	let Some((offset, ch)) = text.char_indices().nth(index) else {
 		return Err("string index out of range".to_owned());
 	};
+	if let Some(item) = super::surrogate::with_raw(object, |raw| {
+		raw.map(|r| r[offset..offset + ch.len_utf8()].to_vec())
+	}) {
+		return Ok(super::surrogate::alloc(item));
+	}
 	let mut out = String::new();
 	out.push(ch);
 	Ok(alloc_str_object(&out))
@@ -4932,6 +5121,17 @@ fn str_slice_object(object: *mut PyObject, key: *mut PyObject) -> Result<*mut Py
 	let text = expect_str(object)?;
 	let indices =
 		normalize_str_slice(unsafe { &*key.cast::<PySlice>() }, str_type::codepoint_len(&text))?;
+	if let Some(raw) = super::surrogate::raw(object) {
+		let chars = text.char_indices().collect::<Vec<_>>();
+		let mut out = Vec::new();
+		let mut index = indices.start;
+		for _ in 0..indices.len {
+			let (offset, ch) = chars[index as usize];
+			out.extend_from_slice(&raw[offset..offset + ch.len_utf8()]);
+			index = index.saturating_add(indices.step);
+		}
+		return Ok(super::surrogate::alloc(out));
+	}
 	let chars = text.chars().collect::<Vec<_>>();
 	let mut out = String::with_capacity(text.len());
 	let mut index = indices.start;
