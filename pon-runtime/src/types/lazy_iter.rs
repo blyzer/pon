@@ -143,7 +143,7 @@ fn plain_type(name: &'static str, size: usize) -> *mut PyType {
 /// live on the GC heap and are invisible to marking (`crate::gcroot`).
 /// Objects are immortal, so the registry only grows.  `PyZipStrictMarker`
 /// holds no references and is never registered.
-static REGISTRY: RootRegistry = RootRegistry::new();
+static REGISTRY: RootRegistry = RootRegistry::named("lazy_iter");
 
 /// References held by live lazy iterators and option carriers.  Consumed by
 /// `crate::abi::collect` while the runtime lock is held.

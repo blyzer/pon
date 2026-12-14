@@ -49,7 +49,7 @@ struct PyInterpolation {
 /// leaked boxes hold GC-heap tuples and strings that marking cannot see
 /// through (`crate::gcroot`).  Objects are immortal, so the registry only
 /// grows.
-static TEMPLATE_REGISTRY: RootRegistry = RootRegistry::new();
+static TEMPLATE_REGISTRY: RootRegistry = RootRegistry::named("format_template");
 
 /// References held by live t-string templates and interpolations.  Consumed
 /// by `crate::abi::collect` while the runtime lock is held.
