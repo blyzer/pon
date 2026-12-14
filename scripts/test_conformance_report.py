@@ -26,6 +26,22 @@ class ReportTests(unittest.TestCase):
             render({"module": "test.test_os", "status": "unsupported",
                     "detail": "oracle: timed out after 120s"})
 
+    def test_malformed_scoreboard(self):
+        good = {"module": "test.test_bool", "status": "match"}
+        for data in (
+            [],
+            {},
+            {"suite": "cpython-full", "summary": {}, "records": []},
+            {"suite": "cpython-full", "cpython_tag": "v3.14.0", "summary": {}, "records": {}},
+            {"suite": "cpython-full", "cpython_tag": "v3.14.0", "summary": {"match": 1},
+             "records": [{"status": "match"}]},
+            {"suite": "cpython-full", "cpython_tag": "v3.14.0", "summary": {"match": 1},
+             "records": [good, "x"]},
+        ):
+            with self.subTest(data=data), self.assertRaisesRegex(ValueError, "malformed"):
+                with redirect_stdout(io.StringIO()):
+                    report(data)
+
     def test_nested_import_error(self):
         text = render({
             "module": "test.test_bool", "status": "fail",

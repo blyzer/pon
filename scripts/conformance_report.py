@@ -46,6 +46,16 @@ def diagnostic(row):
 
 
 def report(data):
+    # A truncated or hand-edited file must fail as a bad scoreboard, not a KeyError.
+    if (
+        not isinstance(data, dict)
+        or not all(key in data for key in ("suite", "cpython_tag", "summary", "records"))
+        or not isinstance(data["records"], (list, tuple))
+        or not isinstance(data["summary"], dict)
+        or not all(isinstance(row, dict) and "module" in row and "status" in row
+                   for row in data["records"])
+    ):
+        raise ValueError("malformed scoreboard")
     rows = data["records"]
     if data["suite"] != "cpython-full" or data["cpython_tag"] != "v3.14.0":
         raise ValueError("expected cpython-full against v3.14.0")
