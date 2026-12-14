@@ -4568,7 +4568,8 @@ unsafe extern "C" fn os_chdir(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 
 /// `os.getcwd()` over `std::env::current_dir` (`sysconfig` calls it at
 /// module scope via `_safe_realpath(os.getcwd())`).  Non-UTF-8 components
-/// are decoded lossily rather than with CPython's `surrogateescape`.
+/// are decoded with `surrogateescape`, as in CPython, so `os.fsencode`
+/// recovers the original bytes.
 unsafe extern "C" fn os_getcwd(_argv: *mut *mut PyObject, _argc: usize) -> *mut PyObject {
 	match std::env::current_dir() {
 		Ok(path) => walk_str(&path),
