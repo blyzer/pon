@@ -418,7 +418,7 @@ unsafe extern "C" fn bytes_dunder_contains_entry(
 /// borrow their GC-heap unicode receiver, which marking cannot see through
 /// (`crate::gcroot`).  The bytes/bytearray iterators above hold only leaked
 /// non-GC receivers and are never registered.
-static STR_ITER_REGISTRY: RootRegistry = RootRegistry::new();
+static STR_ITER_REGISTRY: RootRegistry = RootRegistry::named("str_iterator");
 /// Runtime-initialized cache of exact ASCII one-character strings.
 ///
 /// This deliberately stays a `OnceLock`: initialization needs the active
@@ -443,6 +443,8 @@ pub(crate) fn gc_held_roots() -> Vec<*mut PyObject> {
 struct PyStrIter {
 	ob_base:    PyObjectHeader,
 	/// Borrowed pointer to the str receiver (runtime-heap unicode allocation).
+	/// Nulled once the iterator is exhausted, so the leaked box stops pinning
+	/// the string (`crate::gcroot` registries never drop their entries).
 	text:       *mut PyObject,
 	/// Byte offset of the next code point within the UTF-8 payload.
 	byte_index: usize,
@@ -533,6 +535,9 @@ unsafe extern "C" fn str_iter_next_slot(object: *mut PyObject) -> *mut PyObject 
 		return super::return_null_with_error("str iterator next slot received a non-iterator");
 	}
 	let iter = unsafe { &mut *object.cast::<PyStrIter>() };
+	if iter.text.is_null() {
+		return unsafe { super::exc::pon_raise_stop_iteration(ptr::null_mut()) };
+	}
 	let Some(text) = (unsafe { (*iter.text.cast::<PyUnicode>()).as_str() }) else {
 		return super::return_null_with_error("unicode object contains invalid UTF-8");
 	};
@@ -540,6 +545,9 @@ unsafe extern "C" fn str_iter_next_slot(object: *mut PyObject) -> *mut PyObject 
 		.get(iter.byte_index..)
 		.and_then(|rest| rest.chars().next())
 	else {
+		// Exhausted iterators stay exhausted (CPython `unicodeiter_next` drops
+		// its reference too); releasing the string lets the GC reclaim it.
+		iter.text = ptr::null_mut();
 		return unsafe { super::exc::pon_raise_stop_iteration(ptr::null_mut()) };
 	};
 	let start = iter.byte_index;
@@ -5265,6 +5273,31 @@ mod tests {
 		assert_eq!(encode_bytes("ä", Some("idna")), b"xn--4ca");
 		assert_eq!(encode_bytes("Grüße", None), "Grüße".as_bytes());
 		assert_eq!(encode_bytes("plain-ascii", Some("ascii")), b"plain-ascii");
+	}
+
+	#[test]
+	fn exhausted_str_iterator_releases_its_string() {
+		let _guard = test_state_lock();
+		unsafe {
+			assert_eq!(super::super::pon_runtime_init(), 0);
+			let text = str_object("ab\u{e9}");
+			let iterator = str_iter_slot(text);
+			assert!(!iterator.is_null());
+			assert!(gc_held_roots().contains(&text));
+			for _ in 0..3 {
+				pon_err_clear();
+				assert!(!str_iter_next_slot(iterator).is_null());
+			}
+			assert!(gc_held_roots().contains(&text));
+			// Exhaustion drops the reference, and later calls keep stopping.
+			for _ in 0..2 {
+				pon_err_clear();
+				assert!(str_iter_next_slot(iterator).is_null());
+				assert!(crate::abi::exc::pending_exception_is("StopIteration"));
+			}
+			pon_err_clear();
+			assert!(!gc_held_roots().contains(&text));
+		}
 	}
 
 	#[test]

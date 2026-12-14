@@ -7024,6 +7024,10 @@ fn collect_impl() -> Result<(), String> {
 	extend_tierup_roots(&mut roots);
 
 	let mut roots = LocalRoots { roots };
+	// `PON_GC_STATS`: sample the root registries while the runtime lock is still
+	// held, exactly as the replay above did.
+	// SAFETY: `heap` points into the process-lifetime runtime slot.
+	let stats_sample = crate::gcstats::begin(unsafe { &*heap });
 	drop(slot);
 	// Explicit `gc.collect()` dispatches publish the generated-code caller
 	// SP as the conservative-scan floor: everything below it is dispatch
@@ -7047,6 +7051,8 @@ fn collect_impl() -> Result<(), String> {
 	// is not cleared after initialization; dropping the runtime mutex here lets
 	// object finalizers call back into ABI helpers without deadlocking.
 	unsafe { (&*heap).collect(&mut roots) };
+	// SAFETY: as above; the heap outlives the process.
+	crate::gcstats::finish(unsafe { &*heap }, stats_sample);
 	Ok(())
 }
 

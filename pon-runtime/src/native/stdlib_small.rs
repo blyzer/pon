@@ -228,7 +228,7 @@ struct PyCmpKey {
 	obj:     *mut PyObject,
 }
 
-static CMP_KEY_REGISTRY: RootRegistry = RootRegistry::new();
+static CMP_KEY_REGISTRY: RootRegistry = RootRegistry::named("cmp_to_key");
 
 impl HeldRoots for PyCmpKeyFactory {
 	unsafe fn held_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {

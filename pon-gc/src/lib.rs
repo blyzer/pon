@@ -458,6 +458,41 @@ impl ConcurrentWorkerState {
 	}
 }
 
+/// Allocated objects and bytes for one registered type, from [`Heap::stats`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TypeStats {
+	/// Raw numeric type identifier ([`TypeId::0`]).
+	pub type_id: u32,
+	/// Allocated objects of this type, swept or not.
+	pub objects: usize,
+	/// Block bytes those objects occupy (slot size for small objects).
+	pub bytes:   usize,
+}
+
+/// A census of the heap taken by [`Heap::stats`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HeapStats {
+	/// Allocated objects across spans and large blocks.
+	pub objects:       usize,
+	/// Block bytes of those objects.
+	pub bytes:         usize,
+	/// Of `objects`, how many are individually allocated large blocks.
+	pub large_objects: usize,
+	/// Spans currently owned by the heap.
+	pub spans:         usize,
+	/// Per-type totals, ordered by descending `bytes` then ascending id.
+	pub types:         Vec<TypeStats>,
+}
+
+/// The allocation containing a pointer, from [`Heap::describe_objects`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ObjectInfo {
+	/// Raw numeric type identifier of the allocation.
+	pub type_id: u32,
+	/// Block bytes of the allocation (slot size for small objects).
+	pub bytes:   usize,
+}
+
 /// Non-moving stop-the-world heap for managed runtime allocations.
 ///
 /// The heap owns all memory returned by [`Heap::alloc`].  Allocation addresses
@@ -514,6 +549,30 @@ impl Heap {
 	#[must_use]
 	pub fn live_bytes(&self) -> usize {
 		self.live_bytes.load(Ordering::Relaxed)
+	}
+
+	/// A point-in-time census of the heap, grouped by registered type.
+	///
+	/// Takes the heap lock and walks every span, so it is a diagnostic, not a
+	/// hot-path call. Counts include objects that are unreachable but not yet
+	/// swept; call it right after [`Heap::collect`] to see survivors.
+	#[must_use]
+	pub fn stats(&self) -> HeapStats {
+		self.lock_state().census()
+	}
+
+	/// Describes the allocation containing each pointer (start or interior).
+	///
+	/// The answer for a pointer outside the heap, or into a free slot, is
+	/// `None`. Diagnostic only: it takes the heap lock and may rebuild the
+	/// large-object index.
+	#[must_use]
+	pub fn describe_objects(&self, pointers: &[*mut u8]) -> Vec<Option<ObjectInfo>> {
+		let mut state = self.lock_state();
+		pointers
+			.iter()
+			.map(|&pointer| state.describe(pointer))
+			.collect()
 	}
 
 	/// Allocates a zeroed, aligned, non-moving object for `type_id`.
@@ -1213,6 +1272,82 @@ impl HeapState {
 		(detached, reclaimed)
 	}
 
+	/// Walks every span and large block for [`Heap::stats`].
+	fn census(&self) -> HeapStats {
+		let mut by_type: std::collections::BTreeMap<u16, (usize, usize)> =
+			std::collections::BTreeMap::new();
+		let mut stats = HeapStats::default();
+		for span in self.spans.iter().flatten() {
+			stats.spans += 1;
+			let elem_size = span.elem_size as usize;
+			for (word_index, &word) in span.alloc_bits.iter().enumerate() {
+				let mut bits = word;
+				while bits != 0 {
+					let bit = bits.trailing_zeros();
+					bits &= bits - 1;
+					let slot = word_index * 64 + bit as usize;
+					let entry = by_type.entry(span.type_ids[slot]).or_default();
+					entry.0 += 1;
+					entry.1 += elem_size;
+					stats.objects += 1;
+					stats.bytes += elem_size;
+				}
+			}
+		}
+		for large in &self.large {
+			let entry = by_type.entry(large.type_id).or_default();
+			entry.0 += 1;
+			entry.1 += large.size;
+			stats.objects += 1;
+			stats.large_objects += 1;
+			stats.bytes += large.size;
+		}
+		stats.types = by_type
+			.into_iter()
+			.map(|(type_id, (objects, bytes))| TypeStats {
+				type_id: u32::from(type_id),
+				objects,
+				bytes,
+			})
+			.collect();
+		stats
+			.types
+			.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.type_id.cmp(&b.type_id)));
+		stats
+	}
+
+	/// The allocation containing `pointer`, if any, for
+	/// [`Heap::describe_objects`].
+	fn describe(&mut self, pointer: *mut u8) -> Option<ObjectInfo> {
+		self.prepare_large_index();
+		let address = pointer.addr();
+		let base = address & !(SPAN_BYTES - 1);
+		if let Ok(position) = self
+			.span_base_index
+			.binary_search_by_key(&base, |&(existing, _)| existing)
+		{
+			let span_index = self.span_base_index[position].1;
+			let span = self.spans[span_index as usize].as_ref()?;
+			let slot = ((address - base) as u32) / span.elem_size;
+			if slot >= span.nelems || !bit_get(&span.alloc_bits, slot) {
+				return None;
+			}
+			return Some(ObjectInfo {
+				type_id: u32::from(span.type_ids[slot as usize]),
+				bytes:   span.elem_size as usize,
+			});
+		}
+		let position = self
+			.large_index
+			.partition_point(|&(start, _)| start <= address);
+		let &(start, large_index) = self.large_index[..position].last()?;
+		let large = self.large.get(large_index as usize)?;
+		(address - start < large.size).then_some(ObjectInfo {
+			type_id: u32::from(large.type_id),
+			bytes:   large.size,
+		})
+	}
+
 	/// Total allocated objects (spans plus large blocks); test observability.
 	#[cfg(test)]
 	fn live_object_count(&self) -> usize {
@@ -1841,6 +1976,38 @@ mod tests {
 		assert_eq!(heap.lock_state().live_object_count(), 8192);
 		heap.collect(&mut Roots(Vec::new()));
 		assert_eq!(heap.lock_state().live_object_count(), 0);
+	}
+
+	#[test]
+	fn stats_group_allocations_by_type_and_describe_interior_pointers() {
+		const OTHER: TypeId = TypeId(2);
+		let heap = Heap::new();
+		heap.register_type(TYPE_ID, type_info(16, None));
+		heap.register_type(OTHER, type_info(4096, None));
+		let small = heap.alloc(16, TYPE_ID);
+		let _second = heap.alloc(16, TYPE_ID);
+		let large = heap.alloc(1 << 20, OTHER);
+
+		let stats = heap.stats();
+		assert_eq!(stats.objects, 3);
+		assert_eq!(stats.large_objects, 1);
+		assert_eq!(stats.types.len(), 2);
+		// Largest bytes first: the large block, then the two small slots.
+		assert_eq!(stats.types[0], TypeStats { type_id: OTHER.0, objects: 1, bytes: 1 << 20 });
+		assert_eq!(stats.types[1].type_id, TYPE_ID.0);
+		assert_eq!(stats.types[1].objects, 2);
+		assert_eq!(stats.bytes, stats.types.iter().map(|t| t.bytes).sum::<usize>());
+
+		let info = heap.describe_objects(&[
+			small,
+			small.wrapping_add(8),
+			large.wrapping_add(4096),
+			core::ptr::null_mut(),
+		]);
+		assert_eq!(info[0].map(|o| o.type_id), Some(TYPE_ID.0));
+		assert_eq!(info[1], info[0]);
+		assert_eq!(info[2], Some(ObjectInfo { type_id: OTHER.0, bytes: 1 << 20 }));
+		assert_eq!(info[3], None);
 	}
 
 	#[test]
