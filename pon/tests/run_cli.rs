@@ -35,6 +35,120 @@ fn run_executes_hello_fixture() {
 	assert_eq!(output.stderr.as_slice(), b"");
 }
 
+const CLOSURE_SURVIVES_GC: &str = r#"
+import gc
+
+def make():
+    root = []
+    root[:] = [root, root, None, None]
+    def wrapper():
+        nonlocal root
+        return root
+    return wrapper
+
+wrapper = make()
+for _ in range(3):
+    gc.collect()
+# Allocate same-sized lists so a wrongly freed slot would be reused.
+junk = [[i] for i in range(20000)]
+root = wrapper()
+print(len(root), root[0] is root)
+"#;
+
+/// A value reachable only through a closure cell must survive collection
+/// (the cells are boxes outside the GC heap, so the function tracer has to
+/// report their contents). `functools.lru_cache` keeps its queue this way.
+#[test]
+fn run_keeps_closure_cell_values_alive_across_gc() {
+	let fixture_dir = TempDir::new("pon-run-closure-gc");
+	let fixture_path = fixture_dir.path().join("closure_gc.py");
+	fs::write(&fixture_path, CLOSURE_SURVIVES_GC).expect("write closure_gc.py fixture");
+
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(&fixture_path)
+		.output()
+		.expect("run pon binary");
+
+	assert!(
+		output.status.success(),
+		"pon run should exit successfully; status={:?}, stderr={}",
+		output.status.code(),
+		String::from_utf8_lossy(&output.stderr)
+	);
+	assert_eq!(String::from_utf8_lossy(&output.stdout), "4 True\n");
+}
+
+/// Iterating a `str` registers one immortal leaked-box iterator each time and
+/// the registry never shrinks. `PON_GC_STATS` makes that visible.
+const STR_ITERATION_LOOP: &str = r#"import gc
+text = "abc"
+for _ in range(3000):
+    for _ch in text:
+        pass
+gc.collect()
+print("done")
+"#;
+
+fn run_with_gc_stats(prefix: &str, level: Option<&str>) -> std::process::Output {
+	let dir = TempDir::new(prefix);
+	let script = dir.path().join("loop.py");
+	fs::write(&script, STR_ITERATION_LOOP).expect("write gc stats fixture");
+	let mut command = Command::new(env!("CARGO_BIN_EXE_pon"));
+	command.arg("run").arg(&script).env_remove("PON_GC_STATS");
+	if let Some(level) = level {
+		command.env("PON_GC_STATS", level);
+	}
+	command.output().expect("run pon with gc stats")
+}
+
+fn holders_of(report: &str, family: &str) -> Option<usize> {
+	// The last report is the final `gc.collect()`; earlier ones may be
+	// allocation-pressure collections that ran before the loop finished.
+	report
+		.lines()
+		.rev()
+		.find(|line| line.trim_start().starts_with(family) && line.contains("holders"))
+		.and_then(|line| {
+			line
+				.split_whitespace()
+				.skip_while(|word| *word != family)
+				.nth(1)?
+				.parse()
+				.ok()
+		})
+}
+
+#[test]
+fn run_without_gc_stats_prints_no_diagnostics() {
+	let output = run_with_gc_stats("pon-run-gc-stats-off", None);
+	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+	assert_eq!(output.stdout.as_slice(), b"done\n");
+	assert!(!String::from_utf8_lossy(&output.stderr).contains("[pon-gc"));
+}
+
+#[test]
+fn run_reports_str_iterator_holders_with_gc_stats() {
+	let summary = run_with_gc_stats("pon-run-gc-stats-1", Some("1"));
+	assert!(summary.status.success(), "{}", String::from_utf8_lossy(&summary.stderr));
+	let text = String::from_utf8_lossy(&summary.stderr);
+	let line = text
+		.lines()
+		.find(|line| line.starts_with("[pon-gc #"))
+		.unwrap_or_else(|| panic!("no summary line in: {text}"));
+	assert!(line.contains("heap ") && line.contains("root registries "), "{line}");
+	// Level 1 never prints the family table.
+	assert!(!text.contains("heap by type"), "{text}");
+
+	let detail = run_with_gc_stats("pon-run-gc-stats-2", Some("2"));
+	assert!(detail.status.success(), "{}", String::from_utf8_lossy(&detail.stderr));
+	let text = String::from_utf8_lossy(&detail.stderr);
+	assert!(text.contains("heap by type"), "{text}");
+	let holders = holders_of(&text, "str_iterator")
+		.unwrap_or_else(|| panic!("no str_iterator family in: {text}"));
+	assert!(holders >= 3000, "expected one leaked holder per iteration, got {holders}: {text}");
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn run_sysconf_accepts_native_names_and_checked_integers() {

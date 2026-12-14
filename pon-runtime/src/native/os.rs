@@ -1922,7 +1922,8 @@ fn environb_snapshot(module: &str) -> Result<*mut PyObject, String> {
 
 type BuiltinFn = unsafe extern "C" fn(*mut *mut PyObject, usize) -> *mut PyObject;
 
-static WALK_REGISTRY: crate::gcroot::RootRegistry = crate::gcroot::RootRegistry::new();
+static WALK_REGISTRY: crate::gcroot::RootRegistry =
+	crate::gcroot::RootRegistry::named("os_walk");
 #[derive(Clone, Default)]
 struct AtForkCallbacks {
 	before:          Vec<usize>,
@@ -4568,7 +4569,8 @@ unsafe extern "C" fn os_chdir(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 
 /// `os.getcwd()` over `std::env::current_dir` (`sysconfig` calls it at
 /// module scope via `_safe_realpath(os.getcwd())`).  Non-UTF-8 components
-/// are decoded lossily rather than with CPython's `surrogateescape`.
+/// are decoded with `surrogateescape`, as in CPython, so `os.fsencode`
+/// recovers the original bytes.
 unsafe extern "C" fn os_getcwd(_argv: *mut *mut PyObject, _argc: usize) -> *mut PyObject {
 	match std::env::current_dir() {
 		Ok(path) => walk_str(&path),
@@ -4699,8 +4701,9 @@ unsafe extern "C" fn os_getlogin(_argv: *mut *mut PyObject, argc: usize) -> *mut
 	if ptr.is_null() {
 		return raise_errno(last_errno(), None);
 	}
-	let text = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy();
-	unsafe { pon_const_str(text.as_ptr(), text.len()) }
+	// CPython decodes this name with the filesystem encoding, so undecodable bytes survive as surrogate escapes.
+	let bytes = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_bytes();
+	super::codecs::decode_object(bytes, "utf-8", "surrogateescape")
 }
 
 unsafe extern "C" fn os_ctermid(_argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
@@ -4711,8 +4714,9 @@ unsafe extern "C" fn os_ctermid(_argv: *mut *mut PyObject, argc: usize) -> *mut 
 	if ptr.is_null() {
 		return raise_errno(last_errno(), None);
 	}
-	let text = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy();
-	unsafe { pon_const_str(text.as_ptr(), text.len()) }
+	// CPython decodes this name with the filesystem encoding, so undecodable bytes survive as surrogate escapes.
+	let bytes = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_bytes();
+	super::codecs::decode_object(bytes, "utf-8", "surrogateescape")
 }
 
 unsafe extern "C" fn os_getpgid(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
@@ -5675,8 +5679,9 @@ unsafe extern "C" fn os_ttyname(argv: *mut *mut PyObject, argc: usize) -> *mut P
 	if ptr.is_null() {
 		return raise_errno(last_errno(), None);
 	}
-	let text = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy();
-	unsafe { pon_const_str(text.as_ptr(), text.len()) }
+	// CPython decodes this name with the filesystem encoding, so undecodable bytes survive as surrogate escapes.
+	let bytes = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_bytes();
+	super::codecs::decode_object(bytes, "utf-8", "surrogateescape")
 }
 
 unsafe extern "C" fn os_uname(_argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
@@ -5791,8 +5796,9 @@ unsafe extern "C" fn os_ptsname(argv: *mut *mut PyObject, argc: usize) -> *mut P
 	if ptr.is_null() {
 		return raise_errno(last_errno(), None);
 	}
-	let text = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy();
-	unsafe { pon_const_str(text.as_ptr(), text.len()) }
+	// CPython decodes this name with the filesystem encoding, so undecodable bytes survive as surrogate escapes.
+	let bytes = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_bytes();
+	super::codecs::decode_object(bytes, "utf-8", "surrogateescape")
 }
 
 unsafe extern "C" fn os_openpty(_argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
