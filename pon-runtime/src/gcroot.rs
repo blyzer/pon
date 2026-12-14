@@ -302,8 +302,14 @@ mod tests {
 	fn anonymous_registries_are_never_listed() {
 		let registry = leak_registry();
 		registry.register::<PairHolder>(leak_pair(heap_value(), heap_value()));
-		// Anonymous registries must stay out of the snapshot even after use.
-		assert!(registry.name.is_none());
-		assert!(!registry.listed.load(Ordering::Acquire));
+		// Anonymous registries must stay out of the diagnostics list even after
+		// use. Other tests register named families concurrently, so check this
+		// registry's identity rather than the list length.
+		let listed = NAMED_REGISTRIES
+			.lock()
+			.unwrap_or_else(|poison| poison.into_inner())
+			.iter()
+			.any(|named| std::ptr::eq(*named, registry));
+		assert!(!listed, "an anonymous registry was listed for PON_GC_STATS");
 	}
 }
