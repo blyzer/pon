@@ -4812,13 +4812,19 @@ impl Drop for CallOperandsGuard {
 	}
 }
 
+// Both counters grow on allocation. Compare new allocations with the
+// survivors of the last collection, excluding the new allocations themselves.
+fn auto_collection_due(debt: usize, live_bytes: usize) -> bool {
+	debt >= AUTO_COLLECT_MIN_DEBT && debt >= live_bytes.saturating_sub(debt)
+}
+
 /// Allocation-pressure automatic collection (CPython's GC-on-allocation
 /// analogue). Runs at the `pon_call` boundary: no runtime or thread-state
 /// locks are held there; in-flight call operands are rooted via
 /// [`ACTIVE_CALL_OPERANDS`] at every level; helper-held buffers register
 /// through [`scoped_roots`]; blocks younger than one collection epoch are
 /// never reclaimed (see pon-gc's age gate). Policy: collect when the debt
-/// since the last collection exceeds max(64 MiB, live bytes) — the classic
+/// since the last collection reaches max(64 MiB, surviving bytes) — the classic
 /// doubling bound.
 fn maybe_auto_collect() {
 	let mut heap = AUTO_COLLECT_HEAP.load(Ordering::Acquire);
@@ -4833,7 +4839,7 @@ fn maybe_auto_collect() {
 	// SAFETY: the runtime slot (and its heap) lives for the process.
 	let heap = unsafe { &*heap };
 	let debt = heap.allocation_debt();
-	if debt < AUTO_COLLECT_MIN_DEBT || debt < heap.live_bytes() {
+	if !auto_collection_due(debt, heap.live_bytes()) {
 		return;
 	}
 	if AUTO_COLLECT_ACTIVE.swap(true, Ordering::AcqRel) {
@@ -7263,6 +7269,17 @@ pub(super) fn record_new_function_module(function: *mut PyObject) {
 mod tests {
 	use super::*;
 	use crate::{intern::intern, thread_state::test_state_lock};
+
+	#[test]
+	fn automatic_collection_rearms_after_survivors() {
+		let min = AUTO_COLLECT_MIN_DEBT;
+		assert!(!auto_collection_due(min - 1, min - 1));
+		assert!(auto_collection_due(min, min));
+		let survivors = 2 * min;
+		assert!(!auto_collection_due(survivors - 1, 2 * survivors - 1));
+		assert!(auto_collection_due(survivors, 2 * survivors));
+		assert!(auto_collection_due(min, min + 1));
+	}
 
 	unsafe extern "C" fn return_none(_argv: *mut *mut PyObject, _argc: usize) -> *mut PyObject {
 		unsafe { pon_none() }

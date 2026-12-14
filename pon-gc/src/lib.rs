@@ -656,11 +656,15 @@ impl Heap {
 		}
 		if !pending.is_empty() {
 			let mut state = self.lock_state();
-			for entry in &pending {
+			// Roots were appended in batch order. Nested collections normally
+			// finish first, leaving this batch at the end. Search from the back
+			// so each removal is constant time in that case, while still
+			// handling overlapping collections that moved roots via swap_remove.
+			for entry in pending.iter().rev() {
 				if let Some(position) = state
 					.pending_finalizer_roots
 					.iter()
-					.position(|root| *root == entry.start)
+					.rposition(|root| *root == entry.start)
 				{
 					state.pending_finalizer_roots.swap_remove(position);
 				}
@@ -1794,6 +1798,23 @@ mod tests {
 		heap.collect(&mut Roots(Vec::new()));
 
 		assert_eq!(FINALIZED.load(Ordering::SeqCst), 1);
+	}
+
+	#[test]
+	fn finalizer_batch_releases_all_temporary_roots() {
+		unsafe extern "C" fn finalize(_object: *mut u8) {}
+
+		let heap = Heap::new();
+		heap.register_type(TYPE_ID, type_info(16, Some(finalize)));
+		for _ in 0..8192 {
+			let _ = heap.alloc(16, TYPE_ID);
+		}
+		heap.collect(&mut Roots(Vec::new()));
+		heap.collect(&mut Roots(Vec::new()));
+		assert!(heap.lock_state().pending_finalizer_roots.is_empty());
+		assert_eq!(heap.lock_state().live_object_count(), 8192);
+		heap.collect(&mut Roots(Vec::new()));
+		assert_eq!(heap.lock_state().live_object_count(), 0);
 	}
 
 	#[test]
