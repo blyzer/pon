@@ -656,11 +656,15 @@ impl Heap {
 		}
 		if !pending.is_empty() {
 			let mut state = self.lock_state();
-			for entry in &pending {
+			// This cycle's roots were appended last, so search from the back and
+			// release them in reverse: each lookup then finds its root at the
+			// end of the vector instead of rescanning the roots released so
+			// far, which made releasing `n` roots quadratic.
+			for entry in pending.iter().rev() {
 				if let Some(position) = state
 					.pending_finalizer_roots
 					.iter()
-					.position(|root| *root == entry.start)
+					.rposition(|root| *root == entry.start)
 				{
 					state.pending_finalizer_roots.swap_remove(position);
 				}
@@ -1775,6 +1779,32 @@ mod tests {
 		heap.collect(&mut Roots(Vec::new()));
 
 		assert_eq!(FINALIZED.load(Ordering::SeqCst), 1);
+	}
+
+	#[test]
+	fn finalizer_roots_are_released_after_a_large_batch() {
+		static FINALIZED: AtomicUsize = AtomicUsize::new(0);
+
+		unsafe extern "C" fn finalize(_object: *mut u8) {
+			FINALIZED.fetch_add(1, Ordering::SeqCst);
+		}
+
+		const OBJECTS: usize = 8_192;
+		FINALIZED.store(0, Ordering::SeqCst);
+		let heap = Heap::new();
+		heap.register_type(TYPE_ID, type_info(8, Some(finalize)));
+		for _ in 0..OBJECTS {
+			heap.alloc(8, TYPE_ID);
+		}
+
+		heap.collect(&mut Roots(Vec::new()));
+		heap.collect(&mut Roots(Vec::new()));
+
+		assert_eq!(FINALIZED.load(Ordering::SeqCst), OBJECTS);
+		assert!(
+			heap.lock_state().pending_finalizer_roots.is_empty(),
+			"every finalizer root must be released once its callback returns"
+		);
 	}
 
 	#[test]
