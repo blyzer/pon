@@ -469,7 +469,7 @@ unsafe extern "C" fn placeholder_getattro_slot(
 /// heap and are invisible to marking (`crate::gcroot`).  Numeric payloads
 /// (range families) and placeholders hold no references and are never
 /// registered.  Objects are immortal, so the registry only grows.
-static REGISTRY: RootRegistry = RootRegistry::new();
+static REGISTRY: RootRegistry = RootRegistry::named("builtins_iter");
 
 /// References held by live ref-holding native payloads.  Consumed by
 /// `crate::abi::collect` while the runtime lock is held.

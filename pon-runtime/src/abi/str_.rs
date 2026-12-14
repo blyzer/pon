@@ -418,7 +418,7 @@ unsafe extern "C" fn bytes_dunder_contains_entry(
 /// borrow their GC-heap unicode receiver, which marking cannot see through
 /// (`crate::gcroot`).  The bytes/bytearray iterators above hold only leaked
 /// non-GC receivers and are never registered.
-static STR_ITER_REGISTRY: RootRegistry = RootRegistry::new();
+static STR_ITER_REGISTRY: RootRegistry = RootRegistry::named("str_iterator");
 /// Runtime-initialized cache of exact ASCII one-character strings.
 ///
 /// This deliberately stays a `OnceLock`: initialization needs the active

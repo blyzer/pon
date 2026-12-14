@@ -1922,7 +1922,8 @@ fn environb_snapshot(module: &str) -> Result<*mut PyObject, String> {
 
 type BuiltinFn = unsafe extern "C" fn(*mut *mut PyObject, usize) -> *mut PyObject;
 
-static WALK_REGISTRY: crate::gcroot::RootRegistry = crate::gcroot::RootRegistry::new();
+static WALK_REGISTRY: crate::gcroot::RootRegistry =
+	crate::gcroot::RootRegistry::named("os_walk");
 #[derive(Clone, Default)]
 struct AtForkCallbacks {
 	before:          Vec<usize>,

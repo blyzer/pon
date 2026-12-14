@@ -14,7 +14,11 @@
 //! to enumerate the currently held references.  Objects are immortal, so
 //! registries only grow and entries are never invalidated; the held sources
 //! stay pinned for the process lifetime, matching the established leaked-box
-//! memory model.
+//! memory model.  An iterator that never nulls its source (the `str` iterator
+//! does not, even after `StopIteration`) pins that source for as long as the
+//! process lives, and every collection replays every entry ever registered.
+//! Set `PON_GC_STATS=1` or `2` to see per-registry entry counts and the
+//! GC-heap objects each family pins (`crate::gcstats`).
 //!
 //! `held_roots` runs while `crate::abi::collect` holds the runtime lock, so
 //! thunks must not re-enter the runtime: they only read fields of their own
@@ -22,7 +26,10 @@
 //! immediates are filtered here; pointers to other leaked boxes are harmless
 //! to report (the collector ignores addresses outside its heap).
 
-use std::sync::Mutex;
+use std::sync::{
+	Mutex,
+	atomic::{AtomicBool, Ordering},
+};
 
 use crate::object::PyObject;
 
@@ -49,14 +56,33 @@ unsafe fn roots_thunk<T: HeldRoots>(object: *mut PyObject, push: &mut dyn FnMut(
 	unsafe { (*object.cast::<T>()).held_roots(push) }
 }
 
+/// Addresses of every named registry that has received an entry, so
+/// [`snapshot_named_registries`] can report on all families without each
+/// module exposing its own hook.  Only `static` registries are ever listed
+/// (see [`RootRegistry::named`]).
+static NAMED_REGISTRIES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
 /// Append-only registry of one native family's leaked-box allocations.
 pub(crate) struct RootRegistry {
+	name:    Option<&'static str>,
+	listed:  AtomicBool,
 	entries: Mutex<Vec<(usize, RootsFn)>>,
 }
 
 impl RootRegistry {
+	/// An anonymous registry, invisible to [`snapshot_named_registries`].
+	/// Production registries are all [`RootRegistry::named`].
+	#[cfg(test)]
 	pub(crate) const fn new() -> Self {
-		Self { entries: Mutex::new(Vec::new()) }
+		Self { name: None, listed: AtomicBool::new(false), entries: Mutex::new(Vec::new()) }
+	}
+
+	/// A registry that reports under `name` in `PON_GC_STATS` diagnostics.
+	///
+	/// Must only initialize a `static` item: the diagnostics keep its address
+	/// for the life of the process.
+	pub(crate) const fn named(name: &'static str) -> Self {
+		Self { name: Some(name), listed: AtomicBool::new(false), entries: Mutex::new(Vec::new()) }
 	}
 
 	/// Records a freshly leaked `T` allocation and echoes the pointer, so
@@ -67,7 +93,23 @@ impl RootRegistry {
 			.lock()
 			.unwrap_or_else(|poison| poison.into_inner())
 			.push((object as usize, roots_thunk::<T>));
+		if self.name.is_some() && !self.listed.swap(true, Ordering::AcqRel) {
+			NAMED_REGISTRIES
+				.lock()
+				.unwrap_or_else(|poison| poison.into_inner())
+				.push(std::ptr::from_ref(self) as usize);
+		}
 		object
+	}
+
+	/// Number of leaked allocations ever registered. Entries are never
+	/// removed, so this only grows.
+	pub(crate) fn len(&self) -> usize {
+		self
+			.entries
+			.lock()
+			.unwrap_or_else(|poison| poison.into_inner())
+			.len()
 	}
 
 	/// Every reference currently held across the family, NULL-free and with
@@ -90,6 +132,40 @@ impl RootRegistry {
 		}
 		roots
 	}
+}
+
+/// What one named registry holds right now, for `PON_GC_STATS` diagnostics.
+pub(crate) struct RegistrySnapshot {
+	pub(crate) name:    &'static str,
+	/// Leaked allocations ever registered (never shrinks).
+	pub(crate) entries: usize,
+	/// Distinct GC-heap objects those allocations currently reference.
+	pub(crate) held:    Vec<*mut PyObject>,
+}
+
+/// Snapshots every named registry that has received an entry.
+///
+/// Replays each registry's thunks exactly as a collection does, so call it
+/// under the same conditions: with the runtime lock held, from a thread that
+/// is allowed to read the holders' fields.
+pub(crate) fn snapshot_named_registries() -> Vec<RegistrySnapshot> {
+	let addresses = NAMED_REGISTRIES
+		.lock()
+		.unwrap_or_else(|poison| poison.into_inner())
+		.clone();
+	addresses
+		.into_iter()
+		.filter_map(|address| {
+			// SAFETY: Only `static` registries built with `RootRegistry::named`
+			// list their address, and statics are never moved or dropped.
+			let registry = unsafe { &*(address as *const RootRegistry) };
+			let name = registry.name?;
+			let mut held = registry.held_roots();
+			held.sort_unstable();
+			held.dedup();
+			Some(RegistrySnapshot { name, entries: registry.len(), held })
+		})
+		.collect()
 }
 
 #[cfg(test)]
@@ -199,5 +275,33 @@ mod tests {
 		let boxed = heap_value();
 		registry.register::<PairHolder>(leak_pair(crate::tag::tag_small_int(7), boxed));
 		assert_eq!(registry.held_roots(), vec![boxed]);
+	}
+
+	static NAMED_FOR_TEST: RootRegistry = RootRegistry::named("test-family");
+
+	#[test]
+	fn named_registries_report_entries_and_distinct_held_roots() {
+		let shared = heap_value();
+		let other = heap_value();
+		NAMED_FOR_TEST.register::<PairHolder>(leak_pair(shared, other));
+		NAMED_FOR_TEST.register::<PairHolder>(leak_pair(shared, core::ptr::null_mut()));
+
+		let snapshot = snapshot_named_registries()
+			.into_iter()
+			.find(|snapshot| snapshot.name == "test-family")
+			.expect("a named registry with entries is listed");
+		assert_eq!(snapshot.entries, 2);
+		// `shared` is held twice but counted once.
+		assert_eq!(sorted(snapshot.held), sorted(vec![shared, other]));
+	}
+
+	#[test]
+	fn anonymous_registries_are_never_listed() {
+		let registry = RootRegistry::new();
+		registry.register::<PairHolder>(leak_pair(heap_value(), heap_value()));
+		// The anonymous registry is a local, so a listed address would dangle:
+		// it must not be reachable through the snapshot at all.
+		assert!(registry.name.is_none());
+		assert!(!registry.listed.load(Ordering::Acquire));
 	}
 }
