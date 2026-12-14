@@ -367,7 +367,7 @@ unsafe extern "C" fn iterator_iter_method(argv: *mut *mut PyObject, argc: usize)
 /// boxes hold source iterators, callables, and saved values that live on the
 /// GC heap and are invisible to marking (`crate::gcroot`).  Objects are
 /// immortal, so the registry only grows.
-static REGISTRY: RootRegistry = RootRegistry::new();
+static REGISTRY: RootRegistry = RootRegistry::named("itertools");
 
 /// References held by live itertools iterators.  Consumed by
 /// `crate::abi::collect` while the runtime lock is held.
