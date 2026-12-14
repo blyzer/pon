@@ -152,11 +152,26 @@ pub fn visit_function_gc_refs(function: *mut PyObject, visitor: &mut dyn FnMut(*
 			.defaults
 			.iter()
 			.chain(record.kwdefaults.values())
-			.chain(record.closure.iter())
 		{
 			let object = *value as *mut u8;
 			if !object.is_null() {
 				visitor(object);
+			}
+		}
+		// Closure entries are `PyCell` boxes from `pon_make_cell`. They live
+		// outside the GC heap, so reporting the cell pointer alone marks
+		// nothing and the captured value would be swept while the closure can
+		// still read it. Report the value each cell currently holds as well.
+		for &cell in &record.closure {
+			let cell = cell as *mut crate::types::cell::PyCell;
+			if cell.is_null() {
+				continue;
+			}
+			visitor(cell.cast::<u8>());
+			// SAFETY: closures only ever hold cells created by `pon_make_cell`
+			// (`Box::into_raw`), and production code never frees them.
+			if let Some(value) = unsafe { (*cell).get() } {
+				visitor(value.cast::<u8>());
 			}
 		}
 	}
