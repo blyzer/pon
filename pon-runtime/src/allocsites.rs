@@ -164,18 +164,18 @@ fn site_for(frames: &[usize]) -> Option<usize> {
 
 /// Takes the sampling credit for an allocation of `size` bytes; returns the
 /// weight of the sample it earns, if any.
-fn take_credit(size: usize, interval: usize) -> Option<usize> {
-	let mut current = CREDIT.load(Relaxed);
+fn take_credit(credit: &AtomicUsize, size: usize, interval: usize) -> Option<usize> {
+	let mut current = credit.load(Relaxed);
 	loop {
 		let total = current.saturating_add(size);
 		if total < interval {
-			match CREDIT.compare_exchange_weak(current, total, Relaxed, Relaxed) {
+			match credit.compare_exchange_weak(current, total, Relaxed, Relaxed) {
 				Ok(_) => return None,
 				Err(seen) => current = seen,
 			}
 		} else {
 			let crossings = total / interval;
-			match CREDIT.compare_exchange_weak(current, total % interval, Relaxed, Relaxed) {
+			match credit.compare_exchange_weak(current, total % interval, Relaxed, Relaxed) {
 				Ok(_) => return Some(crossings * interval),
 				Err(seen) => current = seen,
 			}
@@ -186,7 +186,7 @@ fn take_credit(size: usize, interval: usize) -> Option<usize> {
 /// Called by the counting allocator after a successful allocation.
 pub(crate) fn on_alloc(ptr: *mut u8, size: usize) {
 	let Some(interval) = interval() else { return };
-	let Some(weight) = take_credit(size, interval) else {
+	let Some(weight) = take_credit(&CREDIT, size, interval) else {
 		return;
 	};
 	if BUSY.with(|busy| busy.replace(true)) {
@@ -365,25 +365,31 @@ pub(crate) fn describe_frame(frame: usize) -> String {
 mod tests {
 	use super::*;
 
+	/// Whether `ptr` is currently tracked as a sampled block.
+	fn is_tracked(ptr: usize) -> bool {
+		SLOT_PTR.iter().any(|slot| slot.load(Relaxed) == ptr)
+	}
+
 	#[test]
 	fn credit_pays_out_once_per_interval_with_the_crossed_weight() {
-		CREDIT.store(0, Relaxed);
-		assert_eq!(take_credit(100, 1000), None);
-		assert_eq!(take_credit(899, 1000), None);
-		assert_eq!(take_credit(1, 1000), Some(1000));
-		assert_eq!(CREDIT.load(Relaxed), 0);
+		// A private counter: the global one is shared with every other test thread.
+		let credit = AtomicUsize::new(0);
+		assert_eq!(take_credit(&credit, 100, 1000), None);
+		assert_eq!(take_credit(&credit, 899, 1000), None);
+		assert_eq!(take_credit(&credit, 1, 1000), Some(1000));
+		assert_eq!(credit.load(Relaxed), 0);
 		// A block larger than the interval earns every interval it spans.
-		assert_eq!(take_credit(3500, 1000), Some(3000));
-		assert_eq!(CREDIT.load(Relaxed), 500);
-		CREDIT.store(0, Relaxed);
+		assert_eq!(take_credit(&credit, 3500, 1000), Some(3000));
+		assert_eq!(credit.load(Relaxed), 500);
 	}
 
 	#[test]
 	fn a_sampled_block_is_attributed_and_released_on_free() {
-		let before = LIVE_SLOTS.load(Relaxed);
+		// Other tests allocate concurrently, so look this pointer up by value instead
+		// of comparing the global live-slot count.
 		let ptr = 0x7f00_dead_0000usize;
 		record(ptr, 4096);
-		assert_eq!(LIVE_SLOTS.load(Relaxed), before + 1);
+		assert!(is_tracked(ptr));
 		let report = snapshot(SITES);
 		let site = report
 			.sites
@@ -392,13 +398,14 @@ mod tests {
 			.expect("the sampled block shows up in its site");
 		assert!(!site.frames.is_empty());
 		on_free(ptr as *mut u8);
-		assert_eq!(LIVE_SLOTS.load(Relaxed), before);
+		assert!(!is_tracked(ptr));
 	}
 
 	#[test]
 	fn freeing_an_unsampled_pointer_changes_nothing() {
-		let before = LIVE_SLOTS.load(Relaxed);
-		on_free(0x1234_5670usize as *mut u8);
-		assert_eq!(LIVE_SLOTS.load(Relaxed), before);
+		let ptr = 0x1234_5670usize;
+		assert!(!is_tracked(ptr));
+		on_free(ptr as *mut u8);
+		assert!(!is_tracked(ptr));
 	}
 }
