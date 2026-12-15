@@ -69,16 +69,19 @@ unsafe fn alloc_carrier(
 		trace:    trace_wrapped_callable,
 		finalize: None,
 	};
-	match crate::abi::alloc_gc_object(type_id, info) {
-		Ok(block) => {
+	match crate::abi::try_alloc_gc_object(type_id, info) {
+		Some(block) => {
 			let block = block.cast::<PyClassMethod>();
 			// SAFETY: `alloc_gc_object` returned a zeroed block of the carrier size.
 			unsafe {
-				ptr::write(block, PyClassMethod { ob_base: PyObjectHeader::new(carrier_type), callable });
+				ptr::write(block, PyClassMethod {
+					ob_base: PyObjectHeader::new(carrier_type),
+					callable,
+				});
 			}
 			block.cast::<PyObject>()
 		},
-		Err(_) => Box::into_raw(Box::new(PyClassMethod {
+		None => Box::into_raw(Box::new(PyClassMethod {
 			ob_base: PyObjectHeader::new(carrier_type),
 			callable,
 		}))

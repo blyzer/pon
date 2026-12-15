@@ -4824,6 +4824,11 @@ fn auto_collection_due(debt: usize, live_bytes: usize) -> bool {
 /// calls and shows up as a wrong value or a crash, instead of waiting for
 /// 64 MiB of garbage. Unset, empty, `0` or unparsable disables it.
 fn gc_stress_tick() -> bool {
+	// Runtime startup keeps values in Rust-owned tables the collector cannot
+	// see; ordinary collections never fire that early, so stress waits for it.
+	if !RUNTIME_READY.load(Ordering::Acquire) {
+		return false;
+	}
 	static PERIOD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 	static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 	let period = *PERIOD.get_or_init(|| {
@@ -7091,6 +7096,23 @@ fn collect_impl() -> Result<(), String> {
 pub(crate) fn alloc_gc_object(type_id: TypeId, info: GcTypeInfo) -> Result<*mut u8, String> {
 	let size = info.size;
 	alloc_gc_object_sized(type_id, info, size)
+}
+
+/// Non-blocking variant of [`alloc_gc_object`] for descriptors that are created
+/// while the runtime lock may already be held by this thread (builtin
+/// registration, class construction).  Blocking there self-deadlocks, so a held
+/// lock reports `None` and the caller falls back to a leaked box, which is
+/// rooted through the namespace that owns it.
+pub(crate) fn try_alloc_gc_object(type_id: TypeId, info: GcTypeInfo) -> Option<*mut u8> {
+	let size = info.size;
+	let mut guard = match RUNTIME.try_lock() {
+		Ok(guard) => guard,
+		Err(std::sync::TryLockError::Poisoned(poison)) => poison.into_inner(),
+		Err(std::sync::TryLockError::WouldBlock) => return None,
+	};
+	let runtime = guard.as_mut()?;
+	runtime.heap.register_type(type_id, info);
+	Some(runtime.heap.alloc(size, type_id))
 }
 
 /// Variable-size variant of [`alloc_gc_object`] for C-extension instances

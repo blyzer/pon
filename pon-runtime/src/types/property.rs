@@ -1,11 +1,16 @@
 //! Property descriptor implementation.
 
-use core::{ffi::c_int, ptr};
+use core::{ffi::c_int, mem, ptr};
+
+use pon_gc::{GcTypeInfo, TypeId};
 
 use crate::{
 	abi,
 	object::{PyObject, PyObjectHeader, PyType},
 };
+
+/// GC type id of [`PyProperty`].
+pub const TYPE_ID_PROPERTY: TypeId = TypeId(43);
 
 /// Python `property` object.
 #[repr(C)]
@@ -39,7 +44,24 @@ fn raise_property_status(message: &str) -> c_int {
 	-1
 }
 
-/// Allocate a property descriptor.
+/// Reports the callables and documentation a property holds.
+unsafe extern "C" fn trace_property(object: *mut u8, visitor: &mut dyn FnMut(*mut u8)) {
+	if object.is_null() {
+		return;
+	}
+	// SAFETY: Only called for live blocks of `TYPE_ID_PROPERTY`, which
+	// `new_property` initialized as a `PyProperty`.
+	let property = unsafe { &*object.cast::<PyProperty>() };
+	for field in [property.fget, property.fset, property.fdel, property.doc] {
+		if !field.is_null() && crate::tag::is_heap(field) {
+			visitor(field.cast::<u8>());
+		}
+	}
+}
+
+/// Allocate a property descriptor on the GC heap, falling back to a leaked box
+/// when the runtime is not initialized yet.  A leaked box is invisible to the
+/// collector, so a getter reachable only through the property was swept.
 #[must_use]
 pub unsafe fn new_property(
 	property_type: *const PyType,
@@ -48,14 +70,21 @@ pub unsafe fn new_property(
 	fdel: *mut PyObject,
 	doc: *mut PyObject,
 ) -> *mut PyObject {
-	Box::into_raw(Box::new(PyProperty {
-		ob_base: PyObjectHeader::new(property_type),
-		fget,
-		fset,
-		fdel,
-		doc,
-	}))
-	.cast::<PyObject>()
+	let value = PyProperty { ob_base: PyObjectHeader::new(property_type), fget, fset, fdel, doc };
+	let info = GcTypeInfo {
+		size:     mem::size_of::<PyProperty>(),
+		trace:    trace_property,
+		finalize: None,
+	};
+	match abi::try_alloc_gc_object(TYPE_ID_PROPERTY, info) {
+		Some(block) => {
+			let block = block.cast::<PyProperty>();
+			// SAFETY: `alloc_gc_object` returned a zeroed block of the property size.
+			unsafe { ptr::write(block, value) };
+			block.cast::<PyObject>()
+		},
+		None => Box::into_raw(Box::new(value)).cast::<PyObject>(),
+	}
 }
 
 /// Descriptor `property.__get__`.

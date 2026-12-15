@@ -246,6 +246,8 @@ const TYPE_NAMES: &[(u32, &str)] = &[
 	(40, "cell"),
 	(41, "classmethod"),
 	(42, "staticmethod"),
+	(43, "property"),
+	(44, "method"),
 	(101, "dict"),
 	(102, "dict_iter"),
 	(104, "set"),
