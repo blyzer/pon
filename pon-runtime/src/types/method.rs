@@ -167,18 +167,6 @@ pub(crate) fn bound_method_parts(object: *mut PyObject) -> Option<(*mut PyObject
 	Some((method.function, method.receiver))
 }
 
-/// Release a method pair that was allocated as a leaked box.  A bound method
-/// allocated on the GC heap is reclaimed by the collector and must not be
-/// passed here; nothing in the runtime calls this.
-pub unsafe fn drop_bound_method(method: *mut PyMethod) {
-	if !method.is_null() {
-		// SAFETY: The caller promises the pointer came from `Box::into_raw`.
-		unsafe {
-			drop(Box::from_raw(method));
-		}
-	}
-}
-
 /// Split a method pair into `(callable, receiver)`.
 pub unsafe fn split_bound_method(
 	method: *mut PyMethod,
@@ -202,7 +190,6 @@ mod tests {
 		let method = new_bound_method(function, receiver).unwrap();
 		unsafe {
 			assert_eq!(split_bound_method(method).unwrap(), (function, receiver));
-			drop_bound_method(method);
 		}
 	}
 
