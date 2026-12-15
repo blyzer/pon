@@ -129,9 +129,59 @@ pub(crate) fn finish(heap: &Heap, sample: Option<Sample>) {
 	};
 	let number = COLLECTION.fetch_add(1, Ordering::Relaxed) + 1;
 	let stats = heap.stats();
-	let text = render(number, level(), &stats, heap.live_bytes(), &sample.families);
+	let mut text = render(number, level(), &stats, heap.live_bytes(), &sample.families);
+	text.push_str(&render_malloc(
+		number,
+		level(),
+		&crate::allocstats::snapshot(),
+		crate::allocstats::process_memory(),
+	));
 	let _guard = PRINT.lock().unwrap_or_else(|poison| poison.into_inner());
 	eprint!("{text}");
+}
+
+/// Memory outside the GC heap: process totals from `/proc` and, when the
+/// counting allocator is registered (`--features alloc-stats`), the live
+/// system-allocator total with a size histogram.
+fn render_malloc(
+	number: usize,
+	level: u8,
+	alloc: &crate::allocstats::Snapshot,
+	process: Option<(usize, usize, usize)>,
+) -> String {
+	let mut out = String::new();
+	let mut line = format!("[pon-gc #{number}]");
+	if let Some((size, rss, hwm)) = process {
+		let _ =
+			write!(line, " process VmSize {} VmRSS {} VmHWM {}", human(size), human(rss), human(hwm));
+	}
+	if alloc.active() {
+		let _ = write!(
+			line,
+			" | malloc live {} in {} allocations (peak {})",
+			human(alloc.live_bytes),
+			alloc.live_count,
+			human(alloc.peak_bytes),
+		);
+	} else {
+		line.push_str(" | malloc not counted (build with --features alloc-stats)");
+	}
+	let _ = writeln!(out, "{line}");
+	if level < 2 || !alloc.active() {
+		return out;
+	}
+	let _ = writeln!(out, "  malloc live by size class (largest first, outside the GC heap):");
+	for class in alloc.classes.iter().take(8) {
+		let _ = writeln!(
+			out,
+			"    {:>10} - {:<10} {:>12} allocations {:>10}",
+			human(1usize << class.shift),
+			human((1usize << (class.shift + 1)) - 1),
+			class.count,
+			human(class.bytes),
+		);
+	}
+	out
 }
 
 fn render(
@@ -320,6 +370,33 @@ mod tests {
 		let two = render(7, 2, &stats, 4096, &families);
 		assert!(two.contains("str_iterator"));
 		assert!(two.contains("pins unicode"));
+	}
+
+	#[test]
+	fn render_malloc_reports_process_memory_and_size_classes() {
+		let off = crate::allocstats::Snapshot {
+			live_bytes: 0,
+			live_count: 0,
+			peak_bytes: 0,
+			classes:    Vec::new(),
+		};
+		let text = render_malloc(3, 2, &off, Some((8192, 4096, 6144)));
+		assert!(text.contains("process VmSize 8.0 KiB VmRSS 4.0 KiB VmHWM 6.0 KiB"), "{text}");
+		assert!(text.contains("malloc not counted"));
+		assert_eq!(text.lines().count(), 1);
+
+		let on = crate::allocstats::Snapshot {
+			live_bytes: 1 << 20,
+			live_count: 7,
+			peak_bytes: 2 << 20,
+			classes:    vec![crate::allocstats::SizeClass { shift: 12, count: 5, bytes: 20480 }],
+		};
+		let one = render_malloc(3, 1, &on, None);
+		assert!(one.contains("malloc live 1.0 MiB in 7 allocations (peak 2.0 MiB)"), "{one}");
+		assert_eq!(one.lines().count(), 1);
+		let two = render_malloc(3, 2, &on, None);
+		assert!(two.contains("by size class"));
+		assert!(two.contains("5 allocations"));
 	}
 
 	/// Collects every `const TYPE_ID_<NAME>: ... = ...TypeId(<N>);` under

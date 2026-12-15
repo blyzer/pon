@@ -52,3 +52,30 @@ A wrong value or a `0xdbdb...` fault means some holder keeps a GC pointer where 
 Large blocks are not poisoned, only small-object spans.
 
 `scripts/gc-stress/run.sh path/to/pon [periods...]` runs 25 small cases (regex match/pattern/iterator objects, `csv`, `itertools`, `functools`, `collections`, `super`/`property`, generators, bound methods and the rest) under `PON_GC_POISON=1` at each period and compares every case's output with CPython's. Each case builds a value, forces collections, then uses the value. Add a case to `scripts/gc-stress/cover.py` when you add a type that holds GC pointers outside the GC heap.
+
+## Memory outside the GC heap
+
+The heap census counts GC blocks only. List and dict backing buffers, the leaked boxes behind types, namespaces and iterators, and interpreter tables live in the system allocator and never appear in it, so a process can sit at several GiB while the census reports a few hundred MiB.
+
+Every collection report therefore gets a line with the process totals from `/proc/self/status`:
+
+```
+[pon-gc #6] process VmSize 3.9 GiB VmRSS 3.4 GiB VmHWM 3.6 GiB | malloc not counted (build with --features alloc-stats)
+```
+
+To count the system allocator too, build with the feature, which registers a counting global allocator from process start (an allocator cannot read an environment variable without allocating, so it is a build-time switch and normal builds pay nothing):
+
+```sh
+cargo build --release -p pon --features alloc-stats
+PON_GC_STATS=2 target/release/pon run script.py 2> gc.log
+```
+
+The same line then reports live bytes, the number of live allocations and the peak, and level 2 adds a size histogram:
+
+```
+[pon-gc #6] process VmSize ... | malloc live 2.9 GiB in 41000000 allocations (peak 3.4 GiB)
+  malloc live by size class (largest first, outside the GC heap):
+      512.0 KiB - 1023.9 KiB   2400 allocations   1.5 GiB
+```
+
+Compare `malloc live` with the heap census: the difference is memory the collector cannot see. Many large allocations point at list/dict storage that the program legitimately holds. Millions of small ones point at leaked boxes. The counters are per allocation size, not per owner, so they say how much and what shape, not which type.

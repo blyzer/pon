@@ -11,6 +11,10 @@ crate-type = ["rlib", "staticlib"]
 [lints]
 workspace = true
 
+[features]
+# Lets a binary register `allocstats::CountingAlloc` for the PON_GC_STATS malloc section.
+alloc-stats = []
+
 [dependencies]
 pon-gc.workspace = true
 libc.workspace = true
