@@ -243,6 +243,7 @@ const TYPE_NAMES: &[(u32, &str)] = &[
 	(36, "async_generator"),
 	(37, "async_gen_awaitable"),
 	(38, "async_gen_wrapped"),
+	(40, "cell"),
 	(101, "dict"),
 	(102, "dict_iter"),
 	(104, "set"),

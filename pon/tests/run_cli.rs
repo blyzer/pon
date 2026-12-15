@@ -149,6 +149,48 @@ fn run_reports_str_iterator_holders_with_gc_stats() {
 	assert!(holders >= 3000, "expected one leaked holder per iteration, got {holders}: {text}");
 }
 
+const FRAME_HELD_CELL_SURVIVES_GC: &str = r#"
+import gc
+
+def f():
+    x = []
+    x[:] = [1, 2, 3, 4]
+    for _ in range(3):
+        gc.collect()
+    # Same-sized lists, so a wrongly freed slot would be reused.
+    junk = [[i] for i in range(20000)]
+    # The inner function does not exist during the collections above: `x` is
+    # held only by the cell the running frame owns.
+    def g():
+        return x
+    return g()
+
+print(f())
+"#;
+
+/// A value reachable only through a cell owned by a running frame must survive
+/// collection (cells are GC allocations, so the stack scan finds them).
+#[test]
+fn run_keeps_frame_held_closure_cell_values_alive_across_gc() {
+	let fixture_dir = TempDir::new("pon-run-frame-cell-gc");
+	let fixture_path = fixture_dir.path().join("frame_cell_gc.py");
+	fs::write(&fixture_path, FRAME_HELD_CELL_SURVIVES_GC).expect("write frame_cell_gc.py fixture");
+
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(&fixture_path)
+		.output()
+		.expect("run pon binary");
+
+	assert!(
+		output.status.success(),
+		"pon run should exit successfully; status={:?}, stderr={}",
+		output.status.code(),
+		String::from_utf8_lossy(&output.stderr)
+	);
+	assert_eq!(String::from_utf8_lossy(&output.stdout), "[1, 2, 3, 4]\n");
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn run_sysconf_accepts_native_names_and_checked_integers() {
