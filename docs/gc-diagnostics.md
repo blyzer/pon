@@ -79,3 +79,33 @@ The same line then reports live bytes, the number of live allocations and the pe
 ```
 
 Compare `malloc live` with the heap census: the difference is memory the collector cannot see. Many large allocations point at list/dict storage that the program legitimately holds. Millions of small ones point at leaked boxes. The counters are per allocation size, not per owner, so they say how much and what shape, not which type.
+
+## Who owns the malloc memory
+
+The size-class histogram says how much memory the system allocator holds, not
+who asked for it. A build with `--features alloc-stats` also samples allocation
+sites: every `PON_ALLOC_SAMPLE_KIB` KiB of allocation (default 256, `0` turns it
+off) it records the call stack and follows the block until it is freed. Each
+sample stands for that many bytes, so a site's live total is an estimate that
+adds up to the counted total (about 1524 MiB sampled against 1.5 GiB counted in
+a `test_collections` run).
+
+`PON_GC_STATS=2` prints the twelve largest live sites as `module+0xoffset`
+frames. For the full picture set `PON_ALLOC_SITES_FILE=sites.txt`; every report
+overwrites the file with all live sampled stacks. Resolve it with a binary that
+keeps symbols:
+
+```sh
+CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+    cargo build --release -p pon --features alloc-stats
+PON_GC_STATS=2 PON_ALLOC_SITES_FILE=sites.txt pon run script.py 2> stats.txt
+scripts/gc-stress/alloc-sites.py path/to/pon stats.txt        # the top-12 table, resolved
+scripts/gc-stress/alloc-sites.py path/to/pon sites.txt --by leaf    # summed by allocating function
+scripts/gc-stress/alloc-sites.py path/to/pon sites.txt --by caller  # by it and its caller
+```
+
+Reading the roll-up: blocks that come from the GC heap show up under the
+function that happened to need a new 64 KiB span (`alloc_unicode_storage`,
+`pon_make_function`, `new_bound_method`, and so on), so they say which code
+allocates objects, not which code leaks. A site that is one very large sample
+is usually a growing table, and is the first thing to check for retention.

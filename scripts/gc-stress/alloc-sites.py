@@ -27,13 +27,29 @@ NOISE = ("allocstats", "allocsites", "__rust_alloc", "__rust_realloc", "alloc::a
 
 
 def resolve(binary, offsets):
-    """addr2line one address at a time: `-i` prints a variable number of lines."""
+    """One addr2line run for all offsets; `-a` marks where each address starts."""
     result = {}
-    for off in offsets:
-        res = subprocess.run(["addr2line", "-C", "-f", "-i", "-e", binary, off],
-                             capture_output=True, text=True, check=True).stdout.strip().split("\n")
-        result[off] = list(zip(res[0::2], res[1::2]))
-    return result
+    if not offsets:
+        return result
+    out = subprocess.run(["addr2line", "-a", "-C", "-f", "-i", "-e", binary, *offsets],
+                         capture_output=True, text=True, check=True).stdout.split("\n")
+    current = None
+    lines = []
+
+    def flush():
+        if current is not None:
+            result[current] = list(zip(lines[0::2], lines[1::2]))
+
+    for line in out:
+        if line.startswith("0x") and " " not in line:
+            flush()
+            current = line
+            lines = []
+        elif line:
+            lines.append(line)
+    flush()
+    # `-a` prints addresses zero padded, so key by the numeric value.
+    return {hex(int(k, 16)): v for k, v in result.items()}
 
 
 def rollup(args):
