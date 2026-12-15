@@ -10,6 +10,7 @@ pub mod descr;
 pub mod dynexec;
 pub mod feedback;
 pub(crate) mod gcroot;
+pub mod allocsites;
 pub mod allocstats;
 pub(crate) mod gcstats;
 pub mod import;
