@@ -135,6 +135,7 @@ pub(crate) fn finish(heap: &Heap, sample: Option<Sample>) {
 		level(),
 		&crate::allocstats::snapshot(),
 		crate::allocstats::process_memory(),
+		&crate::allocsites::snapshot(if level() >= 2 { SITE_ROWS } else { 0 }),
 	));
 	let _guard = PRINT.lock().unwrap_or_else(|poison| poison.into_inner());
 	eprint!("{text}");
@@ -148,6 +149,7 @@ fn render_malloc(
 	level: u8,
 	alloc: &crate::allocstats::Snapshot,
 	process: Option<(usize, usize, usize)>,
+	sites: &crate::allocsites::SiteSnapshot,
 ) -> String {
 	let mut out = String::new();
 	let mut line = format!("[pon-gc #{number}]");
@@ -181,7 +183,44 @@ fn render_malloc(
 			human(class.bytes),
 		);
 	}
+	render_sites(&mut out, sites);
 	out
+}
+
+/// Rows of the allocation-site table printed at level 2.
+const SITE_ROWS: usize = 12;
+/// Frames printed per site.
+const SITE_FRAMES: usize = 8;
+
+/// Estimated live malloc bytes by call stack, from the sampling allocator.
+/// Frames print as `module+0xoffset`; resolve them with
+/// `scripts/gc-stress/alloc-sites.py`, or `addr2line -Cfie <binary> <offset>`.
+fn render_sites(out: &mut String, sites: &crate::allocsites::SiteSnapshot) {
+	let Some(interval) = sites.interval else {
+		let _ = writeln!(out, "  malloc allocation sites: sampling off (PON_ALLOC_SAMPLE_KIB=0)");
+		return;
+	};
+	if sites.sites.is_empty() {
+		return;
+	}
+	let _ = writeln!(
+		out,
+		"  malloc live by allocation site (estimate, sampled every {}; {} samples dropped):",
+		human(interval),
+		sites.dropped,
+	);
+	for site in &sites.sites {
+		let _ = writeln!(
+			out,
+			"    ~{} live in ~{} samples ({} allocated in total)",
+			human(site.live_bytes),
+			site.samples,
+			human(site.total),
+		);
+		for frame in site.frames.iter().take(SITE_FRAMES) {
+			let _ = writeln!(out, "        {}", crate::allocsites::describe_frame(*frame));
+		}
+	}
 }
 
 fn render(
@@ -374,13 +413,18 @@ mod tests {
 
 	#[test]
 	fn render_malloc_reports_process_memory_and_size_classes() {
+		let no_sites = crate::allocsites::SiteSnapshot {
+			interval: Some(262_144),
+			dropped:  0,
+			sites:    Vec::new(),
+		};
 		let off = crate::allocstats::Snapshot {
 			live_bytes: 0,
 			live_count: 0,
 			peak_bytes: 0,
 			classes:    Vec::new(),
 		};
-		let text = render_malloc(3, 2, &off, Some((8192, 4096, 6144)));
+		let text = render_malloc(3, 2, &off, Some((8192, 4096, 6144)), &no_sites);
 		assert!(text.contains("process VmSize 8.0 KiB VmRSS 4.0 KiB VmHWM 6.0 KiB"), "{text}");
 		assert!(text.contains("malloc not counted"));
 		assert_eq!(text.lines().count(), 1);
@@ -391,10 +435,10 @@ mod tests {
 			peak_bytes: 2 << 20,
 			classes:    vec![crate::allocstats::SizeClass { shift: 12, count: 5, bytes: 20480 }],
 		};
-		let one = render_malloc(3, 1, &on, None);
+		let one = render_malloc(3, 1, &on, None, &no_sites);
 		assert!(one.contains("malloc live 1.0 MiB in 7 allocations (peak 2.0 MiB)"), "{one}");
 		assert_eq!(one.lines().count(), 1);
-		let two = render_malloc(3, 2, &on, None);
+		let two = render_malloc(3, 2, &on, None, &no_sites);
 		assert!(two.contains("by size class"));
 		assert!(two.contains("5 allocations"));
 	}

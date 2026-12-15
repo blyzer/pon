@@ -58,6 +58,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 		let ptr = unsafe { System.alloc(layout) };
 		if !ptr.is_null() {
 			record_alloc(layout.size());
+			crate::allocsites::on_alloc(ptr, layout.size());
 		}
 		ptr
 	}
@@ -66,20 +67,25 @@ unsafe impl GlobalAlloc for CountingAlloc {
 		let ptr = unsafe { System.alloc_zeroed(layout) };
 		if !ptr.is_null() {
 			record_alloc(layout.size());
+			crate::allocsites::on_alloc(ptr, layout.size());
 		}
 		ptr
 	}
 
 	unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+		crate::allocsites::on_free(ptr);
 		unsafe { System.dealloc(ptr, layout) };
 		record_free(layout.size());
 	}
 
 	unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+		// Forget the old block before the allocator can hand its address out again.
+		crate::allocsites::on_free(ptr);
 		let new = unsafe { System.realloc(ptr, layout, new_size) };
 		if !new.is_null() {
 			record_free(layout.size());
 			record_alloc(new_size);
+			crate::allocsites::on_alloc(new, new_size);
 		}
 		new
 	}
