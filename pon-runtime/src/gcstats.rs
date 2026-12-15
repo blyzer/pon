@@ -137,6 +137,7 @@ pub(crate) fn finish(heap: &Heap, sample: Option<Sample>) {
 		crate::allocstats::process_memory(),
 		&crate::allocsites::snapshot(if level() >= 2 { SITE_ROWS } else { 0 }),
 	));
+	crate::allocsites::dump_to_file();
 	let _guard = PRINT.lock().unwrap_or_else(|poison| poison.into_inner());
 	eprint!("{text}");
 }

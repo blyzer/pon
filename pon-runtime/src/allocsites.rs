@@ -118,6 +118,12 @@ fn interval() -> Option<usize> {
 	(value != 0).then_some(value)
 }
 
+/// Home slot of a pointer. Large blocks are page aligned, so `ptr >> 4` alone
+/// would send them all to a few hundred slots; mix the bits first.
+fn slot_home(ptr: usize) -> usize {
+	(((ptr as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize) % SLOTS
+}
+
 fn hash_frames(frames: &[usize]) -> u64 {
 	let mut h = 0xcbf2_9ce4_8422_2325u64;
 	for &frame in &frames[..frames.len().min(KEY_FRAMES)] {
@@ -207,7 +213,7 @@ fn record(ptr: usize, weight: usize) {
 		SITES_FULL.fetch_add(1, Relaxed);
 		return;
 	};
-	let mut index = (ptr >> 4) % SLOTS;
+	let mut index = slot_home(ptr);
 	for _ in 0..PROBE {
 		let current = SLOT_PTR[index].load(Relaxed);
 		if (current == EMPTY || current == TOMBSTONE)
@@ -235,7 +241,7 @@ pub(crate) fn on_free(ptr: *mut u8) {
 		return;
 	}
 	let ptr = ptr as usize;
-	let mut index = (ptr >> 4) % SLOTS;
+	let mut index = slot_home(ptr);
 	for _ in 0..PROBE {
 		if SLOT_PTR[index].load(Relaxed) == ptr
 			&& SLOT_PTR[index]
@@ -307,6 +313,30 @@ pub(crate) fn snapshot(limit: usize) -> SiteSnapshot {
 		sites_full: SITES_FULL.load(Relaxed),
 		sites,
 	}
+}
+
+/// Writes every live site, with all its frames, to `$PON_ALLOC_SITES_FILE` (one
+/// line per site: live bytes, samples, total bytes, then `module+0xoffset`
+/// frames). Each report overwrites the file, so it holds the latest census.
+pub(crate) fn dump_to_file() {
+	let Some(path) = std::env::var_os("PON_ALLOC_SITES_FILE") else {
+		return;
+	};
+	let snapshot = snapshot(usize::MAX);
+	let mut text = String::new();
+	for site in &snapshot.sites {
+		let _ = std::fmt::Write::write_fmt(
+			&mut text,
+			format_args!("{} {} {}", site.live_bytes, site.samples, site.total),
+		);
+		for frame in &site.frames {
+			text.push(' ');
+			let described = describe_frame(*frame);
+			text.push_str(described.split(' ').next().unwrap_or(""));
+		}
+		text.push('\n');
+	}
+	let _ = std::fs::write(path, text);
 }
 
 /// `module+0xoffset` for a return address, so `addr2line -e <module>` can

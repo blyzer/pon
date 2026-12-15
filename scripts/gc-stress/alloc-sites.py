@@ -36,13 +36,58 @@ def resolve(binary, offsets):
     return result
 
 
+def rollup(args):
+    """Aggregate a PON_ALLOC_SITES_FILE dump: every sampled stack, summed by owner."""
+    rows = []
+    offsets = set()
+    for line in open(args.report):
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        frames = [p.split("+")[1] for p in parts[3:] if "+" in p]
+        rows.append((int(parts[0]), int(parts[1]), int(parts[2]), frames))
+        offsets.update(frames)
+    table = resolve(args.binary, sorted(offsets))
+
+    def names(frames):
+        out = []
+        for off in frames:
+            for func, _loc in table.get(off, []):
+                out.append(func)
+        return out
+
+    totals = {}
+    live_all = 0
+    for live, samples, total, frames in rows:
+        live_all += live
+        fn = names(frames)
+        while len(fn) > 1 and any(n in fn[0] for n in NOISE):
+            fn = fn[1:]
+        key = fn[0] if args.by == "leaf" else " <- ".join(fn[:2])
+        entry = totals.setdefault(key, [0, 0, 0])
+        entry[0] += live
+        entry[1] += samples
+        entry[2] += total
+    mib = 1 << 20
+    print(f"{len(rows)} sampled stacks, ~{live_all / mib:.0f} MiB live in samples")
+    for key, (live, samples, total) in sorted(totals.items(), key=lambda kv: -kv[1][0])[:args.top]:
+        print(f"  ~{live / mib:8.1f} MiB live ({100 * live / max(live_all, 1):4.1f}%) {samples:7} samples  {key[:150]}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("binary")
     ap.add_argument("report")
     ap.add_argument("--last", action="store_true")
     ap.add_argument("--frames", type=int, default=4, help="resolved frames to show per site")
+    ap.add_argument("--by", choices=["site", "leaf", "caller"], default="site",
+                    help="'leaf' and 'caller' roll a PON_ALLOC_SITES_FILE dump up by the function that "
+                         "asked for the memory (or it plus its caller)")
+    ap.add_argument("--top", type=int, default=25)
     args = ap.parse_args()
+    if args.by != "site":
+        rollup(args)
+        return
 
     lines = open(args.report, errors="replace").read().split("\n")
     starts = [i for i, l in enumerate(lines) if "malloc live by allocation site" in l]
