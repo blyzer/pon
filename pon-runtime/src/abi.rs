@@ -4818,6 +4818,23 @@ fn auto_collection_due(debt: usize, live_bytes: usize) -> bool {
 	debt >= AUTO_COLLECT_MIN_DEBT && debt >= live_bytes.saturating_sub(debt)
 }
 
+/// `PON_GC_STRESS=N`: force a collection on every N-th call dispatch, whether
+/// or not the allocation-debt trigger fired. A value needed by running code
+/// but invisible to the collector (a missing root) is then freed within N
+/// calls and shows up as a wrong value or a crash, instead of waiting for
+/// 64 MiB of garbage. Unset, empty, `0` or unparsable disables it.
+fn gc_stress_tick() -> bool {
+	static PERIOD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+	static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+	let period = *PERIOD.get_or_init(|| {
+		std::env::var("PON_GC_STRESS")
+			.ok()
+			.and_then(|value| value.trim().parse::<usize>().ok())
+			.unwrap_or(0)
+	});
+	period != 0 && CALLS.fetch_add(1, Ordering::Relaxed) % period == period - 1
+}
+
 /// Allocation-pressure automatic collection (CPython's GC-on-allocation
 /// analogue). Runs at the `pon_call` boundary: no runtime or thread-state
 /// locks are held there; in-flight call operands are rooted via
@@ -4838,8 +4855,9 @@ fn maybe_auto_collect() {
 	}
 	// SAFETY: the runtime slot (and its heap) lives for the process.
 	let heap = unsafe { &*heap };
+	let stress_due = gc_stress_tick();
 	let debt = heap.allocation_debt();
-	if !auto_collection_due(debt, heap.live_bytes()) {
+	if !stress_due && !auto_collection_due(debt, heap.live_bytes()) {
 		return;
 	}
 	if AUTO_COLLECT_ACTIVE.swap(true, Ordering::AcqRel) {

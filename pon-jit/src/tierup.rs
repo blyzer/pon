@@ -60,6 +60,7 @@ static DEBUG_TIER: LazyLock<bool> = LazyLock::new(|| {
 	std::env::var("PON_DEBUG").is_ok_and(|value| value.split(',').any(|flag| flag.trim() == "tier"))
 });
 static TIER_COMPILE_DISABLE_LOGGED: AtomicBool = AtomicBool::new(false);
+static TIER_SPAWN_FAILURE_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Process-local owner for tier-up metadata and installed tier-1 modules.
 pub struct TierUpDriver {
@@ -166,10 +167,16 @@ impl TierUpDriver {
 		let shared = Arc::clone(&self.shared);
 		let pins = Arc::clone(&self.pins);
 		let shutdown = Arc::clone(&self.shutting_down);
-		let handle = std::thread::Builder::new()
+		let handle = match std::thread::Builder::new()
 			.name("pon-tierup".to_owned())
 			.spawn(move || compiler_loop(shared, pins, shutdown, rx))
-			.ok()?;
+		{
+			Ok(handle) => handle,
+			Err(error) => {
+				log_spawn_failure_once(&error);
+				return None;
+			},
+		};
 		Some(Compiler { tx, handle })
 	}
 
@@ -727,6 +734,18 @@ fn disable_queued(function: &PyFunction) {
 			.store(function.code.cast_mut(), Ordering::Release);
 		function.osr_entry.store(ptr::null_mut(), Ordering::Release);
 	}
+}
+
+/// A failed compiler-thread spawn leaves this driver at tier 0 for good (the
+/// failure is cached), so say so once instead of degrading silently.
+fn log_spawn_failure_once(error: &std::io::Error) {
+	if TIER_SPAWN_FAILURE_LOGGED.swap(true, Ordering::AcqRel) {
+		return;
+	}
+	eprintln!(
+		"pon tier-up: could not start the background compiler thread ({error}); hot functions will \
+		 stay at tier 0"
+	);
 }
 
 fn log_compile_disable_once(
