@@ -399,8 +399,15 @@ const GLOBAL_CRITICAL_SECTION_KEY: usize = 0;
 
 static GLOBAL_CRITICAL_SECTION_LOCK: PonMutex<()> = PonMutex::new(());
 
-static OBJECT_CRITICAL_SECTION_LOCKS: LazyLock<Mutex<HashMap<usize, &'static PonMutex<()>>>> =
-	LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Number of object critical-section locks.  Objects share locks by address
+/// hash instead of owning one each: the lock table is a fixed array, so it
+/// neither grows with the number of objects ever locked nor leaks a mutex per
+/// address.  Two objects that hash to the same stripe simply contend, and
+/// nesting on both is treated as re-entry on that one lock.
+const OBJECT_CRITICAL_SECTION_STRIPES: usize = 4096;
+
+static OBJECT_CRITICAL_SECTION_LOCKS: [PonMutex<()>; OBJECT_CRITICAL_SECTION_STRIPES] =
+	[const { PonMutex::new(()) }; OBJECT_CRITICAL_SECTION_STRIPES];
 
 #[derive(Debug)]
 struct HeldCriticalLock {
@@ -421,7 +428,7 @@ thread_local! {
 
 /// Guard for runtime object critical sections.
 ///
-/// Locks per-object side-table mutexes keyed by object address.  Nested
+/// Locks striped mutexes selected by object address.  Nested
 /// sections that would acquire a new mutex suspend
 /// the current thread's active critical-section guards, acquire the requested
 /// mutexes in deterministic address order, and restore the suspended guards
@@ -460,8 +467,13 @@ impl Drop for CriticalSectionGuard {
 	}
 }
 
+/// Identity of the lock that guards `object`: `1 + stripe`, so it never equals
+/// [`GLOBAL_CRITICAL_SECTION_KEY`].  Callers sort and de-duplicate these keys,
+/// so two objects on one stripe are locked once.
 fn critical_section_key(object: *mut PyObject) -> usize {
-	object as usize
+	// Heap objects are 16-byte aligned; mix the bits so neighbours spread out.
+	let hash = ((object as usize >> 4) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+	1 + ((hash >> 40) as usize % OBJECT_CRITICAL_SECTION_STRIPES)
 }
 
 fn ordered_keys(keys: &[usize]) -> Vec<usize> {
@@ -476,12 +488,7 @@ fn critical_section_lock(key: usize) -> &'static PonMutex<()> {
 		return &GLOBAL_CRITICAL_SECTION_LOCK;
 	}
 
-	let mut table = OBJECT_CRITICAL_SECTION_LOCKS
-		.lock()
-		.expect("object critical-section side table should not be poisoned");
-	*table
-		.entry(key)
-		.or_insert_with(|| Box::leak(Box::new(PonMutex::new(()))))
+	&OBJECT_CRITICAL_SECTION_LOCKS[key - 1]
 }
 
 fn active_lock_keys(stack: &[CriticalSectionFrame]) -> Vec<usize> {
@@ -768,5 +775,35 @@ mod tests {
 			drop(Box::from_raw(left as *mut u8));
 			drop(Box::from_raw(right as *mut u8));
 		}
+	}
+
+	/// Fake object addresses on a 16-byte grid; the lock table never reads them.
+	fn fake_object(index: usize) -> *mut PyObject {
+		(0x7f00_0000_0000usize + index * 16) as *mut PyObject
+	}
+
+	#[test]
+	fn object_critical_section_keys_stay_inside_the_fixed_stripe_table() {
+		for index in 0..200_000 {
+			let key = critical_section_key(fake_object(index));
+			assert_ne!(key, GLOBAL_CRITICAL_SECTION_KEY);
+			assert!(key <= OBJECT_CRITICAL_SECTION_STRIPES, "key {key} is outside the table");
+		}
+	}
+
+	#[test]
+	fn objects_on_one_stripe_are_locked_once_without_deadlock() {
+		let first = fake_object(0);
+		let first_key = critical_section_key(first);
+		let second = (1..)
+			.map(fake_object)
+			.find(|candidate| critical_section_key(*candidate) == first_key)
+			.expect("a colliding address exists within a few thousand objects");
+		assert_ne!(first, second);
+
+		// One section over both objects takes the shared stripe a single time.
+		let _both = begin_critical_section2(first, second);
+		// Entering either object again is re-entry on a lock this thread holds.
+		let _again = begin_critical_section(second);
 	}
 }
