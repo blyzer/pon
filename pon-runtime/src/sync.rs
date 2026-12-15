@@ -855,4 +855,117 @@ mod tests {
 			.expect("nested critical sections deadlocked");
 		worker.join().expect("the nesting thread should finish");
 	}
+
+	#[test]
+	fn nested_sections_over_colliding_objects_neither_deadlock_nor_lose_exclusion() {
+		use std::{
+			sync::{Arc, atomic::AtomicUsize, mpsc},
+			thread,
+			time::Duration,
+		};
+
+		const THREADS: usize = 8;
+		const ROUNDS: usize = 1500;
+
+		// A pool where several objects share a stripe, so nesting often meets a key
+		// that another frame of the same thread already owns.
+		let first = fake_object(0);
+		let first_key = critical_section_key(first);
+		let mut pool = vec![first];
+		pool.extend(
+			(1..)
+				.map(fake_object)
+				.filter(|candidate| critical_section_key(*candidate) == first_key)
+				.take(5),
+		);
+		let second = (1..)
+			.map(fake_object)
+			.find(|candidate| critical_section_key(*candidate) != first_key)
+			.expect("a second stripe exists");
+		let second_key = critical_section_key(second);
+		pool.push(second);
+		pool.extend(
+			(1..)
+				.map(fake_object)
+				.filter(|candidate| critical_section_key(*candidate) == second_key)
+				.skip(1)
+				.take(5),
+		);
+		pool.extend(
+			(1..)
+				.map(fake_object)
+				.filter(|candidate| {
+					let key = critical_section_key(*candidate);
+					key != first_key && key != second_key
+				})
+				.take(6),
+		);
+		let pool: Arc<Vec<usize>> =
+			Arc::new(pool.into_iter().map(|object| object as usize).collect());
+		let counters: Arc<Vec<AtomicUsize>> =
+			Arc::new((0..pool.len()).map(|_| AtomicUsize::new(0)).collect());
+
+		let (done, finished) = mpsc::channel();
+		let mut workers = Vec::new();
+		for seed in 0..THREADS {
+			let pool = Arc::clone(&pool);
+			let counters = Arc::clone(&counters);
+			let done = done.clone();
+			workers.push(thread::spawn(move || {
+				let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ ((seed as u64 + 1) << 17);
+				let mut next = move |bound: usize| {
+					state ^= state << 13;
+					state ^= state >> 7;
+					state ^= state << 17;
+					(state % bound as u64) as usize
+				};
+				let mut increments = vec![0usize; pool.len()];
+				for _ in 0..ROUNDS {
+					let mut guards = Vec::new();
+					for _ in 0..1 + next(3) {
+						let (a, b) = (next(pool.len()), next(pool.len()));
+						guards.push(if next(2) == 0 {
+							begin_critical_section(pool[a] as *mut PyObject)
+						} else {
+							begin_critical_section2(pool[a] as *mut PyObject, pool[b] as *mut PyObject)
+						});
+					}
+					// Innermost section on one object: a non-atomic read-modify-write that
+					// loses updates if two threads are ever inside it together.
+					let target = next(pool.len());
+					let inner = begin_critical_section(pool[target] as *mut PyObject);
+					let seen = counters[target].load(Ordering::Relaxed);
+					thread::yield_now();
+					counters[target].store(seen + 1, Ordering::Relaxed);
+					increments[target] += 1;
+					drop(inner);
+					while let Some(guard) = guards.pop() {
+						drop(guard);
+					}
+				}
+				done.send(increments).expect("the test is still waiting");
+			}));
+		}
+		drop(done);
+
+		let mut expected = vec![0usize; pool.len()];
+		for _ in 0..THREADS {
+			let increments = finished
+				.recv_timeout(Duration::from_secs(60))
+				.expect("nested critical sections deadlocked or a worker panicked");
+			for (total, add) in expected.iter_mut().zip(increments) {
+				*total += add;
+			}
+		}
+		for worker in workers {
+			worker.join().expect("a locking thread should finish");
+		}
+		for (index, counter) in counters.iter().enumerate() {
+			assert_eq!(
+				counter.load(Ordering::Relaxed),
+				expected[index],
+				"object {index} lost updates, so two threads were inside its section together"
+			);
+		}
+	}
 }
