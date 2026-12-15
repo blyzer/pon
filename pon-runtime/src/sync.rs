@@ -419,7 +419,12 @@ struct HeldCriticalLock {
 #[derive(Debug, Default)]
 struct CriticalSectionFrame {
 	locks:     Vec<HeldCriticalLock>,
-	suspended: Vec<usize>,
+	/// Guards this frame released when it was entered, as `(frame index, key)`,
+	/// sorted by key.  Naming the frame matters: a lock key can be owned by more
+	/// than one frame at once (an inner section that suspended an outer one and
+	/// then took the same key itself), and the guard must go back to the frame
+	/// that held it, not to the outermost frame that owns the key.
+	suspended: Vec<(usize, usize)>,
 }
 
 thread_local! {
@@ -505,38 +510,36 @@ fn active_lock_keys(stack: &[CriticalSectionFrame]) -> Vec<usize> {
 	keys
 }
 
-fn suspend_active_locks(stack: &mut [CriticalSectionFrame]) -> Vec<usize> {
-	let mut keys = Vec::new();
-	for frame in stack {
+fn suspend_active_locks(stack: &mut [CriticalSectionFrame]) -> Vec<(usize, usize)> {
+	let mut held = Vec::new();
+	for (index, frame) in stack.iter_mut().enumerate() {
 		for lock in &mut frame.locks {
 			if lock.owns && lock.guard.is_some() {
 				lock.guard.take();
-				keys.push(lock.key);
+				held.push((index, lock.key));
 			}
 		}
 	}
-	keys.sort_unstable();
-	keys.dedup();
-	keys
+	// Restore in key order so every thread takes locks in the same order.
+	held.sort_unstable_by_key(|&(index, key)| (key, index));
+	held
 }
 
-fn restore_suspended_locks(stack: &mut [CriticalSectionFrame], keys: Vec<usize>) {
-	for key in keys {
+fn restore_suspended_locks(stack: &mut [CriticalSectionFrame], suspended: Vec<(usize, usize)>) {
+	for (index, key) in suspended {
 		let guard = critical_section_lock(key)
 			.lock()
 			.expect("object critical-section mutex should not be poisoned");
-		let mut guard = Some(guard);
-		for frame in stack.iter_mut() {
-			if let Some(lock) = frame
+		let owner = stack.get_mut(index).and_then(|frame| {
+			frame
 				.locks
 				.iter_mut()
 				.find(|lock| lock.key == key && lock.owns && lock.guard.is_none())
-			{
-				lock.guard = guard.take();
-				break;
-			}
+		});
+		debug_assert!(owner.is_some(), "suspended critical-section lock had no owner");
+		if let Some(owner) = owner {
+			owner.guard = Some(guard);
 		}
-		debug_assert!(guard.is_none(), "suspended critical-section lock had no owner");
 	}
 }
 
@@ -805,5 +808,51 @@ mod tests {
 		let _both = begin_critical_section2(first, second);
 		// Entering either object again is re-entry on a lock this thread holds.
 		let _again = begin_critical_section(second);
+	}
+
+	#[test]
+	fn guard_returns_to_the_frame_that_held_it_when_two_frames_share_a_key() {
+		use std::{sync::mpsc, thread, time::Duration};
+
+		// Outer frame owns stripe S.  A middle frame over {an object on S, another
+		// stripe} suspends it and takes S itself, so two frames now own S.  An inner
+		// frame on a third stripe then suspends the middle frame.  Restoring the
+		// guard to the outermost owner instead of the middle one would leave the
+		// middle frame's own release a no-op and deadlock its restore of S.
+		let outer = fake_object(0);
+		let stripe = critical_section_key(outer);
+		let same_stripe = (1..)
+			.map(fake_object)
+			.find(|candidate| critical_section_key(*candidate) == stripe)
+			.expect("a colliding address exists");
+		let other = (1..)
+			.map(fake_object)
+			.find(|candidate| critical_section_key(*candidate) != stripe)
+			.expect("a different stripe exists");
+		let third = (1..)
+			.map(fake_object)
+			.find(|candidate| {
+				let key = critical_section_key(*candidate);
+				key != stripe && key != critical_section_key(other)
+			})
+			.expect("a third stripe exists");
+
+		// Raw pointers are not `Send`; the lock table never reads these addresses.
+		let [outer, same_stripe, other, third] =
+			[outer, same_stripe, other, third].map(|object| object as usize);
+		let (done, finished) = mpsc::channel();
+		let worker = thread::spawn(move || {
+			let outer_guard = begin_critical_section(outer as *mut PyObject);
+			let middle = begin_critical_section2(same_stripe as *mut PyObject, other as *mut PyObject);
+			let inner = begin_critical_section(third as *mut PyObject);
+			drop(inner);
+			drop(middle);
+			drop(outer_guard);
+			done.send(()).expect("the test is still waiting");
+		});
+		finished
+			.recv_timeout(Duration::from_secs(20))
+			.expect("nested critical sections deadlocked");
+		worker.join().expect("the nesting thread should finish");
 	}
 }
