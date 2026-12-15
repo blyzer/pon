@@ -1,11 +1,18 @@
 //! Classmethod and staticmethod descriptor implementation.
 
-use core::{ffi::c_int, ptr};
+use core::{ffi::c_int, mem, ptr};
+
+use pon_gc::{GcTypeInfo, TypeId};
 
 use crate::{
 	object::{PyObject, PyObjectHeader, PyType},
 	thread_state::pon_err_set,
 };
+
+/// GC type id of [`PyClassMethod`].
+pub const TYPE_ID_CLASSMETHOD: TypeId = TypeId(41);
+/// GC type id of [`PyStaticMethod`].
+pub const TYPE_ID_STATICMETHOD: TypeId = TypeId(42);
 
 /// Python `classmethod` descriptor.
 #[repr(C)]
@@ -32,17 +39,63 @@ fn raise_method(message: &str) -> *mut PyObject {
 	ptr::null_mut()
 }
 
+/// Reports the wrapped callable of a classmethod or staticmethod descriptor.
+///
+/// Both carriers share the wrapped-callable offset, so one tracer serves both.
+unsafe extern "C" fn trace_wrapped_callable(object: *mut u8, visitor: &mut dyn FnMut(*mut u8)) {
+	if object.is_null() {
+		return;
+	}
+	// SAFETY: Only called for live blocks of the two carrier type ids, whose
+	// layout starts with the header followed by the wrapped callable.
+	let callable = unsafe { (*object.cast::<PyClassMethod>()).callable };
+	if !callable.is_null() && crate::tag::is_heap(callable) {
+		visitor(callable.cast::<u8>());
+	}
+}
+
+/// Allocate a descriptor block on the GC heap, falling back to a leaked box
+/// when the runtime is not initialized yet (native-module seeding).
+///
+/// A leaked box is invisible to the collector, so a callable reachable only
+/// through the descriptor was swept while the descriptor could still be called.
+unsafe fn alloc_carrier(
+	type_id: TypeId,
+	carrier_type: *const PyType,
+	callable: *mut PyObject,
+) -> *mut PyObject {
+	let info = GcTypeInfo {
+		size:     mem::size_of::<PyClassMethod>(),
+		trace:    trace_wrapped_callable,
+		finalize: None,
+	};
+	match crate::abi::try_alloc_gc_object(type_id, info) {
+		Some(block) => {
+			let block = block.cast::<PyClassMethod>();
+			// SAFETY: `alloc_gc_object` returned a zeroed block of the carrier size.
+			unsafe {
+				ptr::write(block, PyClassMethod {
+					ob_base: PyObjectHeader::new(carrier_type),
+					callable,
+				});
+			}
+			block.cast::<PyObject>()
+		},
+		None => Box::into_raw(Box::new(PyClassMethod {
+			ob_base: PyObjectHeader::new(carrier_type),
+			callable,
+		}))
+		.cast::<PyObject>(),
+	}
+}
+
 /// Allocate a classmethod descriptor.
 #[must_use]
 pub unsafe fn new_classmethod(
 	classmethod_type: *const PyType,
 	callable: *mut PyObject,
 ) -> *mut PyObject {
-	Box::into_raw(Box::new(PyClassMethod {
-		ob_base: PyObjectHeader::new(classmethod_type),
-		callable,
-	}))
-	.cast::<PyObject>()
+	unsafe { alloc_carrier(TYPE_ID_CLASSMETHOD, classmethod_type, callable) }
 }
 
 /// Allocate a staticmethod descriptor.
@@ -51,11 +104,7 @@ pub unsafe fn new_staticmethod(
 	staticmethod_type: *const PyType,
 	callable: *mut PyObject,
 ) -> *mut PyObject {
-	Box::into_raw(Box::new(PyStaticMethod {
-		ob_base: PyObjectHeader::new(staticmethod_type),
-		callable,
-	}))
-	.cast::<PyObject>()
+	unsafe { alloc_carrier(TYPE_ID_STATICMETHOD, staticmethod_type, callable) }
 }
 
 /// Descriptor `classmethod.__get__`: binds the wrapped callable to the owner

@@ -191,6 +191,72 @@ fn run_keeps_frame_held_closure_cell_values_alive_across_gc() {
 	assert_eq!(String::from_utf8_lossy(&output.stdout), "[1, 2, 3, 4]\n");
 }
 
+/// A temporary bound builtin method (`out.append`), a `property` and the
+/// `classmethod`/`staticmethod` carriers hold GC objects only through their own
+/// fields. They are GC allocations with trace functions, so a collection that
+/// runs while one is a temporary (here inside the argument `work(k)`) must not
+/// sweep what it wraps.
+const DESCRIPTORS_SURVIVE_GC: &str = r#"import gc
+
+def work(n):
+    box = [1, 2, 3, 4]
+
+    def get():
+        return box
+
+    total = 0
+    for i in range(200):
+        total += i * 3 - (i >> 1)
+        if i % 50 == 0:
+            junk = [[j] for j in range(20)]
+            gc.collect()
+    return total, get()
+
+class C:
+    @staticmethod
+    def s(x):
+        return [x, x]
+
+    @classmethod
+    def c(cls, x):
+        return (cls.__name__, x)
+
+    @property
+    def p(self):
+        return [7, 8]
+
+out = []
+for k in range(3):
+    out.append(work(k))
+print(out)
+print(C.s(3), C.c(4), C().p)
+"#;
+
+#[test]
+fn run_keeps_bound_methods_and_descriptors_alive_across_gc() {
+	let fixture_dir = TempDir::new("pon-run-descriptor-gc");
+	let fixture_path = fixture_dir.path().join("descriptor_gc.py");
+	fs::write(&fixture_path, DESCRIPTORS_SURVIVE_GC).expect("write descriptor_gc.py fixture");
+
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(&fixture_path)
+		.output()
+		.expect("run pon binary");
+
+	assert!(
+		output.status.success(),
+		"pon run should exit successfully; status={:?}, stderr={}",
+		output.status.code(),
+		String::from_utf8_lossy(&output.stderr)
+	);
+	assert_eq!(
+		String::from_utf8_lossy(&output.stdout),
+		"[(49800, [1, 2, 3, 4]), (49800, [1, 2, 3, 4]), (49800, [1, 2, 3, 4])]\n[3, 3] ('C', 4) [7, \
+		 8]\n"
+	);
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn run_sysconf_accepts_native_names_and_checked_integers() {

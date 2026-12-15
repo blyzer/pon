@@ -1202,6 +1202,7 @@ impl HeapState {
 			list.clear();
 		}
 		let mut kept_empty = [false; NUM_SIZE_CLASSES];
+		let poison = poison_enabled();
 
 		for span_index in 0..self.spans.len() {
 			let Some(span) = self.spans[span_index].as_mut() else {
@@ -1218,7 +1219,24 @@ impl HeapState {
 				// implicitly freed for reuse.
 				let keep = span.mark_bits[word_index]
 					| (span.alloc_bits[word_index] & span.young_bits[word_index]);
-				freed += (span.alloc_bits[word_index] & !keep).count_ones();
+				let dead = span.alloc_bits[word_index] & !keep;
+				if poison && dead != 0 {
+					let mut bits = dead;
+					while bits != 0 {
+						let slot = word_index * 64 + bits.trailing_zeros() as usize;
+						bits &= bits - 1;
+						// SAFETY: `slot` was allocated in this span, so
+						// `elem_size` bytes at its address belong to the heap.
+						unsafe {
+							std::ptr::write_bytes(
+								(span.base + slot * span.elem_size as usize) as *mut u8,
+								POISON_BYTE,
+								span.elem_size as usize,
+							);
+						}
+					}
+				}
+				freed += dead.count_ones();
 				live += keep.count_ones();
 				span.alloc_bits[word_index] = keep;
 				span.mark_bits[word_index] = 0;
@@ -1406,6 +1424,16 @@ const fn class_elem_size(class: usize) -> usize {
 
 /// The single span layout: `SPAN_BYTES` at `SPAN_BYTES` alignment, so span
 /// bases are recoverable from interior pointers by masking.
+/// Byte written over swept small-object slots under `PON_GC_POISON=1`, so a
+/// use-after-free dereferences `0xDBDB...` and faults at the offending access.
+const POISON_BYTE: u8 = 0xDB;
+
+/// Debug aid: overwrite every swept small-object slot with [`POISON_BYTE`].
+fn poison_enabled() -> bool {
+	static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*ENABLED.get_or_init(|| std::env::var("PON_GC_POISON").is_ok_and(|v| v != "0" && !v.is_empty()))
+}
+
 fn span_layout() -> Layout {
 	Layout::from_size_align(SPAN_BYTES, SPAN_BYTES).unwrap_or_else(|_| std::process::abort())
 }
