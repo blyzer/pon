@@ -2250,6 +2250,11 @@ fn perform_runtime_init() -> Result<(), String> {
 			register_builtins(&mut runtime)?;
 			exc::publish_exception_type_roots(exception_types);
 			*slot = Some(runtime);
+			// The heap now has its final address (the slot is a process-lifetime
+			// static); publish it so GC allocation needs no runtime lock.
+			if let Some(runtime) = slot.as_ref() {
+				AUTO_COLLECT_HEAP.store((&runtime.heap as *const Heap).cast_mut(), Ordering::Release);
+			}
 			true
 		}
 	};
@@ -7098,21 +7103,25 @@ pub(crate) fn alloc_gc_object(type_id: TypeId, info: GcTypeInfo) -> Result<*mut 
 	alloc_gc_object_sized(type_id, info, size)
 }
 
-/// Non-blocking variant of [`alloc_gc_object`] for descriptors that are created
-/// while the runtime lock may already be held by this thread (builtin
-/// registration, class construction).  Blocking there self-deadlocks, so a held
-/// lock reports `None` and the caller falls back to a leaked box, which is
-/// rooted through the namespace that owns it.
+/// Lock-free variant of [`alloc_gc_object`] for descriptors created while the
+/// runtime lock may already be held by this thread (class construction,
+/// builtin registration).  `Heap` synchronizes itself, so once startup has
+/// published the heap this takes no runtime lock: no self-deadlock and no
+/// dependence on what other threads are doing.  Returns `None` only before the
+/// heap is published (runtime startup, where the heap still lives in a local),
+/// and the caller then falls back to a leaked box, which is rooted through the
+/// type namespace that owns it.
 pub(crate) fn try_alloc_gc_object(type_id: TypeId, info: GcTypeInfo) -> Option<*mut u8> {
+	let heap = AUTO_COLLECT_HEAP.load(Ordering::Acquire);
+	if heap.is_null() {
+		return None;
+	}
 	let size = info.size;
-	let mut guard = match RUNTIME.try_lock() {
-		Ok(guard) => guard,
-		Err(std::sync::TryLockError::Poisoned(poison)) => poison.into_inner(),
-		Err(std::sync::TryLockError::WouldBlock) => return None,
-	};
-	let runtime = guard.as_mut()?;
-	runtime.heap.register_type(type_id, info);
-	Some(runtime.heap.alloc(size, type_id))
+	// SAFETY: the published pointer addresses the heap inside the runtime slot,
+	// which lives for the process.
+	let heap = unsafe { &*heap };
+	heap.register_type(type_id, info);
+	Some(heap.alloc(size, type_id))
 }
 
 /// Variable-size variant of [`alloc_gc_object`] for C-extension instances

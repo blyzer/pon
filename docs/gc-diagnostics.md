@@ -50,3 +50,5 @@ PON_GC_POISON=1 PON_GC_STRESS=100 pon run script.py
 A wrong value or a `0xdbdb...` fault means some holder keeps a GC pointer where the collector cannot see it (a leaked `Box`, a native registry, a Rust `Vec`). The usual fix is to allocate the holder on the GC heap with a trace function (see `types/cell.rs` and `types/classmethod.rs`) or to register it with a `RootRegistry`.
 
 Large blocks are not poisoned, only small-object spans.
+
+`scripts/gc-stress/run.sh path/to/pon [periods...]` runs 25 small cases (regex match/pattern/iterator objects, `csv`, `itertools`, `functools`, `collections`, `super`/`property`, generators, bound methods and the rest) under `PON_GC_POISON=1` at each period and compares every case's output with CPython's. Each case builds a value, forces collections, then uses the value. Add a case to `scripts/gc-stress/cover.py` when you add a type that holds GC pointers outside the GC heap.
