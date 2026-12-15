@@ -29,7 +29,11 @@ const FRAMES: usize = 14;
 /// Frames dropped from the top of every captured stack (this module, the
 /// allocator wrapper, `__rust_alloc`).
 const SKIP: usize = 2;
-const SITES: usize = 4096;
+const SITES: usize = 1 << 15;
+/// Frames that identify a site. Deeper frames are kept for display but not
+/// hashed, so the same allocation reached through slightly different callers
+/// (the JIT recurses) lands in one row.
+const KEY_FRAMES: usize = 8;
 const SLOTS: usize = 1 << 16;
 /// How many slots a pointer may be displaced from its home slot.
 const PROBE: usize = 8;
@@ -71,6 +75,8 @@ static SLOT_WEIGHT: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS
 /// Sampled blocks currently live; lets `dealloc` skip the table when it is 0.
 static LIVE_SLOTS: AtomicUsize = AtomicUsize::new(0);
 static DROPPED: AtomicUsize = AtomicUsize::new(0);
+/// Of those, samples lost because the site table was full.
+static SITES_FULL: AtomicUsize = AtomicUsize::new(0);
 /// Bytes allocated since the last sample.
 static CREDIT: AtomicUsize = AtomicUsize::new(0);
 /// 0 = not read yet, otherwise `interval + 1`, with `usize::MAX` meaning off.
@@ -114,7 +120,7 @@ fn interval() -> Option<usize> {
 
 fn hash_frames(frames: &[usize]) -> u64 {
 	let mut h = 0xcbf2_9ce4_8422_2325u64;
-	for &frame in frames {
+	for &frame in &frames[..frames.len().min(KEY_FRAMES)] {
 		h ^= frame as u64;
 		h = h.wrapping_mul(0x0100_0000_01b3);
 	}
@@ -198,6 +204,7 @@ fn record(ptr: usize, weight: usize) {
 	}
 	let Some(site) = site_for(&frames[..kept]) else {
 		DROPPED.fetch_add(1, Relaxed);
+		SITES_FULL.fetch_add(1, Relaxed);
 		return;
 	};
 	let mut index = (ptr >> 4) % SLOTS;
@@ -260,10 +267,12 @@ pub(crate) struct SiteReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SiteSnapshot {
 	/// Sampling interval in bytes; `None` when sampling is off.
-	pub interval: Option<usize>,
-	pub dropped:  usize,
+	pub interval:   Option<usize>,
+	pub dropped:    usize,
+	/// Of `dropped`, how many found the site table full.
+	pub sites_full: usize,
 	/// Largest estimated live bytes first.
-	pub sites:    Vec<SiteReport>,
+	pub sites:      Vec<SiteReport>,
 }
 
 pub(crate) fn snapshot(limit: usize) -> SiteSnapshot {
@@ -292,7 +301,12 @@ pub(crate) fn snapshot(limit: usize) -> SiteSnapshot {
 	}
 	sites.sort_by(|a, b| b.live_bytes.cmp(&a.live_bytes));
 	sites.truncate(limit);
-	SiteSnapshot { interval: interval(), dropped: DROPPED.load(Relaxed), sites }
+	SiteSnapshot {
+		interval: interval(),
+		dropped: DROPPED.load(Relaxed),
+		sites_full: SITES_FULL.load(Relaxed),
+		sites,
+	}
 }
 
 /// `module+0xoffset` for a return address, so `addr2line -e <module>` can

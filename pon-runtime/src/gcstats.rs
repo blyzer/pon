@@ -205,9 +205,11 @@ fn render_sites(out: &mut String, sites: &crate::allocsites::SiteSnapshot) {
 	}
 	let _ = writeln!(
 		out,
-		"  malloc live by allocation site (estimate, sampled every {}; {} samples dropped):",
+		"  malloc live by allocation site (estimate, sampled every {}; {} samples dropped, {} for a \
+		 full site table):",
 		human(interval),
 		sites.dropped,
+		sites.sites_full,
 	);
 	for site in &sites.sites {
 		let _ = writeln!(
@@ -414,9 +416,10 @@ mod tests {
 	#[test]
 	fn render_malloc_reports_process_memory_and_size_classes() {
 		let no_sites = crate::allocsites::SiteSnapshot {
-			interval: Some(262_144),
-			dropped:  0,
-			sites:    Vec::new(),
+			interval:   Some(262_144),
+			dropped:    0,
+			sites_full: 0,
+			sites:      Vec::new(),
 		};
 		let off = crate::allocstats::Snapshot {
 			live_bytes: 0,
