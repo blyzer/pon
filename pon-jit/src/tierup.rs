@@ -11,7 +11,7 @@ use std::{
 	ffi::c_void,
 	ptr,
 	sync::{
-		Arc, LazyLock, Mutex,
+		Arc, LazyLock, Mutex, OnceLock,
 		atomic::{AtomicBool, AtomicPtr, Ordering},
 		mpsc,
 	},
@@ -65,9 +65,13 @@ static TIER_COMPILE_DISABLE_LOGGED: AtomicBool = AtomicBool::new(false);
 pub struct TierUpDriver {
 	shared:        Arc<Mutex<DriverShared>>,
 	pins:          Arc<Mutex<HashSet<usize>>>,
-	compile_tx:    Option<mpsc::Sender<CompileRequest>>,
-	compiler:      Option<JoinHandle<()>>,
+	compiler:      OnceLock<Option<Compiler>>,
 	shutting_down: Arc<AtomicBool>,
+}
+
+struct Compiler {
+	tx:     mpsc::Sender<CompileRequest>,
+	handle: JoinHandle<()>,
 }
 
 struct DriverShared {
@@ -147,21 +151,26 @@ impl From<ModuleError> for TierUpCompileError {
 }
 
 impl TierUpDriver {
-	/// Build an empty driver and spawn its single background compiler thread.
+	/// Build an empty driver. Imported modules may never queue a compilation,
+	/// so defer reserving a worker stack until the first valid request.
 	#[must_use]
 	pub fn new() -> Self {
 		let shared = Arc::new(Mutex::new(DriverShared::new()));
 		let pins = Arc::new(Mutex::new(HashSet::new()));
 		let shutting_down = Arc::new(AtomicBool::new(false));
+		Self { shared, pins, compiler: OnceLock::new(), shutting_down }
+	}
+
+	fn start_compiler(&self) -> Option<Compiler> {
 		let (tx, rx) = mpsc::channel();
-		let compiler_shared = Arc::clone(&shared);
-		let compiler_pins = Arc::clone(&pins);
-		let compiler_shutdown = Arc::clone(&shutting_down);
-		let compiler = std::thread::Builder::new()
+		let shared = Arc::clone(&self.shared);
+		let pins = Arc::clone(&self.pins);
+		let shutdown = Arc::clone(&self.shutting_down);
+		let handle = std::thread::Builder::new()
 			.name("pon-tierup".to_owned())
-			.spawn(move || compiler_loop(compiler_shared, compiler_pins, compiler_shutdown, rx))
-			.expect("failed to spawn pon tier-up compiler thread");
-		Self { shared, pins, compile_tx: Some(tx), compiler: Some(compiler), shutting_down }
+			.spawn(move || compiler_loop(shared, pins, shutdown, rx))
+			.ok()?;
+		Some(Compiler { tx, handle })
 	}
 
 	/// Record finalized tier-0 entrypoints for a just-compiled IR module, both
@@ -215,12 +224,12 @@ impl TierUpDriver {
 		let Some(request) = (unsafe { self.prepare_request(function, reason) }) else {
 			return;
 		};
-		let Some(tx) = self.compile_tx.as_ref() else {
+		let Some(compiler) = self.compiler.get_or_init(|| self.start_compiler()) else {
 			retire_queued_to_tier0(request.function.as_ptr());
 			unpin(&self.pins, request.function.as_ptr());
 			return;
 		};
-		if tx.send(request).is_err() {
+		if compiler.tx.send(request).is_err() {
 			retire_queued_to_tier0(function);
 			unpin(&self.pins, function);
 		}
@@ -284,9 +293,9 @@ impl Default for TierUpDriver {
 impl Drop for TierUpDriver {
 	fn drop(&mut self) {
 		self.shutting_down.store(true, Ordering::Release);
-		drop(self.compile_tx.take());
-		if let Some(compiler) = self.compiler.take() {
-			let _ = compiler.join();
+		if let Some(Some(compiler)) = self.compiler.take() {
+			drop(compiler.tx);
+			let _ = compiler.handle.join();
 		}
 	}
 }
@@ -1067,7 +1076,9 @@ mod tests {
 		function
 			.tier_state
 			.store(TIER_STATE_QUEUED, Ordering::Release);
+		assert!(driver.compiler.get().is_none());
 		unsafe { driver.enqueue(&mut function, CompileReason::Call) };
+		assert!(matches!(driver.compiler.get(), Some(Some(_))));
 
 		let deadline = Instant::now() + Duration::from_secs(5);
 		while function.tier_state.load(Ordering::Acquire) == TIER_STATE_QUEUED
