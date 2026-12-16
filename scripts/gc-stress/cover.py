@@ -299,6 +299,63 @@ def c_cmp_to_key_keys():
     churn()
     return [x[0] for x in data[:5]]
 
+def dyn(prefix, n):
+    # Built at run time, so the result is a heap string no constant pool holds.
+    return prefix + "".join(chr(97 + (i % 26)) for i in range(n))
+
+def c_sre_match_dynamic():
+    import re
+    pat = "(" + dyn("", 3) + ")-(\\d+)"
+    text = dyn("", 3) + "-" + str(12345) + dyn(" tail ", 4)
+    m = re.match(pat, text)
+    del pat
+    churn()
+    return (m.group(0), m.group(2), m.string, m.re.pattern, m.span())
+
+def c_sre_pattern_dynamic():
+    import re
+    p = re.compile(dyn("(?P<w>", 2) + ")" + "|(?P<d>\\d+)")
+    churn()
+    return (p.pattern, sorted(p.groupindex), [m.group() for m in p.finditer(dyn("", 3) + "12")])
+
+def c_sre_iter_dynamic():
+    import re
+    it = re.finditer("\\d+", dyn("a", 3) + "1b22c333")
+    churn()
+    return [m.group() for m in it]
+
+def c_csv_reader_dynamic():
+    import csv
+    lines = [",".join([dyn("x", i % 3), str(i)]) for i in range(5)]
+    r = csv.reader(iter(lines))
+    del lines
+    churn()
+    return list(r)
+
+def c_csv_writer_dynamic():
+    import csv, io
+    buf = io.StringIO(dyn("", 2))
+    w = csv.writer(buf)
+    del buf
+    churn()
+    w.writerow([dyn("a", 2), 1])
+    return w.writerow([1])
+
+def c_super_dynamic():
+    class A:
+        def f(self):
+            return [1]
+    class B(A):
+        def f(self):
+            return [2]
+    def make():
+        obj = B()
+        obj.tag = [dyn("t", 4)]
+        return super(B, obj)
+    s = make()
+    churn()
+    return (s.f(), type(s).__name__)
+
 CASES = [n for n in dir() if n.startswith("c_")]
 if len(sys.argv) > 1:
     CASES = [c for c in CASES if c == sys.argv[1]]
