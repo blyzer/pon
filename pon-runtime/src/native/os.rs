@@ -1922,8 +1922,6 @@ fn environb_snapshot(module: &str) -> Result<*mut PyObject, String> {
 
 type BuiltinFn = unsafe extern "C" fn(*mut *mut PyObject, usize) -> *mut PyObject;
 
-static WALK_REGISTRY: crate::gcroot::RootRegistry =
-	crate::gcroot::RootRegistry::named("os_walk");
 #[derive(Clone, Default)]
 struct AtForkCallbacks {
 	before:          Vec<usize>,
@@ -1936,7 +1934,7 @@ static AT_FORK_CALLBACKS: std::sync::LazyLock<std::sync::Mutex<AtForkCallbacks>>
 
 /// Python objects held by live `os.walk` iterators and registered fork hooks.
 pub(crate) fn gc_held_roots() -> Vec<*mut PyObject> {
-	let mut roots = WALK_REGISTRY.held_roots();
+	let mut roots = Vec::new();
 	let callbacks = AT_FORK_CALLBACKS
 		.lock()
 		.unwrap_or_else(|poison| poison.into_inner());
@@ -2687,7 +2685,7 @@ fn alloc_walk(
 	followlinks: bool,
 	symlinks_as_files: bool,
 ) -> *mut PyObject {
-	let object = Box::into_raw(Box::new(PyWalk {
+	crate::gcroot::alloc_traced(PyWalk {
 		ob_base: crate::object::PyObjectHeader::new(walk_type()),
 		binary,
 		stack: vec![WalkStackEntry::Path(top)],
@@ -2696,9 +2694,7 @@ fn alloc_walk(
 		followlinks,
 		symlinks_as_files,
 		onerror,
-	}))
-	.cast::<PyObject>();
-	WALK_REGISTRY.register::<PyWalk>(object)
+	})
 }
 
 /// `os.walk(top, topdown=True, onerror=None, followlinks=False)`.

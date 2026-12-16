@@ -21,16 +21,19 @@ Level 1 looks like:
 ## Reading it
 
 - **holders** is how many leaked boxes a registry family has ever registered. It never shrinks.
-- **pin** is how many distinct GC objects those boxes currently reference. A holder count that tracks your loop counter, with the same number of pinned objects, means each iteration leaves a permanent root behind. At the time of writing the `str` iterator does this (`PyStrIter` never clears its source, even once exhausted).
+- **pin** is how many distinct GC objects those boxes currently reference. A holder count that tracks your loop counter, with the same number of pinned objects, means each iteration leaves a permanent root behind.
 - The pinned figures are a **lower bound**. Only registries created with `RootRegistry::named` are counted. Leaked boxes that are rooted some other way, or not at all, do not appear.
+- Most native iterators (`map`, `filter`, `zip`, `enumerate`, `itertools`, `str` iterators, `cmp_to_key` keys, `os.walk`, t-strings) and `collections.deque` are **GC allocations**, not registered leaked boxes. They show up in the `heap by type` table (layout names such as `PyItertoolsChain`, `PyStrIter`, `deque`), are reclaimed once unreferenced, and add no registry holders. The registry table is empty unless something still allocates a leaked box and registers it.
 
 ## Cost
 
 Enabling it is not free. Every collection takes the heap lock and walks every span for the census, and replays every registry entry a second time. On a large heap with frequent collections this is a measurable slowdown. Use it to investigate, not as a default.
 
-## Adding a registry
+## Adding a native object that holds GC references
 
-Declare it as a `static` with `RootRegistry::named("family_name")` and register allocations with `REGISTRY.register::<T>(ptr)`. `register` takes `&'static self`, so a registry that does not live for the whole process does not compile.
+Allocate it with `crate::gcroot::alloc_traced(value)`, with a `HeldRoots` impl that reports each field the object holds. The value lives on the GC heap, its fields are traced like any other object's, and it is reclaimed (dropping any Rust-owned fields) once nothing references it. The layout must start with a `PyObjectHeader`. If it owns heap memory that other objects point into, make sure nothing keeps a raw pointer to it after it is collected.
+
+Use a leaked box plus `RootRegistry::named("family_name")` only when the object has to be immortal. Register allocations with `REGISTRY.register::<T>(ptr)`; `register` takes `&'static self`, so a registry that does not live for the whole process does not compile. Every registered box is pinned, and so is everything it references, for the life of the process.
 
 When you add a `TYPE_ID_*` constant, add it to `TYPE_NAMES` in `pon-runtime/src/gcstats.rs`; the `type_names_match_every_type_id_constant` test fails until you do.
 

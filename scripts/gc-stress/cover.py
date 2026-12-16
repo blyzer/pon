@@ -227,6 +227,78 @@ def c_temp_bound_method():
         out.append(w(k))
     return out
 
+def c_deque_entries():
+    from collections import deque
+    d = deque()
+    for i in range(40):
+        d.append([i, str(i)])
+    churn()
+    d.appendleft(["front"])
+    churn()
+    return (len(d), d[0], d[-1], [e[0] for e in list(d)[1:5]])
+
+def c_deque_iterators():
+    from collections import deque
+    def fwd():
+        q = deque([[1], [2], [3]])
+        it = iter(q)
+        del q
+        churn()
+        return [x[0] for x in it]
+    def back():
+        q = deque([[1], [2], [3]])
+        it = reversed(q)
+        del q
+        churn()
+        return [x[0] for x in it]
+    return (fwd(), back())
+
+def c_deque_maxlen_dropped():
+    from collections import deque
+    d = deque(maxlen=3)
+    for i in range(10):
+        d.append([i])
+        if i % 3 == 0:
+            churn()
+    return list(d)
+
+def c_iterator_sources():
+    import itertools
+    def only(make):
+        it = make()
+        churn()
+        return list(it)
+    return (
+        only(lambda: map(lambda x: [x[0] + 1], [[i] for i in range(4)])),
+        only(lambda: filter(lambda x: x[0] % 2 == 0, [[i] for i in range(6)])),
+        only(lambda: zip([[i] for i in range(3)], [[i] for i in range(3)])),
+        only(lambda: enumerate([[i] for i in range(3)])),
+        only(lambda: reversed([[i] for i in range(3)])),
+        only(lambda: itertools.chain([[0]], [[1]])),
+        only(lambda: itertools.islice([[i] for i in range(9)], 2, 5)),
+        only(lambda: itertools.product([[0], [1]], [[2]])),
+        only(lambda: itertools.combinations([[i] for i in range(3)], 2)),
+        only(lambda: iter("abc" * 4)),
+    )
+
+def c_tee_clone_collected():
+    import itertools
+    a, b = itertools.tee([[i] for i in range(30)])
+    del b
+    churn()
+    first = list(a)
+    c, d = itertools.tee(iter([[i] for i in range(10)]))
+    churn()
+    return (len(first), first[-1], list(c) == list(d))
+
+def c_cmp_to_key_keys():
+    import functools
+    data = [[i] for i in range(60)]
+    data.reverse()
+    data.sort(key=functools.cmp_to_key(lambda x, y: x[0] - y[0]))
+    churn()
+    return [x[0] for x in data[:5]]
+
 CASES = [n for n in dir() if n.startswith("c_")]
 if len(sys.argv) > 1:
     CASES = [c for c in CASES if c == sys.argv[1]]
