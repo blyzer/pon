@@ -18,7 +18,7 @@ use super::{builtins_mod::VARIADIC_ARITY, install_module};
 use crate::{
 	abi::{self, pon_call, pon_get_iter, pon_iter_next},
 	abstract_op::{RICH_EQ, RICH_GE, RICH_GT, RICH_LE, RICH_LT, RICH_NE},
-	gcroot::{HeldRoots, RootRegistry},
+	gcroot::HeldRoots,
 	intern::intern,
 	object::{PyObject, PyObjectHeader, PyType},
 	thread_state::{pon_err_clear, pon_err_message},
@@ -228,8 +228,6 @@ struct PyCmpKey {
 	obj:     *mut PyObject,
 }
 
-static CMP_KEY_REGISTRY: RootRegistry = RootRegistry::named("cmp_to_key");
-
 impl HeldRoots for PyCmpKeyFactory {
 	unsafe fn held_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
 		push(self.cmp);
@@ -241,10 +239,6 @@ impl HeldRoots for PyCmpKey {
 		push(self.cmp);
 		push(self.obj);
 	}
-}
-
-pub(crate) fn gc_held_roots() -> Vec<*mut PyObject> {
-	CMP_KEY_REGISTRY.held_roots()
 }
 
 static CMP_KEY_FACTORY_TYPE: LazyLock<usize> = LazyLock::new(|| {
@@ -271,20 +265,18 @@ static CMP_KEY_TYPE: LazyLock<usize> = LazyLock::new(|| {
 });
 
 fn alloc_cmp_key_factory(cmp: *mut PyObject) -> *mut PyObject {
-	let object = Box::into_raw(Box::new(PyCmpKeyFactory {
+	crate::gcroot::alloc_traced(PyCmpKeyFactory {
 		ob_base: PyObjectHeader::new((*CMP_KEY_FACTORY_TYPE as *mut PyType).cast_const()),
 		cmp:     crate::tag::untag_arg(cmp),
-	}));
-	CMP_KEY_REGISTRY.register::<PyCmpKeyFactory>(object.cast::<PyObject>())
+	})
 }
 
 fn alloc_cmp_key(cmp: *mut PyObject, obj: *mut PyObject) -> *mut PyObject {
-	let object = Box::into_raw(Box::new(PyCmpKey {
+	crate::gcroot::alloc_traced(PyCmpKey {
 		ob_base: PyObjectHeader::new((*CMP_KEY_TYPE as *mut PyType).cast_const()),
 		cmp:     crate::tag::untag_arg(cmp),
 		obj:     crate::tag::untag_arg(obj),
-	}));
-	CMP_KEY_REGISTRY.register::<PyCmpKey>(object.cast::<PyObject>())
+	})
 }
 
 unsafe extern "C" fn cmp_key_factory_call(

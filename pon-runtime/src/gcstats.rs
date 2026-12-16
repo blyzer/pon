@@ -357,13 +357,22 @@ const TYPE_NAMES: &[(u32, &str)] = &[
 	(142, "capi_slot_wrapper"),
 	(143, "capi_code"),
 	(144, "capi_capsule"),
+	(45, "deque"),
+	(46, "deque_iter"),
 ];
+
+/// `pon_runtime::native::itertools::PyItertoolsChain` -> `PyItertoolsChain`.
+fn short_layout_name(path: &str) -> String {
+	path.rsplit("::").next().unwrap_or(path).to_owned()
+}
 
 fn type_name(type_id: u32) -> String {
 	TYPE_NAMES
 		.iter()
 		.find(|(id, _)| *id == type_id)
-		.map_or_else(|| format!("type#{type_id}"), |(_, name)| (*name).to_owned())
+		.map(|(_, name)| (*name).to_owned())
+		.or_else(|| crate::gcroot::dynamic_type_name(type_id).map(short_layout_name))
+		.unwrap_or_else(|| format!("type#{type_id}"))
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ use num_traits::{FromPrimitive, Signed, ToPrimitive};
 
 use super::{FStrPartRaw, TStrPartRaw};
 use crate::{
-	gcroot::{HeldRoots, RootRegistry},
+	gcroot::HeldRoots,
 	intern::{intern, resolve},
 	object::{
 		PyNumberMethods, PyObject, PyObjectHeader, PyType, PyUnicode, as_object_ptr, is_exact_type,
@@ -43,18 +43,6 @@ struct PyInterpolation {
 	expression:  *mut PyObject,
 	conversion:  *mut PyObject,
 	format_spec: *mut PyObject,
-}
-
-/// Every template / interpolation allocation, for GC root reporting: the
-/// leaked boxes hold GC-heap tuples and strings that marking cannot see
-/// through (`crate::gcroot`).  Objects are immortal, so the registry only
-/// grows.
-static TEMPLATE_REGISTRY: RootRegistry = RootRegistry::named("format_template");
-
-/// References held by live t-string templates and interpolations.  Consumed
-/// by `crate::abi::collect` while the runtime lock is held.
-pub(crate) fn gc_held_roots() -> Vec<*mut PyObject> {
-	TEMPLATE_REGISTRY.held_roots()
 }
 
 impl HeldRoots for PyTemplate {
@@ -1088,13 +1076,12 @@ fn template_from_parts(
 	let strings_tuple = template_tuple(&strings)?;
 	let values_tuple = template_tuple(&values)?;
 	let interpolations_tuple = template_tuple(&interpolations)?;
-	let object = Box::into_raw(Box::new(PyTemplate {
+	Ok(crate::gcroot::alloc_traced(PyTemplate {
 		ob_base:        PyObjectHeader::new(template_type()),
 		strings:        strings_tuple,
 		values:         values_tuple,
 		interpolations: interpolations_tuple,
-	}));
-	Ok(TEMPLATE_REGISTRY.register::<PyTemplate>(as_object_ptr(object)))
+	}))
 }
 
 fn template_tuple(items: &[*mut PyObject]) -> Result<*mut PyObject, String> {
@@ -1121,14 +1108,13 @@ fn boxed_interpolation(part: &TStrPartRaw) -> Result<*mut PyObject, String> {
 		let _ = expect_str(part.format_spec)?;
 		part.format_spec
 	};
-	let object = Box::into_raw(Box::new(PyInterpolation {
+	Ok(crate::gcroot::alloc_traced(PyInterpolation {
 		ob_base: PyObjectHeader::new(interpolation_type()),
 		value: part.value,
 		expression,
 		conversion,
 		format_spec,
-	}));
-	Ok(TEMPLATE_REGISTRY.register::<PyInterpolation>(as_object_ptr(object)))
+	}))
 }
 
 fn conversion_object(conversion: u8) -> Result<*mut PyObject, String> {

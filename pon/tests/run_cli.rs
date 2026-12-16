@@ -79,8 +79,9 @@ fn run_keeps_closure_cell_values_alive_across_gc() {
 	assert_eq!(String::from_utf8_lossy(&output.stdout), "4 True\n");
 }
 
-/// Iterating a `str` registers one immortal leaked-box iterator each time and
-/// the registry never shrinks. `PON_GC_STATS` makes that visible.
+/// Iterating a `str` allocates one iterator each time. They are GC objects, so
+/// `PON_GC_STATS` counts them in the heap census and they are reclaimed once
+/// unreferenced.
 const STR_ITERATION_LOOP: &str = r#"import gc
 text = "abc"
 for _ in range(3000):
@@ -144,9 +145,98 @@ fn run_reports_str_iterator_holders_with_gc_stats() {
 	assert!(detail.status.success(), "{}", String::from_utf8_lossy(&detail.stderr));
 	let text = String::from_utf8_lossy(&detail.stderr);
 	assert!(text.contains("heap by type"), "{text}");
-	let holders = holders_of(&text, "str_iterator")
-		.unwrap_or_else(|| panic!("no str_iterator family in: {text}"));
-	assert!(holders >= 3000, "expected one leaked holder per iteration, got {holders}: {text}");
+	// `str` iterators are GC allocations now: no leaked holder or registry
+	// entry per iteration, and the census counts them by layout instead.
+	assert!(
+		holders_of(&text, "str_iterator").is_none(),
+		"str iterators should no longer be registered leaked boxes: {text}"
+	);
+	let census = text
+		.lines()
+		.rev()
+		.find(|line| line.trim_start().starts_with("PyStrIter"))
+		.unwrap_or_else(|| panic!("no PyStrIter row in the heap census: {text}"));
+	let objects: usize = census
+		.split_whitespace()
+		.nth(1)
+		.and_then(|count| count.parse().ok())
+		.unwrap_or_else(|| panic!("unreadable census row {census:?}"));
+	assert!(objects >= 3000, "expected the iterators in the census, got {objects}: {text}");
+}
+
+const SHORT_LIVED_NATIVE_OBJECTS: &str = r#"import gc, itertools
+from collections import deque
+for i in range(4000):
+    q = deque([[i], [i + 1]])
+    it = iter(q)
+    next(it)
+    z = zip([i], map(str, [i]))
+    c = itertools.chain([i], [i])
+    a, b = itertools.tee([i])
+    next(a)
+gc.collect()
+gc.collect()
+gc.collect()
+print("done")
+"#;
+
+/// The last report's census section: everything after the final
+/// `[pon-gc #N] heap ...` line, up to the process line that follows it.
+fn last_census(report: &str) -> &str {
+	let start = report.rfind("] heap ").map_or(0, |at| at);
+	&report[start..]
+}
+
+/// Objects counted for one layout in the last report. The census only lists
+/// the top 12 types by bytes, so a layout that is absent has few or no live
+/// objects.
+fn census_objects(report: &str, name: &str) -> usize {
+	last_census(report)
+		.lines()
+		.find(|line| line.split_whitespace().next() == Some(name))
+		.and_then(|line| line.split_whitespace().nth(1)?.parse().ok())
+		.unwrap_or(0)
+}
+
+/// Total heap objects in the last report's summary line.
+fn last_heap_objects(report: &str) -> usize {
+	last_census(report)
+		.split_whitespace()
+		.nth(2)
+		.and_then(|count| count.parse().ok())
+		.unwrap_or_else(|| panic!("no heap object count in: {report}"))
+}
+
+/// Deques and native iterators are GC allocations: thousands of short-lived
+/// ones must not stay in the heap (they used to be immortal leaked boxes that
+/// were pinned, with everything they referenced, for the life of the process).
+#[test]
+fn run_reclaims_short_lived_deques_and_iterators() {
+	let dir = TempDir::new("pon-run-reclaim-native");
+	let script = dir.path().join("reclaim.py");
+	fs::write(&script, SHORT_LIVED_NATIVE_OBJECTS).expect("write reclaim fixture");
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(&script)
+		.env("PON_GC_STATS", "2")
+		.output()
+		.expect("run pon with gc stats");
+	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+	assert_eq!(output.stdout.as_slice(), b"done\n");
+	let text = String::from_utf8_lossy(&output.stderr);
+	for layout in ["deque", "deque_iter", "PyItertoolsChain", "PyItertoolsTee"] {
+		// A stale conservative pointer can keep a handful alive; thousands
+		// would mean they are immortal again.
+		let live = census_objects(&text, layout);
+		assert!(live < 500, "{live} {layout} objects survived three collections: {text}");
+	}
+	// The two finalizing cycles free the 4000 iterations' worth of objects.
+	let heap = last_heap_objects(&text);
+	assert!(heap < 40_000, "{heap} objects left in the heap after three collections: {text}");
+	assert!(
+		holders_of(&text, "itertools").is_none() && holders_of(&text, "lazy_iter").is_none(),
+		"native iterators should not register leaked holders: {text}"
+	);
 }
 
 const FRAME_HELD_CELL_SURVIVES_GC: &str = r#"

@@ -6974,6 +6974,11 @@ fn collect_impl() -> Result<(), String> {
 	for value in crate::native::collections::gc_held_roots() {
 		push_namespace_value_roots(value, &mut roots);
 	}
+	// References held by traced native objects allocated before the GC heap
+	// existed (leaked boxes that `alloc_traced` could not place on it).
+	for value in crate::gcroot::gc_held_roots() {
+		push_namespace_value_roots(value, &mut roots);
+	}
 	// Python handler objects held by the native `_signal` handler table,
 	// mirroring `_contextvars`.
 	for value in crate::native::signal::gc_held_roots() {
@@ -7013,20 +7018,9 @@ fn collect_impl() -> Result<(), String> {
 	for value in crate::capi::gc_held_roots() {
 		push_namespace_value_roots(value, &mut roots);
 	}
-	// Source iterators, callables, and saved values held by leaked-box
-	// itertools iterators, mirroring `_contextvars`.
-	for value in crate::native::itertools::gc_held_roots() {
-		push_namespace_value_roots(value, &mut roots);
-	}
 	// `os.walk` iterators hold the onerror callback and the yielded
 	// top-down dirnames list until the next resume, mirroring `_contextvars`.
 	for value in crate::native::os::gc_held_roots() {
-		push_namespace_value_roots(value, &mut roots);
-	}
-	// Sources and options held by the lazy builtins (`map`/`filter`/`zip`/
-	// `reversed`, legacy seq-iter, binder option carriers), mirroring
-	// `_contextvars`.
-	for value in crate::types::lazy_iter::gc_held_roots() {
 		push_namespace_value_roots(value, &mut roots);
 	}
 	// Unicode receivers borrowed by live `str` iterators, mirroring
@@ -7034,25 +7028,9 @@ fn collect_impl() -> Result<(), String> {
 	for value in str_::gc_held_roots() {
 		push_namespace_value_roots(value, &mut roots);
 	}
-	// Source iterators and callables held by ref-holding native payloads
-	// (`enumerate`, JIT-surface `zip`/`map`/`filter`, sentinel iterators),
-	// mirroring `_contextvars`.
-	for value in crate::native::builtins_mod::gc_held_roots() {
-		push_namespace_value_roots(value, &mut roots);
-	}
-	// Strings/values/interpolations tuples held by leaked-box t-string
-	// templates and interpolation records, mirroring `_contextvars`.
-	for value in format::gc_held_roots() {
-		push_namespace_value_roots(value, &mut roots);
-	}
 	// Audit hooks registered through `sys.addaudithook`, mirroring
 	// `_contextvars`.
 	for value in crate::native::sys::gc_held_roots() {
-		push_namespace_value_roots(value, &mut roots);
-	}
-	// Comparison callables and wrapped keys held by `_functools.cmp_to_key`,
-	// mirroring `_contextvars`.
-	for value in crate::native::stdlib_small::gc_held_roots() {
 		push_namespace_value_roots(value, &mut roots);
 	}
 	extend_tierup_roots(&mut roots);

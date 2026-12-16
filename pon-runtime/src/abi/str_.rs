@@ -12,7 +12,7 @@ use std::{
 };
 
 use crate::{
-	gcroot::{HeldRoots, RootRegistry},
+	gcroot::HeldRoots,
 	object::{
 		PyMappingMethods, PyObject, PyObjectHeader, PySequenceMethods, PyType, PyUnicode,
 		as_object_ptr, is_exact_type,
@@ -414,11 +414,6 @@ unsafe extern "C" fn bytes_dunder_contains_entry(
 	}
 }
 
-/// Every `str_iterator` allocation, for GC root reporting: the leaked boxes
-/// borrow their GC-heap unicode receiver, which marking cannot see through
-/// (`crate::gcroot`).  The bytes/bytearray iterators above hold only leaked
-/// non-GC receivers and are never registered.
-static STR_ITER_REGISTRY: RootRegistry = RootRegistry::named("str_iterator");
 /// Runtime-initialized cache of exact ASCII one-character strings.
 ///
 /// This deliberately stays a `OnceLock`: initialization needs the active
@@ -428,10 +423,11 @@ const ASCII_SINGLE_CHAR_COUNT: usize = 128;
 static ASCII_SINGLE_CHAR_STRINGS: OnceLock<Result<[usize; ASCII_SINGLE_CHAR_COUNT], String>> =
 	OnceLock::new();
 
-/// References held by live `str` iterators.  Consumed by
-/// `crate::abi::collect` while the runtime lock is held.
+/// Roots held outside any traced object: the ASCII one-character string cache.
+/// Consumed by `crate::abi::collect` while the runtime lock is held.  Live
+/// `str` iterators are GC allocations that trace their receiver themselves.
 pub(crate) fn gc_held_roots() -> Vec<*mut PyObject> {
-	let mut roots = STR_ITER_REGISTRY.held_roots();
+	let mut roots = Vec::new();
 	if let Some(Ok(chars)) = ASCII_SINGLE_CHAR_STRINGS.get() {
 		roots.extend(chars.iter().copied().map(|addr| addr as *mut PyObject));
 	}
@@ -480,14 +476,11 @@ unsafe extern "C" fn str_iter_slot(object: *mut PyObject) -> *mut PyObject {
 	if !is_str {
 		return super::return_null_with_error("str iterator slot received a non-str receiver");
 	}
-	STR_ITER_REGISTRY.register::<PyStrIter>(
-		Box::into_raw(Box::new(PyStrIter {
-			ob_base:    PyObjectHeader::new(str_iter_type()),
-			text:       object,
-			byte_index: 0,
-		}))
-		.cast::<PyObject>(),
-	)
+	crate::gcroot::alloc_traced(PyStrIter {
+		ob_base:    PyObjectHeader::new(str_iter_type()),
+		text:       object,
+		byte_index: 0,
+	})
 }
 
 /// `str.__iter__(self)` native entry: the tp_dict seam letting str-SUBCLASS
@@ -5283,12 +5276,19 @@ mod tests {
 			let text = str_object("ab\u{e9}");
 			let iterator = str_iter_slot(text);
 			assert!(!iterator.is_null());
-			assert!(gc_held_roots().contains(&text));
+			let held = |iterator: *mut PyObject| {
+				let mut roots = Vec::new();
+				crate::gcroot::HeldRoots::held_roots(&*iterator.cast::<PyStrIter>(), &mut |value| {
+					roots.push(value)
+				});
+				roots
+			};
+			assert!(held(iterator).contains(&text));
 			for _ in 0..3 {
 				pon_err_clear();
 				assert!(!str_iter_next_slot(iterator).is_null());
 			}
-			assert!(gc_held_roots().contains(&text));
+			assert!(held(iterator).contains(&text));
 			// Exhaustion drops the reference, and later calls keep stopping.
 			for _ in 0..2 {
 				pon_err_clear();
@@ -5296,7 +5296,7 @@ mod tests {
 				assert!(crate::abi::exc::pending_exception_is("StopIteration"));
 			}
 			pon_err_clear();
-			assert!(!gc_held_roots().contains(&text));
+			assert!(!held(iterator).contains(&text));
 		}
 	}
 

@@ -19,7 +19,7 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 
 use crate::{
 	abi::{self, pon_get_iter, pon_iter_next},
-	gcroot::{HeldRoots, RootRegistry},
+	gcroot::HeldRoots,
 	intern::{intern, resolve},
 	object::{
 		PyFunction, PyMappingMethods, PyObject, PyObjectHeader, PySequenceMethods, PyType, UnaryFunc,
@@ -469,14 +469,6 @@ unsafe extern "C" fn placeholder_getattro_slot(
 /// heap and are invisible to marking (`crate::gcroot`).  Numeric payloads
 /// (range families) and placeholders hold no references and are never
 /// registered.  Objects are immortal, so the registry only grows.
-static REGISTRY: RootRegistry = RootRegistry::named("builtins_iter");
-
-/// References held by live ref-holding native payloads.  Consumed by
-/// `crate::abi::collect` while the runtime lock is held.
-pub(crate) fn gc_held_roots() -> Vec<*mut PyObject> {
-	REGISTRY.held_roots()
-}
-
 impl HeldRoots for NativeObject {
 	unsafe fn held_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
 		match &self.payload {
@@ -518,12 +510,13 @@ fn alloc_native(payload: NativePayload, ty: *mut PyType) -> *mut PyObject {
 			| NativePayload::Filter { .. }
 			| NativePayload::CallableSentinelIterator { .. }
 	);
-	let object = Box::into_raw(Box::new(NativeObject { ob_base: PyObjectHeader::new(ty), payload }))
-		.cast::<PyObject>();
+	let value = NativeObject { ob_base: PyObjectHeader::new(ty), payload };
 	if holds_refs {
-		REGISTRY.register::<NativeObject>(object)
+		// Traced GC allocation: the sources and callables it holds stay alive
+		// while it does, and it is reclaimed once unreferenced.
+		crate::gcroot::alloc_traced(value)
 	} else {
-		object
+		Box::into_raw(Box::new(value)).cast::<PyObject>()
 	}
 }
 
