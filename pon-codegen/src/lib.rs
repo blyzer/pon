@@ -27,6 +27,9 @@ pub const FT_SAFEPOINT_POLL: &str = "pon_safepoint_poll";
 /// Generated-code write-barrier helper.
 pub const FT_GC_WRITE_BARRIER: &str = "pon_gc_write_barrier";
 
+/// Generated-code write-barrier helper for a run of consecutive slots.
+pub const FT_GC_WRITE_BARRIER_RANGE: &str = "pon_gc_write_barrier_range";
+
 /// Generated-code stop-request query helper.
 pub const FT_GC_STOP_REQUESTED: &str = "pon_gc_stop_requested";
 
