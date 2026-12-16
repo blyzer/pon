@@ -356,6 +356,24 @@ def c_super_dynamic():
     churn()
     return (s.f(), type(s).__name__)
 
+def c_unread_local_with_weakref():
+    import weakref
+    class O:
+        def __init__(self):
+            self.v = [dyn("v", 4)]
+    def unread():
+        o = O()
+        p = weakref.proxy(o)
+        r = weakref.ref(o)
+        churn()
+        return (p.v, r() is not None)
+    def many():
+        objs = [O() for _ in range(4)]
+        refs = [weakref.ref(o) for o in objs]
+        churn()
+        return [x().v for x in refs]
+    return (unread(), many())
+
 CASES = [n for n in dir() if n.startswith("c_")]
 if len(sys.argv) > 1:
     CASES = [c for c in CASES if c == sys.argv[1]]
