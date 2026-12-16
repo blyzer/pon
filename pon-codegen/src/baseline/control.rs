@@ -26,6 +26,27 @@ pub(crate) fn lower_future_value(feature: &'static str) -> Result<ir::Value, Cod
 	Err(CodegenError::Unsupported(feature))
 }
 
+/// Keeps every bound named local live until the function returns.
+///
+/// Tier-0 stack maps root an SSA value only while it is live across a call,
+/// and a local's last read ends its live range.  CPython keeps a local alive
+/// until the frame dies (or the name is rebound or deleted), and programs rely
+/// on it: `o = C(); r = weakref.ref(o); gc.collect(); r()` must still find `o`
+/// even though nothing reads `o` again.  A dead-store to the local's shadow
+/// slot on every return path extends each live range to the end of the
+/// function, so the stack-map pass records the local at each call in between.
+/// Unbound locals hold the unbind sentinel (or zero on a path that never wrote
+/// them), neither of which is a heap pointer.
+fn keep_locals_live_to_return(builder: &mut FunctionBuilder<'_>, state: &LowerState) {
+	for index in 0..state.locals.len() {
+		if !state.local_defined[index] {
+			continue;
+		}
+		let value = builder.use_var(state.locals[index]);
+		builder.ins().stack_store(value, state.local_shadow[index], 0);
+	}
+}
+
 /// Lower a basic-block terminator.
 pub(crate) fn lower_terminator(
 	builder: &mut FunctionBuilder<'_>,
@@ -41,6 +62,7 @@ pub(crate) fn lower_terminator(
 				return super::r#gen::lower_gen_return(builder, state, helpers, *value);
 			}
 			let value = state.value(*value)?;
+			keep_locals_live_to_return(builder, state);
 			builder.ins().return_(&[value]);
 			Ok(())
 		},
@@ -78,6 +100,7 @@ pub(crate) fn lower_terminator_with_blocks(
 				return super::r#gen::lower_gen_return(builder, state, helpers, *value);
 			}
 			let value = state.value(*value)?;
+			keep_locals_live_to_return(builder, state);
 			builder.ins().return_(&[value]);
 			Ok(())
 		},
