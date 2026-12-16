@@ -35,6 +35,36 @@ fn run_executes_hello_fixture() {
 	assert_eq!(output.stderr.as_slice(), b"");
 }
 
+const LOCAL_SURVIVES_GC: &str = r#"
+import gc, weakref
+
+class O:
+    def __init__(self):
+        self.v = [1, 2, 3]
+
+def collect_twice():
+    junk = [[i] for i in range(3000)]
+    gc.collect()
+    junk = {i: str(i) for i in range(500)}
+    gc.collect()
+
+def unread_local():
+    o = O()
+    p = weakref.proxy(o)
+    r = weakref.ref(o)
+    collect_twice()
+    return p.v, r() is not None
+
+def list_held_only_by_a_local():
+    objs = [O() for _ in range(3)]
+    refs = [weakref.ref(o) for o in objs]
+    collect_twice()
+    return [r() is not None for r in refs]
+
+print(unread_local())
+print(list_held_only_by_a_local())
+"#;
+
 const CLOSURE_SURVIVES_GC: &str = r#"
 import gc
 
@@ -77,6 +107,33 @@ fn run_keeps_closure_cell_values_alive_across_gc() {
 		String::from_utf8_lossy(&output.stderr)
 	);
 	assert_eq!(String::from_utf8_lossy(&output.stdout), "4 True\n");
+}
+
+/// A local that nothing reads again must stay alive until its function
+/// returns, as in CPython: a weak reference to it survives collections.
+#[test]
+fn run_keeps_unread_locals_alive_until_return() {
+	let fixture_dir = TempDir::new("pon-run-local-gc");
+	let fixture_path = fixture_dir.path().join("local_gc.py");
+	fs::write(&fixture_path, LOCAL_SURVIVES_GC).expect("write local_gc.py fixture");
+
+	// Collect at every allocation so the result does not depend on when the
+	// collector happens to run; the unfixed build raises `ReferenceError` here.
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.env("PON_GC_STRESS", "1")
+		.env("PON_GC_POISON", "1")
+		.arg("run")
+		.arg(&fixture_path)
+		.output()
+		.expect("run pon binary");
+
+	assert!(
+		output.status.success(),
+		"pon run should exit successfully; status={:?}, stderr={}",
+		output.status.code(),
+		String::from_utf8_lossy(&output.stderr)
+	);
+	assert_eq!(String::from_utf8_lossy(&output.stdout), "([1, 2, 3], True)\n[True, True, True]\n");
 }
 
 /// Iterating a `str` allocates one iterator each time. They are GC objects, so
