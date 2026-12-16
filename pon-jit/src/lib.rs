@@ -185,6 +185,13 @@ impl JitEngine {
 
 		self.module.finalize_definitions()?;
 
+		// `Context` and `FunctionBuilderContext` keep the capacity of the largest
+		// function they ever compiled (instruction maps, entity lists, bit sets).
+		// One big module would pin that memory for the life of the process, so
+		// start the next module from fresh contexts.
+		self.ctx = self.module.make_context();
+		self.fctx = FunctionBuilderContext::new();
+
 		// Publish tier-0 safepoint maps and code ranges: the collector scans
 		// these frames precisely, so dead values parked in spill slots or
 		// callee-saved register saves stop pinning garbage.
