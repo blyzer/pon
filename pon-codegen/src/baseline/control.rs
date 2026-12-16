@@ -43,7 +43,9 @@ fn keep_locals_live_to_return(builder: &mut FunctionBuilder<'_>, state: &LowerSt
 			continue;
 		}
 		let value = builder.use_var(state.locals[index]);
-		builder.ins().stack_store(value, state.local_shadow[index], 0);
+		builder
+			.ins()
+			.stack_store(value, state.local_shadow[index], 0);
 	}
 }
 
