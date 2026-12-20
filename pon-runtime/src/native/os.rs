@@ -66,7 +66,14 @@ pub(super) fn build_attrs(module: &'static str) -> Result<Vec<(u32, *mut PyObjec
 		}
 		attrs.push((intern(name), boxed));
 	}
-	attrs.push((intern("environ"), environ_mapping(module)?));
+	attrs.push((
+		intern("environ"),
+		if module == "posix" {
+			environb_snapshot(module)?
+		} else {
+			environ_mapping(module)?
+		},
+	));
 	if module == "posix" {
 		for &(name, value) in POSIX_PRIVATE_CONSTANTS {
 			let boxed = unsafe { crate::abi::pon_const_int(i64::from(value)) };
@@ -135,6 +142,66 @@ pub(super) fn build_attrs(module: &'static str) -> Result<Vec<(u32, *mut PyObjec
 		&["path", "mode", "dir_fd", "follow_symlinks"],
 		&mut chmod_defaults,
 	)?);
+	#[cfg(target_os = "macos")]
+	{
+		let mut chflags_defaults = unsafe { [crate::abi::pon_const_bool(1)] };
+		if chflags_defaults[0].is_null() {
+			return Err(format!("failed to allocate {module}.chflags defaults"));
+		}
+		attrs.push(phase_b_function_attr(
+			"chflags",
+			os_chflags,
+			&["path", "flags", "follow_symlinks"],
+			&mut chflags_defaults,
+		)?);
+	}
+	let mut access_defaults = unsafe {
+		[crate::abi::pon_none(), crate::abi::pon_const_bool(0), crate::abi::pon_const_bool(1)]
+	};
+	if access_defaults.iter().any(|value| value.is_null()) {
+		return Err(format!("failed to allocate {module}.access defaults"));
+	}
+	attrs.push(phase_b_function_attr(
+		"access",
+		os_access,
+		&["path", "mode", "dir_fd", "effective_ids", "follow_symlinks"],
+		&mut access_defaults,
+	)?);
+	let mut link_defaults =
+		unsafe { [crate::abi::pon_none(), crate::abi::pon_none(), crate::abi::pon_const_bool(1)] };
+	if link_defaults.iter().any(|value| value.is_null()) {
+		return Err(format!("failed to allocate {module}.link defaults"));
+	}
+	attrs.push(phase_b_function_attr(
+		"link",
+		os_link,
+		&["src", "dst", "src_dir_fd", "dst_dir_fd", "follow_symlinks"],
+		&mut link_defaults,
+	)?);
+	let mut symlink_defaults = unsafe { [crate::abi::pon_const_bool(0), crate::abi::pon_none()] };
+	if symlink_defaults.iter().any(|value| value.is_null()) {
+		return Err(format!("failed to allocate {module}.symlink defaults"));
+	}
+	attrs.push(phase_b_function_attr(
+		"symlink",
+		os_symlink,
+		&["src", "dst", "target_is_directory", "dir_fd"],
+		&mut symlink_defaults,
+	)?);
+	let mut mknod_defaults = unsafe {
+		[crate::abi::pon_const_int(0o600), crate::abi::pon_const_int(0), crate::abi::pon_none()]
+	};
+	if mknod_defaults.iter().any(|value| value.is_null()) {
+		return Err(format!("failed to allocate {module}.mknod defaults"));
+	}
+	attrs.push(phase_b_function_attr(
+		"mknod",
+		os_mknod,
+		&["path", "mode", "device", "dir_fd"],
+		&mut mknod_defaults,
+	)?);
+	attrs.push(posix_spawn_attr(module, "posix_spawn", os_posix_spawn)?);
+	attrs.push(posix_spawn_attr(module, "posix_spawnp", os_posix_spawnp)?);
 	// POSIX fd/path syscall surface shared with `posix` (CPython's `os.py`
 	// re-exports these names from the C `posix` module wholesale).
 	for &(name, entry, arity) in SYSCALL_FUNCTIONS {
@@ -158,7 +225,6 @@ pub(super) fn build_attrs(module: &'static str) -> Result<Vec<(u32, *mut PyObjec
 		),
 		("lockf", os_lockf as BuiltinFn, 3usize),
 		("login_tty", os_login_tty as BuiltinFn, 1usize),
-		("mknod", os_mknod as BuiltinFn, crate::native::builtins_mod::VARIADIC_ARITY),
 		("pathconf", os_pathconf as BuiltinFn, 2usize),
 		("sysconf", os_sysconf as BuiltinFn, 1usize),
 	] {
@@ -429,6 +495,10 @@ fn phase_b_function_attr(
 
 fn register_at_fork_attr(module: &str) -> Result<(u32, *mut PyObject), String> {
 	let names = [intern("before"), intern("after_in_child"), intern("after_in_parent")];
+	let default = at_fork_default_marker();
+	if default.is_null() {
+		return Err(format!("failed to allocate {module}.register_at_fork defaults"));
+	}
 	let params = ParamSpec {
 		names:                 names.as_ptr(),
 		total_param_count:     names.len() as u32,
@@ -446,8 +516,7 @@ fn register_at_fork_attr(module: &str) -> Result<(u32, *mut PyObject), String> {
 		n_feedback:    0,
 		flags:         0,
 	};
-	let mut kwdefaults =
-		unsafe { [crate::abi::pon_none(), crate::abi::pon_none(), crate::abi::pon_none()] };
+	let mut kwdefaults = [default, default, default];
 	if kwdefaults.iter().any(|value| value.is_null()) {
 		return Err(format!("failed to allocate {module}.register_at_fork defaults"));
 	}
@@ -469,6 +538,74 @@ fn register_at_fork_attr(module: &str) -> Result<(u32, *mut PyObject), String> {
 	}
 	crate::types::function::mark_native_function(function);
 	Ok((intern("register_at_fork"), function))
+}
+
+fn posix_spawn_attr(
+	module: &str,
+	name: &str,
+	entry: BuiltinFn,
+) -> Result<(u32, *mut PyObject), String> {
+	let names = [
+		intern("path"),
+		intern("argv"),
+		intern("env"),
+		intern("file_actions"),
+		intern("setpgroup"),
+		intern("resetids"),
+		intern("setsid"),
+		intern("setsigmask"),
+		intern("setsigdef"),
+		intern("scheduler"),
+	];
+	let params = ParamSpec {
+		names:                 names.as_ptr(),
+		total_param_count:     names.len() as u32,
+		positional_only_count: 0,
+		positional_count:      3,
+		keyword_only_count:    7,
+		varargs_name:          0,
+		varkw_name:            0,
+	};
+	let code = CodeInfo {
+		entry:         entry as *const u8,
+		params:        &params,
+		name_interned: intern(name),
+		n_locals:      0,
+		n_feedback:    0,
+		flags:         0,
+	};
+	let mut kwdefaults = unsafe {
+		[
+			crate::abi::pon_none(),
+			crate::abi::pon_none(),
+			crate::abi::pon_const_bool(0),
+			crate::abi::pon_const_bool(0),
+			crate::abi::pon_none(),
+			crate::abi::pon_none(),
+			crate::abi::pon_none(),
+		]
+	};
+	if kwdefaults.iter().any(|value| value.is_null()) {
+		return Err(format!("failed to allocate {module}.{name} defaults"));
+	}
+	let function = unsafe {
+		crate::abi::call::pon_make_function_full(
+			&code,
+			std::ptr::null_mut(),
+			0,
+			names[3..].as_ptr(),
+			kwdefaults.as_mut_ptr(),
+			kwdefaults.len(),
+			std::ptr::null(),
+			std::ptr::null_mut(),
+			0,
+		)
+	};
+	if function.is_null() {
+		return Err(format!("failed to allocate {module}.{name}"));
+	}
+	crate::types::function::mark_native_function(function);
+	Ok((intern(name), function))
 }
 
 /// `os._get_exports_list(module)`: CPython os.py's own helper, served
@@ -713,6 +850,8 @@ struct PyStatResult {
 	st_nlink:    i64,
 	st_uid:      i64,
 	st_gid:      i64,
+	#[cfg(target_os = "macos")]
+	st_flags:    i64,
 }
 
 fn stat_result_type() -> *mut crate::object::PyType {
@@ -723,9 +862,74 @@ fn stat_result_type() -> *mut crate::object::PyType {
 			std::mem::size_of::<PyStatResult>(),
 		);
 		ty.tp_getattro = Some(stat_result_getattro);
+		ty.tp_richcmp = Some(stat_result_richcmp);
 		Box::into_raw(Box::new(ty)) as usize
 	});
 	*STAT_TYPE as *mut crate::object::PyType
+}
+
+#[derive(PartialEq, PartialOrd)]
+enum StatComparisonValue {
+	Integer(i64),
+	Float(f64),
+}
+
+fn stat_comparison_values(result: &PyStatResult) -> [StatComparisonValue; 10] {
+	[
+		StatComparisonValue::Integer(result.st_mode),
+		StatComparisonValue::Integer(result.st_ino),
+		StatComparisonValue::Integer(result.st_dev),
+		StatComparisonValue::Integer(result.st_nlink),
+		StatComparisonValue::Integer(result.st_uid),
+		StatComparisonValue::Integer(result.st_gid),
+		StatComparisonValue::Integer(result.st_size),
+		StatComparisonValue::Float(result.st_atime),
+		StatComparisonValue::Float(result.st_mtime),
+		StatComparisonValue::Float(result.st_ctime),
+	]
+}
+
+unsafe extern "C" fn stat_result_richcmp(
+	left: *mut PyObject,
+	right: *mut PyObject,
+	operation: libc::c_int,
+) -> *mut PyObject {
+	let left = crate::tag::untag_arg(left);
+	let right = crate::tag::untag_arg(right);
+	if left.is_null()
+		|| right.is_null()
+		|| !crate::tag::is_heap(left)
+		|| !crate::tag::is_heap(right)
+		|| unsafe { (*right).ob_type } != stat_result_type().cast_const()
+	{
+		return crate::abi::runtime_global(intern("NotImplemented")).unwrap_or(std::ptr::null_mut());
+	}
+	let left = stat_comparison_values(unsafe { &*left.cast::<PyStatResult>() });
+	let right = stat_comparison_values(unsafe { &*right.cast::<PyStatResult>() });
+	let mut ordering = std::cmp::Ordering::Equal;
+	for (left, right) in left.iter().zip(right.iter()) {
+		match left.partial_cmp(right) {
+			Some(std::cmp::Ordering::Equal) => {},
+			Some(found) => {
+				ordering = found;
+				break;
+			},
+			None => {
+				let result = operation == crate::abstract_op::RICH_NE as libc::c_int;
+				return unsafe { crate::abi::pon_const_bool(i32::from(result)) };
+			},
+		}
+	}
+	let result = match operation as u8 {
+		crate::abstract_op::RICH_EQ => ordering.is_eq(),
+		crate::abstract_op::RICH_NE => ordering.is_ne(),
+		crate::abstract_op::RICH_LT => ordering.is_lt(),
+		crate::abstract_op::RICH_LE => !ordering.is_gt(),
+		crate::abstract_op::RICH_GT => ordering.is_gt(),
+		crate::abstract_op::RICH_GE => !ordering.is_lt(),
+		_ => return std::ptr::null_mut(),
+	};
+	unsafe { crate::abi::pon_const_bool(i32::from(result)) }
 }
 
 unsafe extern "C" fn stat_result_getattro(
@@ -753,6 +957,8 @@ unsafe extern "C" fn stat_result_getattro(
 		"st_nlink" => unsafe { crate::abi::pon_const_int((*stat).st_nlink) },
 		"st_uid" => unsafe { crate::abi::pon_const_int((*stat).st_uid) },
 		"st_gid" => unsafe { crate::abi::pon_const_int((*stat).st_gid) },
+		#[cfg(target_os = "macos")]
+		"st_flags" => unsafe { crate::abi::pon_const_int((*stat).st_flags) },
 		_ => unsafe { crate::abi::exc::pon_raise_attribute_error(object, intern(name_text)) },
 	}
 }
@@ -765,10 +971,16 @@ unsafe extern "C" fn os_stat(argv: *mut *mut PyObject, argc: usize) -> *mut PyOb
 	if !(1..=3).contains(&args.len()) {
 		return crate::abi::return_null_with_error("os.stat expected one argument");
 	}
+	if unsafe { crate::types::int::to_bigint_including_bool(args[0]) }.is_some() {
+		return unsafe { os_fstat(argv, 1) };
+	}
 	let path_text = match path_arg(args[0], "stat") {
 		Ok(path) => path,
 		Err(error) => return error,
 	};
+	if let Err(error) = c_path(&path_text) {
+		return error;
+	}
 	if let Err(error) = reject_dir_fd(args, 1, "stat") {
 		return error;
 	}
@@ -801,38 +1013,42 @@ fn stat_result_object(metadata: &std::fs::Metadata) -> *mut PyObject {
 fn stat_fields_from_metadata(metadata: &std::fs::Metadata) -> StatFields {
 	#[cfg(unix)]
 	{
+		#[cfg(target_os = "macos")]
+		use std::os::darwin::fs::MetadataExt as _;
 		use std::os::unix::fs::MetadataExt;
 		StatFields {
-			st_size:     stat_i64(metadata.len()),
-			st_atime:    stat_timestamp(metadata.atime(), metadata.atime_nsec()),
-			st_mtime:    stat_timestamp(metadata.mtime(), metadata.mtime_nsec()),
-			st_ctime:    stat_timestamp(metadata.ctime(), metadata.ctime_nsec()),
+			st_size: stat_i64(metadata.len()),
+			st_atime: stat_timestamp(metadata.atime(), metadata.atime_nsec()),
+			st_mtime: stat_timestamp(metadata.mtime(), metadata.mtime_nsec()),
+			st_ctime: stat_timestamp(metadata.ctime(), metadata.ctime_nsec()),
 			st_atime_ns: stat_timestamp_ns(metadata.atime(), metadata.atime_nsec()),
 			st_mtime_ns: stat_timestamp_ns(metadata.mtime(), metadata.mtime_nsec()),
 			st_ctime_ns: stat_timestamp_ns(metadata.ctime(), metadata.ctime_nsec()),
-			st_mode:     stat_i64(metadata.mode()),
-			st_ino:      stat_i64(metadata.ino()),
-			st_dev:      stat_i64(metadata.dev()),
-			st_nlink:    stat_i64(metadata.nlink()),
-			st_uid:      stat_i64(metadata.uid()),
-			st_gid:      stat_i64(metadata.gid()),
+			st_mode: stat_i64(metadata.mode()),
+			st_ino: stat_i64(metadata.ino()),
+			st_dev: stat_i64(metadata.dev()),
+			st_nlink: stat_i64(metadata.nlink()),
+			st_uid: stat_i64(metadata.uid()),
+			st_gid: stat_i64(metadata.gid()),
+			#[cfg(target_os = "macos")]
+			st_flags: stat_i64(metadata.st_flags()),
 		}
 	}
 	#[cfg(not(unix))]
 	{
 		StatFields {
-			st_size:     stat_i64(metadata.len()),
-			st_atime:    metadata
+			st_size: stat_i64(metadata.len()),
+			st_atime: metadata
 				.accessed()
 				.ok()
 				.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
 				.map_or(0.0, |duration| duration.as_secs_f64()),
-			st_mtime:    metadata
+			st_mtime: metadata
 				.modified()
 				.ok()
 				.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
 				.map_or(0.0, |duration| duration.as_secs_f64()),
-			st_ctime:    metadata
+			st_ctime: metadata
 				.created()
 				.ok()
 				.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
@@ -840,12 +1056,14 @@ fn stat_fields_from_metadata(metadata: &std::fs::Metadata) -> StatFields {
 			st_atime_ns: metadata.accessed().ok().map_or(0, system_time_ns),
 			st_mtime_ns: metadata.modified().ok().map_or(0, system_time_ns),
 			st_ctime_ns: metadata.created().ok().map_or(0, system_time_ns),
-			st_mode:     0,
-			st_ino:      0,
-			st_dev:      0,
-			st_nlink:    0,
-			st_uid:      0,
-			st_gid:      0,
+			st_mode: 0,
+			st_ino: 0,
+			st_dev: 0,
+			st_nlink: 0,
+			st_uid: 0,
+			st_gid: 0,
+			#[cfg(target_os = "macos")]
+			st_flags: 0,
 		}
 	}
 }
@@ -865,6 +1083,8 @@ struct StatFields {
 	st_nlink:    i64,
 	st_uid:      i64,
 	st_gid:      i64,
+	#[cfg(target_os = "macos")]
+	st_flags:    i64,
 }
 
 fn stat_i64<T>(value: T) -> i64
@@ -898,20 +1118,22 @@ fn system_time_ns(time: std::time::SystemTime) -> i64 {
 /// metadata path above and the raw `fstat(2)` path below.
 fn stat_result_from_fields(fields: StatFields) -> *mut PyObject {
 	Box::into_raw(Box::new(PyStatResult {
-		ob_base:     crate::object::PyObjectHeader::new(stat_result_type()),
-		st_size:     fields.st_size,
-		st_atime:    fields.st_atime,
-		st_mtime:    fields.st_mtime,
-		st_ctime:    fields.st_ctime,
+		ob_base: crate::object::PyObjectHeader::new(stat_result_type()),
+		st_size: fields.st_size,
+		st_atime: fields.st_atime,
+		st_mtime: fields.st_mtime,
+		st_ctime: fields.st_ctime,
 		st_atime_ns: fields.st_atime_ns,
 		st_mtime_ns: fields.st_mtime_ns,
 		st_ctime_ns: fields.st_ctime_ns,
-		st_mode:     fields.st_mode,
-		st_ino:      fields.st_ino,
-		st_dev:      fields.st_dev,
-		st_nlink:    fields.st_nlink,
-		st_uid:      fields.st_uid,
-		st_gid:      fields.st_gid,
+		st_mode: fields.st_mode,
+		st_ino: fields.st_ino,
+		st_dev: fields.st_dev,
+		st_nlink: fields.st_nlink,
+		st_uid: fields.st_uid,
+		st_gid: fields.st_gid,
+		#[cfg(target_os = "macos")]
+		st_flags: fields.st_flags,
 	}))
 	.cast::<PyObject>()
 }
@@ -937,19 +1159,21 @@ unsafe extern "C" fn os_fstat(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 	// SAFETY: fstat(2) success fills the whole struct.
 	let raw = unsafe { raw.assume_init() };
 	let fields = StatFields {
-		st_size:     stat_i64(raw.st_size),
-		st_atime:    stat_timestamp(raw.st_atime, raw.st_atime_nsec),
-		st_mtime:    stat_timestamp(raw.st_mtime, raw.st_mtime_nsec),
-		st_ctime:    stat_timestamp(raw.st_ctime, raw.st_ctime_nsec),
+		st_size: stat_i64(raw.st_size),
+		st_atime: stat_timestamp(raw.st_atime, raw.st_atime_nsec),
+		st_mtime: stat_timestamp(raw.st_mtime, raw.st_mtime_nsec),
+		st_ctime: stat_timestamp(raw.st_ctime, raw.st_ctime_nsec),
 		st_atime_ns: stat_timestamp_ns(raw.st_atime, raw.st_atime_nsec),
 		st_mtime_ns: stat_timestamp_ns(raw.st_mtime, raw.st_mtime_nsec),
 		st_ctime_ns: stat_timestamp_ns(raw.st_ctime, raw.st_ctime_nsec),
-		st_mode:     stat_i64(raw.st_mode),
-		st_ino:      stat_i64(raw.st_ino),
-		st_dev:      stat_i64(raw.st_dev),
-		st_nlink:    stat_i64(raw.st_nlink),
-		st_uid:      stat_i64(raw.st_uid),
-		st_gid:      stat_i64(raw.st_gid),
+		st_mode: stat_i64(raw.st_mode),
+		st_ino: stat_i64(raw.st_ino),
+		st_dev: stat_i64(raw.st_dev),
+		st_nlink: stat_i64(raw.st_nlink),
+		st_uid: stat_i64(raw.st_uid),
+		st_gid: stat_i64(raw.st_gid),
+		#[cfg(target_os = "macos")]
+		st_flags: stat_i64(raw.st_flags),
 	};
 	stat_result_from_fields(fields)
 }
@@ -964,9 +1188,21 @@ unsafe extern "C" fn os_chmod(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 	if !(2..=4).contains(&args.len()) {
 		return crate::abi::return_null_with_error("os.chmod expected two arguments (path, mode)");
 	}
-	let path = match path_arg(args[0], "chmod") {
-		Ok(path) => path,
-		Err(error) => return error,
+	let fd = if unsafe { crate::types::int::to_bigint_including_bool(args[0]) }.is_some() {
+		match int_arg(args[0], "chmod fd") {
+			Ok(fd) => Some(fd),
+			Err(error) => return error,
+		}
+	} else {
+		None
+	};
+	let path = if fd.is_none() {
+		match path_arg(args[0], "chmod") {
+			Ok(path) => Some(path),
+			Err(error) => return error,
+		}
+	} else {
+		None
 	};
 	let mode = match int_arg(args[1], "chmod mode") {
 		Ok(mode) => mode,
@@ -987,12 +1223,51 @@ unsafe extern "C" fn os_chmod(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 			Err(error) => return error,
 		};
 		if !follow {
-			return crate::abi::exc::raise_kind_error_text(
-				ExceptionKind::NotImplementedError,
-				"chmod: follow_symlinks unavailable on this platform",
-			);
+			let Some(path) = path.as_deref() else {
+				return crate::abi::exc::raise_kind_error_text(
+					ExceptionKind::ValueError,
+					"chmod: follow_symlinks cannot be used with a file descriptor",
+				);
+			};
+			if dir_fd.is_some() {
+				return crate::abi::exc::raise_kind_error_text(
+					ExceptionKind::NotImplementedError,
+					"chmod: dir_fd unavailable on this platform",
+				);
+			}
+			let c_path = match c_path(path) {
+				Ok(c_path) => c_path,
+				Err(error) => return error,
+			};
+			#[cfg(target_os = "macos")]
+			{
+				if unsafe { lchmod(c_path.as_ptr(), mode as libc::mode_t) } < 0 {
+					return raise_errno(last_errno(), Some(path));
+				}
+				return unsafe { crate::abi::pon_none() };
+			}
+			#[cfg(not(target_os = "macos"))]
+			{
+				return crate::abi::exc::raise_kind_error_text(
+					ExceptionKind::NotImplementedError,
+					"chmod: follow_symlinks unavailable on this platform",
+				);
+			}
 		}
 	}
+	if let Some(fd) = fd {
+		if dir_fd.is_some() {
+			return crate::abi::exc::raise_kind_error_text(
+				ExceptionKind::ValueError,
+				"chmod: cannot use dir_fd with a file descriptor",
+			);
+		}
+		if unsafe { libc::fchmod(fd as libc::c_int, mode as libc::mode_t) } < 0 {
+			return raise_errno(last_errno(), None);
+		}
+		return unsafe { crate::abi::pon_none() };
+	}
+	let path = path.expect("non-fd chmod path was validated above");
 	if let Some(fd) = dir_fd {
 		let c_path = match c_path(&path) {
 			Ok(c_path) => c_path,
@@ -1034,15 +1309,44 @@ unsafe extern "C" fn os_umask(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 	unsafe { crate::abi::pon_const_int(i64::from(previous)) }
 }
 
-/// `os.access(path, mode)` over `access(2)`: reports whether the process can
-/// access `path` under `mode` (an `F_OK`/`R_OK`/`W_OK`/`X_OK` combination).
-/// Never raises for an inaccessible path — a failing check returns `False`,
-/// matching CPython.
+/// `os.access(path, mode, *, dir_fd=None, effective_ids=False,
+/// follow_symlinks=True)`. The optional platform-specific variants are
+/// rejected rather than silently ignored.
 unsafe extern "C" fn os_access(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
 	// SAFETY: Live argument slots per the runtime calling convention.
 	let args = unsafe { call_args(argv, argc) };
-	if args.len() != 2 {
-		return crate::abi::return_null_with_error("os.access expected two arguments (path, mode)");
+	if args.len() != 5 {
+		return crate::abi::return_null_with_type_error("os.access expected path and mode");
+	}
+	if optional_arg(args, 2).is_some() {
+		return crate::abi::exc::raise_kind_error_text(
+			ExceptionKind::NotImplementedError,
+			"access: dir_fd unavailable on this platform",
+		);
+	}
+	if let Some(effective_ids) = optional_arg(args, 3) {
+		match truth_arg(effective_ids) {
+			Ok(false) => {},
+			Ok(true) => {
+				return crate::abi::exc::raise_kind_error_text(
+					ExceptionKind::NotImplementedError,
+					"access: effective_ids unavailable on this platform",
+				);
+			},
+			Err(error) => return error,
+		}
+	}
+	if let Some(follow_symlinks) = optional_arg(args, 4) {
+		match truth_arg(follow_symlinks) {
+			Ok(true) => {},
+			Ok(false) => {
+				return crate::abi::exc::raise_kind_error_text(
+					ExceptionKind::NotImplementedError,
+					"access: follow_symlinks unavailable on this platform",
+				);
+			},
+			Err(error) => return error,
+		}
 	}
 	let path = match path_arg(args[0], "access") {
 		Ok(path) => path,
@@ -2072,7 +2376,7 @@ pub(crate) fn gc_held_roots() -> Vec<*mut PyObject> {
 unsafe extern "C" fn os_register_at_fork(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
 	let args = unsafe { call_args(argv, argc) };
 	if args.len() != 3 {
-		return crate::abi::return_null_with_error(
+		return crate::abi::return_null_with_type_error(
 			"os.register_at_fork expected keyword-only before/after_in_child/after_in_parent",
 		);
 	}
@@ -2088,6 +2392,12 @@ unsafe extern "C" fn os_register_at_fork(argv: *mut *mut PyObject, argc: usize) 
 		Ok(callback) => callback,
 		Err(error) => return error,
 	};
+	if before.is_none() && after_in_child.is_none() && after_in_parent.is_none() {
+		return raise_type_error(
+			"os.register_at_fork() at least one of before, after_in_child and after_in_parent must \
+			 be callable",
+		);
+	}
 	let mut callbacks = AT_FORK_CALLBACKS
 		.lock()
 		.unwrap_or_else(|poison| poison.into_inner());
@@ -2103,11 +2413,39 @@ unsafe extern "C" fn os_register_at_fork(argv: *mut *mut PyObject, argc: usize) 
 	unsafe { crate::abi::pon_none() }
 }
 
+pub(crate) fn at_fork_default_marker() -> *mut PyObject {
+	static MARKER: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+		Box::into_raw(Box::new(crate::object::PyObjectHeader::new(runtime_object_type())))
+			.cast::<PyObject>() as usize
+	});
+	*MARKER as *mut PyObject
+}
+
+pub(crate) fn remove_internal_closed_stdin_marker() -> bool {
+	let marker = "PON_INTERNAL_CLOSED_STDIN";
+	let key_text = unsafe { pon_const_str(marker.as_ptr(), marker.len()) };
+	let key_bytes = unsafe { crate::abi::str_::pon_const_bytes(marker.as_ptr(), marker.len()) };
+	if key_text.is_null() || key_bytes.is_null() {
+		return false;
+	}
+	for (module, key) in [(intern("os"), key_text), (intern("posix"), key_bytes)] {
+		let Some(environ) = crate::import::module_attr(module, intern("environ")) else {
+			continue;
+		};
+		if raw_environ_unset(environ, key, false).is_err()
+			|| sync_environ_bindings_unset(key, environ).is_err()
+		{
+			return false;
+		}
+	}
+	true
+}
+
 fn at_fork_callback_arg(
 	value: *mut PyObject,
 	name: &str,
 ) -> Result<Option<*mut PyObject>, *mut PyObject> {
-	if is_none_value(value) {
+	if value == at_fork_default_marker() {
 		return Ok(None);
 	}
 	let callback = crate::tag::untag_arg(value);
@@ -3006,10 +3344,10 @@ unsafe extern "C" fn os_listdir(argv: *mut *mut PyObject, argc: usize) -> *mut P
 	if args.len() > 1 {
 		return crate::abi::return_null_with_error("os.listdir expected at most one argument");
 	}
-	let path = if args.first().copied().is_none_or(is_none_value) {
-		".".to_owned()
+	let (path, bytes_result) = if args.first().copied().is_none_or(is_none_value) {
+		(".".to_owned(), false)
 	} else {
-		match path_arg(args[0], "listdir") {
+		match path_arg_with_bytes(args[0], "listdir") {
 			Ok(path) => path,
 			Err(error) => return error,
 		}
@@ -3027,11 +3365,21 @@ unsafe extern "C" fn os_listdir(argv: *mut *mut PyObject, argc: usize) -> *mut P
 			Ok(entry) => entry,
 			Err(error) => return raise_errno(error.raw_os_error().unwrap_or(libc::EIO), Some(&path)),
 		};
-		let name = entry.file_name().to_string_lossy().into_owned();
-		if name == "." || name == ".." {
-			continue;
-		}
-		let object = unsafe { pon_const_str(name.as_ptr(), name.len()) };
+		let file_name = entry.file_name();
+		let object = if bytes_result {
+			use std::os::unix::ffi::OsStrExt;
+			let name = file_name.as_os_str().as_bytes();
+			if name == b"." || name == b".." {
+				continue;
+			}
+			unsafe { crate::abi::str_::pon_const_bytes(name.as_ptr(), name.len()) }
+		} else {
+			let name = file_name.to_string_lossy();
+			if name == "." || name == ".." {
+				continue;
+			}
+			unsafe { pon_const_str(name.as_ptr(), name.len()) }
+		};
 		if object.is_null() {
 			return std::ptr::null_mut();
 		}
@@ -3069,10 +3417,7 @@ const SYSCALL_FUNCTIONS: &[(&str, BuiltinFn, usize)] = &[
 	("WTERMSIG", os_wtermsig, 1),
 	("_exit", os_exit, 1),
 	("abort", os_abort, 0),
-	("access", os_access, 2),
 	("chdir", os_chdir, 1),
-	#[cfg(target_os = "macos")]
-	("chflags", os_chflags, 2),
 	("chown", os_chown, 3),
 	("chroot", os_chroot, 1),
 	("close", os_close, 1),
@@ -3119,7 +3464,6 @@ const SYSCALL_FUNCTIONS: &[(&str, BuiltinFn, usize)] = &[
 	#[cfg(target_os = "macos")]
 	("lchmod", os_lchmod, 2),
 	("lchown", os_lchown, 3),
-	("link", os_link, crate::native::builtins_mod::VARIADIC_ARITY),
 	("lseek", os_lseek, 3),
 	("execv", os_execv, 2),
 	("execve", os_execve, 3),
@@ -3134,8 +3478,6 @@ const SYSCALL_FUNCTIONS: &[(&str, BuiltinFn, usize)] = &[
 	("open", os_open, crate::native::builtins_mod::VARIADIC_ARITY),
 	("pipe", os_pipe, 0),
 	("posix_openpt", os_posix_openpt, 1),
-	("posix_spawn", os_posix_spawn, crate::native::builtins_mod::VARIADIC_ARITY),
-	("posix_spawnp", os_posix_spawnp, crate::native::builtins_mod::VARIADIC_ARITY),
 	("pread", os_pread, 3),
 	("putenv", os_putenv, 2),
 	("pwrite", os_pwrite, 3),
@@ -3168,7 +3510,6 @@ const SYSCALL_FUNCTIONS: &[(&str, BuiltinFn, usize)] = &[
 	("setsid", os_setsid, 0),
 	("setuid", os_setuid, 1),
 	("strerror", os_strerror, 1),
-	("symlink", os_symlink, crate::native::builtins_mod::VARIADIC_ARITY),
 	("sync", os_sync, 0),
 	("system", os_system, 1),
 	("tcgetpgrp", os_tcgetpgrp, 1),
@@ -3511,6 +3852,9 @@ unsafe extern "C" fn os_statvfs(argv: *mut *mut PyObject, argc: usize) -> *mut P
 	let args = unsafe { call_args(argv, argc) };
 	if args.len() != 1 {
 		return crate::abi::return_null_with_error("os.statvfs expected one argument");
+	}
+	if unsafe { crate::types::int::to_bigint_including_bool(args[0]) }.is_some() {
+		return unsafe { os_fstatvfs(argv, 1) };
 	}
 	let path = match path_arg(args[0], "statvfs") {
 		Ok(path) => path,
@@ -4144,8 +4488,9 @@ unsafe extern "C" fn os_posix_spawnp(argv: *mut *mut PyObject, argc: usize) -> *
 /// Spawn options carried by `os.posix_spawn`'s keyword-only parameters,
 /// decoded from the ten-slot layout the native keyword binder produces.
 struct SpawnOptions {
-	actions: super::posixsubprocess::FileActions,
-	attr:    super::posixsubprocess::SpawnAttr,
+	actions:     super::posixsubprocess::FileActions,
+	attr:        super::posixsubprocess::SpawnAttr,
+	close_stdin: bool,
 }
 
 impl SpawnOptions {
@@ -4161,12 +4506,11 @@ impl SpawnOptions {
 		let mut attr =
 			SpawnAttr::new().map_err(|errno| spawn_setup_error(errno, "posix_spawnattr_init"))?;
 		let mut flags: libc::c_int = 0;
+		let mut close_stdin = false;
 
 		if !is_none_value(options[0]) {
-			for (index, entry) in spawn_sequence(options[0], "file_actions")?
-				.iter()
-				.enumerate()
-			{
+			let entries = spawn_sequence(options[0], "file_actions")?;
+			for (index, entry) in entries.iter().enumerate() {
 				let fields = spawn_sequence(*entry, "file_actions entry")?;
 				let what = format!("file_actions[{index}]");
 				let tag = match fields.first() {
@@ -4178,6 +4522,9 @@ impl SpawnOptions {
 				let rc = match (tag, fields.len()) {
 					(0, 5) => {
 						let fd = spawn_fd(fields[1], &what)?;
+						if fd == 0 {
+							close_stdin = false;
+						}
 						let open_path = path_arg(fields[2], "posix_spawn")?;
 						let open_path = c_path(&open_path)?;
 						let oflags = int_arg(fields[3], &what)? as libc::c_int;
@@ -4196,12 +4543,16 @@ impl SpawnOptions {
 					},
 					(1, 2) => {
 						let fd = spawn_fd(fields[1], &what)?;
+						close_stdin = fd == 0;
 						// SAFETY: `actions` is initialized; libc validates `fd`.
 						unsafe { libc::posix_spawn_file_actions_addclose(actions.as_mut_ptr(), fd) }
 					},
 					(2, 3) => {
 						let fd = spawn_fd(fields[1], &what)?;
 						let new_fd = spawn_fd(fields[2], &what)?;
+						if new_fd == 0 {
+							close_stdin = false;
+						}
 						// SAFETY: `actions` is initialized; libc validates both descriptors.
 						unsafe {
 							libc::posix_spawn_file_actions_adddup2(actions.as_mut_ptr(), fd, new_fd)
@@ -4265,7 +4616,7 @@ impl SpawnOptions {
 				return Err(spawn_setup_error(rc, "posix_spawnattr_setflags"));
 			}
 		}
-		Ok(Self { actions, attr })
+		Ok(Self { actions, attr, close_stdin })
 	}
 }
 
@@ -4354,7 +4705,7 @@ unsafe fn posix_spawn_common(
 	};
 	// `env=None` inherits the live process environment (CPython 3.13+,
 	// gh-113119); subprocess's `_posix_spawn` fast path passes it through.
-	let env_data = if is_none_value(args[2]) {
+	let mut env_data = if is_none_value(args[2]) {
 		None
 	} else {
 		match env_cstrings(args[2]) {
@@ -4362,9 +4713,6 @@ unsafe fn posix_spawn_common(
 			Err(error) => return error,
 		}
 	};
-	let envp = env_data
-		.as_ref()
-		.map_or_else(super::posixsubprocess::inherited_envp, |(_, ptrs)| ptrs.as_ptr());
 	let _argv_keepalive = argv_store;
 	let options = if args.len() == 10 {
 		match SpawnOptions::parse(&args[3..]) {
@@ -4374,6 +4722,23 @@ unsafe fn posix_spawn_common(
 	} else {
 		None
 	};
+	if options.as_ref().is_some_and(|options| options.close_stdin) && is_pon_executable(&path) {
+		let mut strings = env_data
+			.take()
+			.map(|(strings, _)| strings)
+			.unwrap_or_else(inherited_env_cstrings);
+		strings.retain(|entry| !entry.to_bytes().starts_with(b"PON_INTERNAL_CLOSED_STDIN="));
+		strings.push(std::ffi::CString::new("PON_INTERNAL_CLOSED_STDIN=1").unwrap());
+		let mut ptrs = strings
+			.iter()
+			.map(|entry| entry.as_ptr() as *mut libc::c_char)
+			.collect::<Vec<_>>();
+		ptrs.push(std::ptr::null_mut());
+		env_data = Some((strings, ptrs));
+	}
+	let envp = env_data
+		.as_ref()
+		.map_or_else(super::posixsubprocess::inherited_envp, |(_, ptrs)| ptrs.as_ptr());
 	let (actions_ptr, attr_ptr) = options
 		.as_ref()
 		.map_or((std::ptr::null(), std::ptr::null()), |options| {
@@ -4489,6 +4854,34 @@ fn env_cstrings(
 		.collect::<Vec<_>>();
 	ptrs.push(std::ptr::null_mut());
 	Ok((strings, ptrs))
+}
+
+fn is_pon_executable(path: &str) -> bool {
+	let Ok(current) = std::env::current_exe().and_then(std::fs::canonicalize) else {
+		return false;
+	};
+	std::fs::canonicalize(path).is_ok_and(|target| target == current)
+}
+
+fn inherited_env_cstrings() -> Vec<std::ffi::CString> {
+	let mut strings = Vec::new();
+	let envp = super::posixsubprocess::inherited_envp();
+	if envp.is_null() {
+		return strings;
+	}
+	let mut index = 0usize;
+	loop {
+		let value = unsafe { *envp.add(index) };
+		if value.is_null() {
+			break;
+		}
+		let bytes = unsafe { std::ffi::CStr::from_ptr(value) }.to_bytes();
+		if let Ok(value) = std::ffi::CString::new(bytes) {
+			strings.push(value);
+		}
+		index += 1;
+	}
+	strings
 }
 
 /// `os.utime(path, times=None, *, ns=(), dir_fd=None, follow_symlinks=True)`
@@ -5218,8 +5611,11 @@ fn chflags_like(
 	call: unsafe extern "C" fn(*const libc::c_char, libc::c_uint) -> libc::c_int,
 ) -> *mut PyObject {
 	let args = unsafe { call_args(argv, argc) };
-	if args.len() != 2 {
-		return crate::abi::return_null_with_error(format!("os.{name} expected two arguments"));
+	let expected = if name == "chflags" { 3 } else { 2 };
+	if args.len() != expected {
+		return crate::abi::return_null_with_type_error(format!(
+			"os.{name} expected {expected} arguments"
+		));
 	}
 	let path = match path_arg(args[0], name) {
 		Ok(path) => path,
@@ -5229,11 +5625,24 @@ fn chflags_like(
 		Ok(value) => value,
 		Err(error) => return error,
 	};
+	let follow_symlinks = if name == "chflags" {
+		match truth_arg(args[2]) {
+			Ok(value) => value,
+			Err(error) => return error,
+		}
+	} else {
+		false
+	};
 	let c_path = match c_path(&path) {
 		Ok(path) => path,
 		Err(error) => return error,
 	};
-	if unsafe { call(c_path.as_ptr(), flags as libc::c_uint) } < 0 {
+	let result = if follow_symlinks {
+		unsafe { call(c_path.as_ptr(), flags as libc::c_uint) }
+	} else {
+		unsafe { lchflags(c_path.as_ptr(), flags as libc::c_uint) }
+	};
+	if result < 0 {
 		return raise_errno(last_errno(), Some(&path));
 	}
 	unsafe { crate::abi::pon_none() }
@@ -5338,24 +5747,32 @@ fn rename_like(argv: *mut *mut PyObject, argc: usize, name: &str) -> *mut PyObje
 		Err(error) => return error,
 	};
 	if unsafe { libc::rename(c_src.as_ptr(), c_dst.as_ptr()) } < 0 {
-		return raise_errno(last_errno(), Some(&src));
+		return raise_errno_two(last_errno(), &src, &dst);
 	}
 	unsafe { crate::abi::pon_none() }
 }
 
 unsafe extern "C" fn os_link(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
 	let args = unsafe { call_args(argv, argc) };
-	if args.len() < 2 || args.len() > 5 {
-		return crate::abi::return_null_with_error("os.link expected two paths");
+	if args.len() != 5 {
+		return crate::abi::return_null_with_type_error("os.link expected two paths");
 	}
-	for index in 2..args.len() {
-		if optional_arg(args, index).is_some() {
-			return crate::abi::exc::raise_kind_error_text(
-				ExceptionKind::NotImplementedError,
-				"os.link optional fd/follow_symlinks arguments are unavailable",
-			);
-		}
+	if optional_arg(args, 2).is_some() {
+		return crate::abi::exc::raise_kind_error_text(
+			ExceptionKind::NotImplementedError,
+			"os.link: src_dir_fd unavailable on this platform",
+		);
 	}
+	if optional_arg(args, 3).is_some() {
+		return crate::abi::exc::raise_kind_error_text(
+			ExceptionKind::NotImplementedError,
+			"os.link: dst_dir_fd unavailable on this platform",
+		);
+	}
+	let follow_symlinks = match truth_arg(args[4]) {
+		Ok(value) => value,
+		Err(error) => return error,
+	};
 	let src = match path_arg(args[0], "link") {
 		Ok(path) => path,
 		Err(error) => return error,
@@ -5372,8 +5789,15 @@ unsafe extern "C" fn os_link(argv: *mut *mut PyObject, argc: usize) -> *mut PyOb
 		Ok(path) => path,
 		Err(error) => return error,
 	};
-	if unsafe { libc::link(c_src.as_ptr(), c_dst.as_ptr()) } < 0 {
-		return raise_errno(last_errno(), Some(&src));
+	let flags = if follow_symlinks {
+		libc::AT_SYMLINK_FOLLOW
+	} else {
+		0
+	};
+	if unsafe { libc::linkat(libc::AT_FDCWD, c_src.as_ptr(), libc::AT_FDCWD, c_dst.as_ptr(), flags) }
+		< 0
+	{
+		return raise_errno_two(last_errno(), &src, &dst);
 	}
 	unsafe { crate::abi::pon_none() }
 }
@@ -5384,6 +5808,11 @@ unsafe extern "C" fn os_symlink(argv: *mut *mut PyObject, argc: usize) -> *mut P
 		return crate::abi::return_null_with_error("os.symlink expected source and destination");
 	}
 	if let Err(error) = reject_dir_fd(args, 3, "symlink") {
+		return error;
+	}
+	if let Some(target_is_directory) = optional_arg(args, 2)
+		&& let Err(error) = truth_arg(target_is_directory)
+	{
 		return error;
 	}
 	let src = match path_arg(args[0], "symlink") {
@@ -5602,16 +6031,16 @@ unsafe extern "C" fn os_pwrite(argv: *mut *mut PyObject, argc: usize) -> *mut Py
 }
 
 unsafe extern "C" fn os_major(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
-	let dev = match single_int_arg(argv, argc, "major") {
-		Ok(value) => value as u64,
+	let dev = match single_unsigned_arg(argv, argc, "major", u64::MAX) {
+		Ok(value) => value,
 		Err(error) => return error,
 	};
 	unsafe { crate::abi::pon_const_int(((dev >> 24) & 0xff) as i64) }
 }
 
 unsafe extern "C" fn os_minor(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
-	let dev = match single_int_arg(argv, argc, "minor") {
-		Ok(value) => value as u64,
+	let dev = match single_unsigned_arg(argv, argc, "minor", u64::MAX) {
+		Ok(value) => value,
 		Err(error) => return error,
 	};
 	unsafe { crate::abi::pon_const_int((dev & 0x00ff_ffff) as i64) }
@@ -5622,12 +6051,12 @@ unsafe extern "C" fn os_makedev(argv: *mut *mut PyObject, argc: usize) -> *mut P
 	if args.len() != 2 {
 		return crate::abi::return_null_with_error("os.makedev expected two arguments");
 	}
-	let major = match int_arg(args[0], "makedev major") {
-		Ok(value) => value as u64,
+	let major = match unsigned_int_arg(args[0], "makedev major", u32::MAX.into()) {
+		Ok(value) => value,
 		Err(error) => return error,
 	};
-	let minor = match int_arg(args[1], "makedev minor") {
-		Ok(value) => value as u64,
+	let minor = match unsigned_int_arg(args[1], "makedev minor", u32::MAX.into()) {
+		Ok(value) => value,
 		Err(error) => return error,
 	};
 	unsafe { crate::abi::pon_const_int((((major & 0xff) << 24) | (minor & 0x00ff_ffff)) as i64) }
@@ -5639,6 +6068,49 @@ fn single_int_arg(argv: *mut *mut PyObject, argc: usize, name: &str) -> Result<i
 		return Err(crate::abi::return_null_with_error(format!("os.{name} expected one argument")));
 	}
 	int_arg(args[0], name)
+}
+
+fn single_unsigned_arg(
+	argv: *mut *mut PyObject,
+	argc: usize,
+	name: &str,
+	maximum: u64,
+) -> Result<u64, *mut PyObject> {
+	let args = unsafe { call_args(argv, argc) };
+	if args.len() != 1 {
+		return Err(crate::abi::return_null_with_type_error(format!(
+			"os.{name} expected one argument"
+		)));
+	}
+	unsigned_int_arg(args[0], name, maximum)
+}
+
+fn unsigned_int_arg(object: *mut PyObject, name: &str, maximum: u64) -> Result<u64, *mut PyObject> {
+	let Some(value) = (unsafe { crate::types::int::to_bigint_including_bool(object) }) else {
+		return Err(crate::abi::exc::raise_kind_error_text(
+			ExceptionKind::TypeError,
+			&format!("{name} must be an integer"),
+		));
+	};
+	if value.sign() == num_bigint::Sign::Minus {
+		return Err(crate::abi::exc::raise_kind_error_text(
+			ExceptionKind::ValueError,
+			&format!("{name} must be non-negative"),
+		));
+	}
+	let Some(value) = value.to_u64() else {
+		return Err(crate::abi::exc::raise_kind_error_text(
+			ExceptionKind::OverflowError,
+			&format!("{name} is too large to convert"),
+		));
+	};
+	if value > maximum {
+		return Err(crate::abi::exc::raise_kind_error_text(
+			ExceptionKind::OverflowError,
+			&format!("{name} is too large to convert"),
+		));
+	}
+	Ok(value)
 }
 
 unsafe extern "C" fn os_sched_get_priority_max(
@@ -6421,15 +6893,20 @@ fn int_arg(object: *mut PyObject, what: &str) -> Result<i64, *mut PyObject> {
 	}
 }
 
-/// Path argument: str passes through, other objects defer to `__fspath__`
-/// (so `pathlib.Path` works).  Divergence: CPython also accepts `bytes`
-/// paths; pon's path surface is str-only and raises the fspath TypeError.
+/// Path argument: accepts str, bytes, and path-like objects returning either.
 fn path_arg(object: *mut PyObject, what: &str) -> Result<String, *mut PyObject> {
+	path_arg_with_bytes(object, what).map(|(path, _)| path)
+}
+
+fn path_arg_with_bytes(object: *mut PyObject, what: &str) -> Result<(String, bool), *mut PyObject> {
 	let raw = crate::tag::untag_arg(object);
-	if !raw.is_null() && !crate::tag::is_small_int(raw) {
+	if !raw.is_null() && !crate::tag::is_small_int(raw) && crate::tag::is_heap(raw) {
 		// SAFETY: Heap pointer with a live header after the tag checks.
 		if let Some(text) = unsafe { crate::types::type_::unicode_text(raw) } {
-			return Ok(text.to_owned());
+			return Ok((text.to_owned(), false));
+		}
+		if let Some(path) = bytes_path_to_string(raw)? {
+			return Ok((path, true));
 		}
 		// SAFETY: Live header per the checks above.
 		let ty = unsafe { (*raw).ob_type.cast_mut() };
@@ -6445,18 +6922,52 @@ fn path_arg(object: *mut PyObject, what: &str) -> Result<String, *mut PyObject> 
 				return Err(std::ptr::null_mut());
 			}
 			let result = crate::tag::untag_arg(result);
-			if !result.is_null() && !crate::tag::is_small_int(result) {
+			if !result.is_null() && !crate::tag::is_small_int(result) && crate::tag::is_heap(result) {
 				// SAFETY: Boxed pointer per the checks above.
 				if let Some(text) = unsafe { crate::types::type_::unicode_text(result) } {
-					return Ok(text.to_owned());
+					return Ok((text.to_owned(), false));
+				}
+				if let Some(path) = bytes_path_to_string(result)? {
+					return Ok((path, true));
 				}
 			}
 		}
 	}
+	let type_name = if raw.is_null() {
+		"NoneType"
+	} else if crate::tag::is_small_int(raw) {
+		"int"
+	} else {
+		unsafe { crate::types::dict::type_name(raw) }.unwrap_or("object")
+	};
 	Err(crate::abi::exc::raise_kind_error_text(
 		ExceptionKind::TypeError,
-		&format!("{what}: path should be a str or an os.PathLike object"),
+		&format!("{what}: path should be string, bytes, os.PathLike or integer, not {type_name}"),
 	))
+}
+
+fn bytes_path_to_string(object: *mut PyObject) -> Result<Option<String>, *mut PyObject> {
+	let raw = crate::tag::untag_arg(object);
+	if raw.is_null() || crate::tag::is_small_int(raw) || !crate::tag::is_heap(raw) {
+		return Ok(None);
+	}
+	let object = unsafe { crate::types::type_::payload_subclass_value(raw) }.unwrap_or(raw);
+	if !crate::tag::is_heap(object) {
+		return Ok(None);
+	}
+	let ty = unsafe { (*object).ob_type };
+	if !crate::types::bytes_::is_bytes_type(ty) {
+		return Ok(None);
+	}
+	let bytes = unsafe { (&*object.cast::<crate::types::bytes_::PyBytes>()).as_slice() };
+	std::str::from_utf8(bytes)
+		.map(|path| Some(path.to_owned()))
+		.map_err(|_| {
+			crate::abi::exc::raise_kind_error_text(
+				ExceptionKind::ValueError,
+				"embedded null byte or invalid UTF-8 path",
+			)
+		})
 }
 
 /// NUL-checked C path, matching CPython's embedded-NUL ValueError.
@@ -6491,6 +7002,36 @@ pub(crate) fn raise_errno(errno: i32, path: Option<&str>) -> *mut PyObject {
 	match alloc_errno_exception(errno, path) {
 		Ok(exception) => unsafe { crate::abi::exc::pon_raise(exception, std::ptr::null_mut()) },
 		Err(error) => error,
+	}
+}
+
+fn raise_errno_two(errno: i32, path: &str, path2: &str) -> *mut PyObject {
+	let (kind, class_name) = errno_exception(errno);
+	let detail = errno_detail(errno);
+	let errno_obj = unsafe { crate::abi::pon_const_int(i64::from(errno)) };
+	let detail_obj = unsafe { pon_const_str(detail.as_ptr(), detail.len()) };
+	let path_obj = unsafe { pon_const_str(path.as_ptr(), path.len()) };
+	let path2_obj = unsafe { pon_const_str(path2.as_ptr(), path2.len()) };
+	let none = unsafe { crate::abi::pon_none() };
+	if errno_obj.is_null()
+		|| detail_obj.is_null()
+		|| path_obj.is_null()
+		|| path2_obj.is_null()
+		|| none.is_null()
+	{
+		let message = errno_message(errno, &detail, Some(path));
+		return crate::abi::exc::raise_kind_error_text(kind, &message);
+	}
+	let Some(class) = crate::abi::runtime_global(intern(class_name)) else {
+		return crate::abi::exc::raise_kind_error_text(kind, &detail);
+	};
+	let args = [errno_obj, detail_obj, path_obj, none, path2_obj];
+	let exception =
+		crate::abi::exc::alloc_exception_instance(class.cast::<crate::object::PyType>(), &args);
+	if exception.is_null() {
+		std::ptr::null_mut()
+	} else {
+		unsafe { crate::abi::exc::pon_raise(exception, std::ptr::null_mut()) }
 	}
 }
 

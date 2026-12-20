@@ -1337,6 +1337,7 @@ unsafe extern "C" fn rlock_getattro(object: *mut PyObject, name: *mut PyObject) 
 		"acquire" | "__enter__" => rlock_acquire_entry,
 		"release" => rlock_release_entry,
 		"__exit__" => rlock_exit_entry,
+		"_at_fork_reinit" => rlock_at_fork_reinit_entry,
 		"_is_owned" => rlock_is_owned_entry,
 		"locked" => rlock_locked_entry,
 		// SAFETY: Raise helper with the interned attribute name (Condition's
@@ -1378,6 +1379,22 @@ unsafe extern "C" fn rlock_exit_entry(argv: *mut *mut PyObject, argc: usize) -> 
 		return ptr::null_mut();
 	}
 	unsafe { rlock_release_entry(argv, 1) }
+}
+
+/// Bound `RLock._at_fork_reinit()`: replace inherited synchronization state
+/// after `fork`, where a lock owner may no longer exist in the child process.
+unsafe extern "C" fn rlock_at_fork_reinit_entry(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	let Some(rlock) = rlock_receiver(argv, argc) else {
+		return ptr::null_mut();
+	};
+	if argc != 1 {
+		return crate::abi::return_null_with_type_error("_at_fork_reinit() takes no arguments");
+	}
+	unsafe { (*rlock).state = Box::new(RLockState::new()) };
+	unsafe { pon_none() }
 }
 
 /// `RLock._is_owned()`: whether the calling thread holds the lock

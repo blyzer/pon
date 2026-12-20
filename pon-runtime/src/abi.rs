@@ -5002,7 +5002,9 @@ unsafe fn call_code_pointer(
 		let Some(mut filled) =
 			function::fill_positional_defaults(function.cast::<PyObject>(), positional, arity)
 		else {
-			return return_null_with_error(format!("function expected {arity} arguments, got {argc}"));
+			return return_null_with_type_error(format!(
+				"function expected {arity} arguments, got {argc}"
+			));
 		};
 		if code.is_null() {
 			return return_null_with_error("function code pointer is null");

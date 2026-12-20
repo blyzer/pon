@@ -90,6 +90,18 @@ pub(crate) fn decimal_digit_value(ch: char) -> Option<u32> {
 	unicodedata::decimal_digit_value(ch)
 }
 
+pub(crate) fn at_fork_default_marker() -> *mut PyObject {
+	os::at_fork_default_marker()
+}
+
+pub(crate) fn raise_errno(errno: i32, path: Option<&str>) -> *mut PyObject {
+	os::raise_errno(errno, path)
+}
+
+pub fn remove_internal_closed_stdin_marker() -> bool {
+	os::remove_internal_closed_stdin_marker()
+}
+
 /// Sorted, insert-only lookup table of curated native modules: Python module
 /// name -> factory that allocates the module object and installs it into the
 /// import cache. Table order is irrelevant to behavior (names are unique);

@@ -873,7 +873,13 @@ fn function_attr_by_id(function: *mut PyObject, name_id: u32) -> Option<*mut PyO
 				return Some(ptr::null_mut());
 			}
 			pairs.push(key);
-			pairs.push(value as *mut PyObject);
+			let mut value = value as *mut PyObject;
+			if unsafe { (*function.cast::<PyFunction>()).name_interned } == intern("register_at_fork")
+				&& value == crate::native::at_fork_default_marker()
+			{
+				value = unsafe { crate::abi::pon_none() };
+			}
+			pairs.push(value);
 		}
 		return Some(unsafe { crate::abi::map::pon_build_map(pairs.as_mut_ptr(), pairs.len() / 2) });
 	}

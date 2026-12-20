@@ -24,6 +24,10 @@ use pon_runtime::{
 	intern, pon_const_str, pon_none, pon_runtime_init, pon_sys_set_argv,
 };
 
+unsafe extern "C" {
+	fn close(fd: std::ffi::c_int) -> std::ffi::c_int;
+}
+
 /// A `sys.exit(code)` request surfaced from a top-level run.  The CLI entry
 /// point (`main`) maps it to the process exit status; embedded callers such as
 /// the package manager's in-process build hooks (`crate::sdist`) treat it as an
@@ -170,7 +174,8 @@ fn run_file_inner_with_package(
 	argv: &[String],
 	main_package: Option<&str>,
 ) -> Result<()> {
-	let bytes = fs::read(path).with_context(|| format!("failed to read source `{}`", path.display()))?;
+	let bytes =
+		fs::read(path).with_context(|| format!("failed to read source `{}`", path.display()))?;
 	let source = decode_python_source(&bytes, &path.to_string_lossy())
 		.map_err(anyhow::Error::msg)
 		.with_context(|| format!("failed to decode source `{}`", path.display()))?;
@@ -204,6 +209,18 @@ pub(crate) fn boot_runtime(argv: &[String], stack_base_marker: *mut u8) -> Resul
 	let init_status = unsafe { pon_runtime_init() };
 	if init_status != 0 {
 		bail!("runtime initialization failed");
+	}
+	if env::var_os("PON_INTERNAL_CLOSED_STDIN").as_deref() == Some(std::ffi::OsStr::new("1")) {
+		// Rust's startup may reopen fd 0 as `/dev/null`. The runtime has already
+		// initialized its standard-stream wrappers, so restore the spawn contract
+		// before `.pth` processing or user code can inspect the descriptor.
+		unsafe {
+			env::remove_var("PON_INTERNAL_CLOSED_STDIN");
+			close(0);
+		}
+		if !pon_runtime::native::remove_internal_closed_stdin_marker() {
+			bail!("failed to remove internal stdin marker from os.environ");
+		}
 	}
 	pon_runtime::aot_entry::capture_stack_base(stack_base_marker);
 	let mut argv_cstrings = Vec::with_capacity(argv.len());

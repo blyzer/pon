@@ -4286,6 +4286,7 @@ unsafe extern "C" fn open_code_entry(argv: *mut *mut PyObject, argc: usize) -> *
 		Err(OpenError::Type(message)) => raise_type_error(&message),
 		Err(OpenError::Value(message)) => raise_value_error(&message),
 		Err(OpenError::Io(message)) => raise_io_error(&message),
+		Err(OpenError::Errno(errno, path)) => crate::native::raise_errno(errno, Some(&path)),
 		Err(OpenError::Pending) => ptr::null_mut(),
 	}
 }
@@ -4332,6 +4333,7 @@ pub(super) unsafe extern "C" fn builtin_open(
 		Err(OpenError::Type(message)) => raise_type_error(&message),
 		Err(OpenError::Value(message)) => raise_value_error(&message),
 		Err(OpenError::Io(message)) => raise_io_error(&message),
+		Err(OpenError::Errno(errno, path)) => crate::native::raise_errno(errno, Some(&path)),
 		Err(OpenError::Pending) => ptr::null_mut(),
 	}
 }
@@ -4707,15 +4709,8 @@ fn open_host_file(path: &str, mode: &OpenMode) -> Result<File, OpenError> {
 	if let Err(message) = guard.leave() {
 		return Err(OpenError::Io(format!("OSError: {message}")));
 	}
-	opened.map_err(|error| {
-		if error.kind() == std::io::ErrorKind::AlreadyExists {
-			OpenError::Io(format!("FileExistsError: [Errno 17] File exists: '{path}'"))
-		} else if error.kind() == std::io::ErrorKind::NotFound {
-			OpenError::Io(format!("FileNotFoundError: [Errno 2] No such file or directory: '{path}'"))
-		} else {
-			OpenError::Io(format!("OSError: {error}"))
-		}
-	})
+	opened
+		.map_err(|error| OpenError::Errno(error.raw_os_error().unwrap_or(libc::EIO), path.to_owned()))
 }
 
 fn alloc_file(
@@ -6140,6 +6135,7 @@ enum OpenError {
 	Type(String),
 	Value(String),
 	Io(String),
+	Errno(i32, String),
 	Pending,
 }
 
