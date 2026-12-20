@@ -14,9 +14,10 @@
 #     refuses to load this file.
 #   - `reason` must be one of the closed taxonomy below; anything else is a
 #     load error:
-#       c-abi-boundary          the test exercises the CPython C ABI itself
-#                               (ctypes FFI, Python/C API), which pon does
-#                               not present.
+#       c-abi-boundary          the test exercises CPython's C ABI itself
+#                               (ctypes FFI, _testcapi, or CPython-built
+#                               extension binaries); Pon's separate
+#                               source-rebuild C API is not that ABI.
 #       platform-inapplicable   the test targets a platform or build
 #                               configuration pon never ships.
 #       interpreter-internals   the test asserts CPython implementation
@@ -35,13 +36,13 @@
 [[exclude]]
 pattern     = "test_ctypes*"
 reason      = "c-abi-boundary"
-note        = "ctypes is a CPython C-ABI FFI surface; pon exposes no libffi-backed C ABI, so the whole package (test.test_ctypes.*) is out of product scope."
+note        = "ctypes is a CPython C-ABI FFI surface; Pon does not currently provide a libffi-backed ctypes foreign-call interface, and its separate extension C API is not equivalent, so test.test_ctypes.* is out of product scope."
 approved_by = "J0-pin"
 
 [[exclude]]
 pattern     = "test_capi*"
 reason      = "c-abi-boundary"
-note        = "test.test_capi.* validates the Python/C API of the CPython interpreter binary itself (_testcapi extension); pon does not implement the C API."
+note        = "test.test_capi.* validates CPython's interpreter C ABI through _testcapi; Pon has a separate source-rebuild C API with its own compiled-extension tests, but does not implement CPython's binary ABI."
 approved_by = "J0-pin"
 
 [[exclude]]
@@ -63,19 +64,19 @@ approved_by = "J0-pin"
 [[exclude]]
 pattern     = "test_importlib.extension*"
 reason      = "c-abi-boundary"
-note        = "test.test_importlib.extension.* exercises ExtensionFileLoader over real C extension .so files (_testsinglephase/_testmultiphase); pon has no C extension loading."
+note        = "test.test_importlib.extension.* exercises CPython ExtensionFileLoader and CPython-built _testsinglephase/_testmultiphase binaries; Pon loads extensions rebuilt against its own headers/bootstrap, not CPython's binary ABI."
 approved_by = "owner 2026-07-03"
 
 [[exclude]]
 pattern     = "test_xxlimited"
 reason      = "c-abi-boundary"
-note        = "imports the xxlimited/xxlimited_35 limited-API demo C extensions (test_xxlimited.py:5-6); pure Python/C API surface pon does not present."
+note        = "imports CPython-built xxlimited/xxlimited_35 limited-API extensions (test_xxlimited.py:5-6); Pon's source-rebuild C API is not CPython's Limited API or abi3 binary ABI."
 approved_by = "owner 2026-07-03"
 
 [[exclude]]
 pattern     = "test_stable_abi_ctypes"
 reason      = "c-abi-boundary"
-note        = "audits the exported symbol table of CPython's stable C ABI via ctypes and _testcapi.get_feature_macros (test_stable_abi_ctypes.py:9-12); pon ships no C ABI."
+note        = "audits CPython's stable C ABI symbol table via ctypes and _testcapi.get_feature_macros (test_stable_abi_ctypes.py:9-12); Pon has custom PyPonCapi tables but does not claim CPython's stable ABI symbol set."
 approved_by = "owner 2026-07-03"
 
 [[exclude]]

@@ -73,6 +73,18 @@ with the public version and layout façade in [`pon-abi/src/lib.rs`](pon-abi/src
 the C API family tables are the corresponding compatibility surface for native
 extensions.
 
+For the source-rebuild contract, object/type and GC ownership rules, current
+loader behavior, and the limits of CPython ABI compatibility, see the
+[native C-extension contract](docs/contracts/capi.md) and
+[compatibility design](docs/designs/native-extension-compatibility.md). The
+[X2 transfer assessment](docs/designs/x2-transfer-assessment.md) distinguishes
+reusable verification/optimization ideas from architecture that should not be
+ported. The [X2 documentation comparison](docs/designs/x2-documentation-comparison.md)
+records documentation practices adopted for Pon; the current
+[value-representation](docs/contracts/value-representation.md) and
+[JIT-tiering/OSR](docs/contracts/jit-tiering.md) contracts capture the
+implemented runtime boundaries.
+
 ## Workspace
 
 | Crate | Role |
@@ -96,7 +108,7 @@ The correctness contract is differential: a corpus module passes only if `pon` p
 | Suite | What it measures | Committed floor |
 | --- | --- | --- |
 | `cpython` | corpus modules, JIT, byte-exact vs CPython 3.14 | 244 modules ([`conformance-floor.json`](conformance-floor.json)) |
-| `cpython-aot-subset` | same corpus compiled AoT and executed as native binaries | 206 modules ([`aot-parity-floor.json`](aot-parity-floor.json)) |
+| `aot-parity` | same corpus compiled AoT and executed as native binaries | 233 modules ([`aot-parity-floor.json`](aot-parity-floor.json)) |
 | `cpython-full` | CPython's own test suite (`Lib/test`), run under pon | being brought up ([`conformance-full-floor.json`](conformance-full-floor.json)) |
 | `fuzz` | differential fuzzing vs CPython; must stay at zero divergences | — |
 | `ft-stress` | no-GIL/threading stress in the default runtime | — |
@@ -109,7 +121,7 @@ bash scripts/gate.sh full    # + cpython-full, bench, tier0-only diff, fuzz, pac
 
 # Individual meters
 cargo run -q -p pon-conformance -- --suite cpython --check-floor
-cargo run -q -p pon-conformance -- --mode aot --suite cpython-aot-subset --check-floor
+cargo run -q -p pon-conformance -- --mode aot --suite aot-parity --check-floor
 cargo run -q -p pon-conformance -- --suite cpython --modules <file.py>      # one module, differential
 cargo run -q -p pon-conformance -- --suite fuzz --seed 42 --count 200 --jobs 8
 ```
@@ -143,10 +155,17 @@ These pins are settled workspace-wide and enforced by `Cargo.lock` / `rust-toolc
 What is verified today (all behind ratcheted, CI-checked floors):
 
 - `pon run` and `pon build` work end to end; the quickstart above is a smoke-tested example.
-- 209 differential corpus modules byte-identical to CPython 3.14 under the JIT; 172 of them also pass compiled AoT.
+- 244 differential corpus modules byte-identical to CPython 3.14 under the JIT; 233 of them also pass compiled AoT.
 - The perf substrate is in place: background compilation, OSR, inline caches, type feedback.
 
 What is explicitly **not** done yet — this is the active roadmap, in order:
+
+For the scoped evaluation of X2 transfer ideas and other runtime technology
+candidates, see the [runtime-evolution project plan](docs/ways-of-work/plan/runtime-evolution/project-plan.md)
+and [research disposition](docs/designs/runtime-research-roadmap.md), including
+the [X2 roadmap assessment](docs/designs/x2-roadmap-assessment.md). These
+documents do not replace the priorities below or imply that candidate
+dependencies have been adopted.
 
 1. **CPython test suite** (`cpython-full`): the standing grind; failures are clustered and burned down per wave.
 2. **Stdlib build-out**: `_io`/`os`, `math`/`struct`/`random`, `collections`/`itertools`/`json`, `datetime`, `importlib` parity — each lands as a native module plus a differential corpus module.

@@ -16,6 +16,27 @@ based on a repository scan performed on 2026-12-02.
 - [C versus Rust](c-versus-rust.md) — why the project should keep Rust as the
   implementation language while exposing C-compatible boundaries where the
   declared intent needs interoperability.
+- [Native C-extension contract](../contracts/capi.md) — current Pon-header
+  source-rebuild contract, object/type translation, GC pinning, loader, and
+  explicit non-claims about CPython binary compatibility.
+- [Source-distribution build contract](../contracts/package-building.md) —
+  current PEP 517 sdist-to-wheel flow and the fixture-only Flit bridge.
+- [Extension compatibility design](../designs/native-extension-compatibility.md)
+  — proposed capability tiers, diagrams, package qualification, and build gates.
+- [Code-change audit](branch-change-audit.md) — implementation changes in this
+  branch versus `upstream/main`, with the documentation disposition for each.
+- [Historical code-change map](historical-change-map.md) — upstream-author and
+  branch code history grouped by architectural concern and linked to its
+  durable documentation.
+- [Compiler/runtime implementation map](../designs/compiler-runtime-implementation.md)
+  — current IR-to-native paths, implementation seams, and feature verification.
+- [Package-manager implementation map](../designs/package-manager.md) — current
+  resolution/build/install path and the boundary between wheel building and
+  runtime compatibility.
+- [X2 transfer assessment](../designs/x2-transfer-assessment.md) — which X2
+  verification and optimization ideas fit Pon's IR/runtime, and which do not.
+- [Architecture decisions](../adr/README.md) and [implementation plan](../ways-of-work/plan/native-extension-compatibility/project-plan.md)
+  — durable boundary decision and prioritized follow-on work.
 
 ## Scope and evidence
 
