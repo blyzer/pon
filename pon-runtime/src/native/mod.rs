@@ -86,6 +86,10 @@ pub(crate) mod weakref;
 mod zlib;
 mod zoneinfo;
 
+pub(crate) fn decimal_digit_value(ch: char) -> Option<u32> {
+	unicodedata::decimal_digit_value(ch)
+}
+
 /// Sorted, insert-only lookup table of curated native modules: Python module
 /// name -> factory that allocates the module object and installs it into the
 /// import cache. Table order is irrelevant to behavior (names are unique);

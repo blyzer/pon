@@ -172,6 +172,42 @@ pub fn from_i64(value: i64) -> *mut PyObject {
 	unsafe { abi::pon_const_int(value) }
 }
 
+pub(crate) fn bigint_to_decimal_string(value: &BigInt) -> Result<String, String> {
+	let limit = crate::native::sys::int_max_str_digits();
+	if limit != 0 && decimal_digits_definitely_exceed(value, limit) {
+		let message = format!(
+			"Exceeds the limit ({limit} digits) for integer string conversion; use \
+			 sys.set_int_max_str_digits() to increase the limit"
+		);
+		raise_value_error(&message);
+		return Err(message);
+	}
+	let text = value.to_str_radix(10);
+	let digits = text.strip_prefix('-').unwrap_or(&text).len();
+	if limit != 0 && digits > limit {
+		let message = format!(
+			"Exceeds the limit ({limit} digits) for integer string conversion; use \
+			 sys.set_int_max_str_digits() to increase the limit"
+		);
+		raise_value_error(&message);
+		return Err(message);
+	}
+	Ok(text)
+}
+
+fn decimal_digits_definitely_exceed(value: &BigInt, limit: usize) -> bool {
+	let bits = value.bits();
+	if bits == 0 {
+		return false;
+	}
+	// log10(2) is strictly greater than this fixed-point value. Since a
+	// `bits`-wide magnitude is at least 2**(bits - 1), crossing this bound
+	// proves that the decimal representation has more than `limit` digits.
+	let minimum_log10_2 = 301_029_995_663_981_195_u128;
+	let scale = 1_000_000_000_000_000_000_u128;
+	(bits.saturating_sub(1) as u128) * minimum_log10_2 >= (limit as u128) * scale
+}
+
 /// Boxes the value of a compiler-validated integer-literal token wider than
 /// `i64` (decimal or `0b`/`0o`/`0x` prefixed, `_` separators allowed).
 ///
@@ -256,10 +292,17 @@ pub fn bigint_from_f64_trunc(value: f64) -> Option<BigInt> {
 }
 
 unsafe fn construct_one(object: *mut PyObject) -> *mut PyObject {
+	let payload = unsafe { crate::types::type_::payload_subclass_value(object) };
+	if let Some(value) = payload
+		&& unsafe { to_bigint_including_bool(value) }.is_some()
+		&& let Some(result) = unsafe { int_conversion_method(object, "__int__") }
+	{
+		return result;
+	}
 	// `int`/`str`-subclass instances (IntEnum/StrEnum members, ...) convert
 	// through their embedded canonical payload (CPython `int(x)` reads the
 	// base value of an int subclass).
-	let object = unsafe { crate::types::type_::payload_subclass_value(object) }.unwrap_or(object);
+	let object = payload.unwrap_or(object);
 	if let Some(value) = unsafe { to_bigint_including_bool(object) } {
 		return from_bigint(value);
 	}
@@ -281,8 +324,8 @@ unsafe fn construct_one(object: *mut PyObject) -> *mut PyObject {
 			Err(message) => raise_value_error(&message),
 		};
 	}
-	if let Some(bytes) = unsafe { bytes_like_slice(object) } {
-		return match bytes_like_text(bytes, 10).and_then(|text| parse_int_text(text, 10)) {
+	if let Some(bytes) = bytes_like_payload(object) {
+		return match parse_int_bytes(&bytes, 10) {
 			Ok(value) => from_bigint(value),
 			Err(message) => raise_value_error(&message),
 		};
@@ -291,28 +334,9 @@ unsafe fn construct_one(object: *mut PyObject) -> *mut PyObject {
 	// nb_index legs): `ipaddress.py` module exec runs
 	// `packed = int(self.network_address)` over IPv4Address instances.
 	for dunder in ["__int__", "__index__"] {
-		// SAFETY: Generic attribute lookup tolerates any live object.
-		let method = unsafe { crate::abstract_op::get_attr(object, crate::intern::intern(dunder)) };
-		if method.is_null() {
-			if crate::thread_state::pon_err_occurred() {
-				crate::thread_state::pon_err_clear();
-			}
-			continue;
+		if let Some(result) = unsafe { int_conversion_method(object, dunder) } {
+			return result;
 		}
-		// SAFETY: Bound method invoked with zero arguments.
-		let result = unsafe { abi::pon_call(method, ptr::null_mut(), 0) };
-		if result.is_null() {
-			return ptr::null_mut(); // propagate the dunder's exception
-		}
-		let result = crate::tag::untag_arg(result);
-		// Int-subclass results (IntEnum members, ...) read their canonical
-		// payload exactly like the receiver pierce above.
-		let result = unsafe { crate::types::type_::payload_subclass_value(result) }.unwrap_or(result);
-		if let Some(value) = unsafe { to_bigint_including_bool(result) } {
-			return from_bigint(value);
-		}
-		let type_name = unsafe { crate::types::dict::type_name(result) }.unwrap_or("object");
-		return raise_type_error(&format!("{dunder} returned non-int (type {type_name})"));
 	}
 	let type_name = unsafe { crate::types::dict::type_name(object) }.unwrap_or("object");
 	raise_type_error(&format!(
@@ -323,12 +347,16 @@ unsafe fn construct_one(object: *mut PyObject) -> *mut PyObject {
 unsafe fn construct_with_base(object: *mut PyObject, base_object: *mut PyObject) -> *mut PyObject {
 	let unicode = unsafe { crate::types::type_::unicode_text(object) };
 	let bytes = if unicode.is_none() {
-		unsafe { bytes_like_slice(object) }
+		bytes_or_bytearray_payload(object)
 	} else {
 		None
 	};
 	if unicode.is_none() && bytes.is_none() {
 		return raise_type_error("int() can't convert non-string with explicit base");
+	}
+	let base_object = unsafe { crate::abi::number::pon_index(base_object) };
+	if base_object.is_null() {
+		return ptr::null_mut();
 	}
 	let Some(base) =
 		(unsafe { to_bigint_including_bool(base_object).and_then(|value| value.to_i32()) })
@@ -340,9 +368,11 @@ unsafe fn construct_with_base(object: *mut PyObject, base_object: *mut PyObject)
 	}
 	let text = match (unicode, bytes) {
 		(Some(text), _) => text,
-		(None, Some(bytes)) => match bytes_like_text(bytes, base) {
-			Ok(text) => text,
-			Err(message) => return raise_value_error(&message),
+		(None, Some(bytes)) => {
+			return match parse_int_bytes(&bytes, base) {
+				Ok(value) => from_bigint(value),
+				Err(message) => raise_value_error(&message),
+			};
 		},
 		(None, None) => unreachable!("guarded above"),
 	};
@@ -352,9 +382,30 @@ unsafe fn construct_with_base(object: *mut PyObject, base_object: *mut PyObject)
 	}
 }
 
-/// Borrows the payload of an exact bytes/bytearray object or bytes payload
-/// subclass.
-unsafe fn bytes_like_slice<'a>(object: *mut PyObject) -> Option<&'a [u8]> {
+fn bytes_like_payload(object: *mut PyObject) -> Option<Vec<u8>> {
+	if let Some(bytes) = bytes_or_bytearray_payload(object) {
+		return Some(bytes);
+	}
+	if object.is_null() {
+		return None;
+	}
+	let object = unsafe { crate::types::type_::payload_subclass_value(object) }.unwrap_or(object);
+	if !crate::tag::is_heap(object) {
+		return None;
+	}
+	if let Some(buffer) = unsafe { crate::native::array::buffer_view(object) } {
+		if buffer.len == 0 {
+			return Some(Vec::new());
+		}
+		if buffer.data.is_null() {
+			return None;
+		}
+		return Some(unsafe { core::slice::from_raw_parts(buffer.data, buffer.len) }.to_vec());
+	}
+	crate::abi::str_::expect_bytes_like(object).ok()
+}
+
+fn bytes_or_bytearray_payload(object: *mut PyObject) -> Option<Vec<u8>> {
 	if object.is_null() {
 		return None;
 	}
@@ -364,19 +415,75 @@ unsafe fn bytes_like_slice<'a>(object: *mut PyObject) -> Option<&'a [u8]> {
 	}
 	let ty = unsafe { (*object).ob_type };
 	if crate::types::bytes_::is_bytes_type(ty) {
-		return Some(unsafe { (*object.cast::<crate::types::bytes_::PyBytes>()).as_slice() });
+		return Some(
+			unsafe { (*object.cast::<crate::types::bytes_::PyBytes>()).as_slice() }.to_vec(),
+		);
 	}
 	if crate::types::bytearray_::is_bytearray_type(ty) {
-		return Some(unsafe { (*object.cast::<crate::types::bytearray_::PyByteArray>()).as_slice() });
+		return Some(
+			unsafe { (*object.cast::<crate::types::bytearray_::PyByteArray>()).as_slice() }.to_vec(),
+		);
 	}
 	None
 }
 
-/// Decodes an int literal payload from a bytes-like object, mirroring
-/// CPython's ASCII requirement for `int(b'...', base)`.
-fn bytes_like_text(bytes: &[u8], base: i32) -> Result<&str, String> {
-	core::str::from_utf8(bytes)
-		.map_err(|_| invalid_int_literal(&crate::types::bytes_::repr(bytes), base))
+fn parse_int_bytes(bytes: &[u8], base: i32) -> Result<BigInt, String> {
+	if !bytes.is_ascii() {
+		return Err(invalid_bytes_literal(bytes, base));
+	}
+	let text = core::str::from_utf8(bytes).expect("ASCII bytes are valid UTF-8");
+	parse_int_text(text, base).map_err(|message| {
+		if message == invalid_int_literal(text, base) {
+			invalid_bytes_literal(bytes, base)
+		} else {
+			message
+		}
+	})
+}
+
+fn invalid_bytes_literal(bytes: &[u8], base: i32) -> String {
+	format!("invalid literal for int() with base {base}: {}", crate::types::bytes_::repr(bytes))
+}
+
+unsafe fn int_conversion_method(object: *mut PyObject, dunder: &str) -> Option<*mut PyObject> {
+	let method = unsafe { crate::abstract_op::get_attr(object, crate::intern::intern(dunder)) };
+	if method.is_null() {
+		if crate::thread_state::pon_err_occurred() {
+			crate::thread_state::pon_err_clear();
+		}
+		return None;
+	}
+	let result = unsafe { abi::pon_call(method, ptr::null_mut(), 0) };
+	if result.is_null() {
+		return Some(ptr::null_mut());
+	}
+	let result = crate::tag::untag_arg(result);
+	if let Some(value) = unsafe { to_bigint_including_bool(result) } {
+		if unsafe { crate::types::bool_::to_bool(result) }.is_some()
+			|| !unsafe { is_exact_int(result) }
+		{
+			if !warn_non_exact_int_return(dunder, result) {
+				return Some(ptr::null_mut());
+			}
+		}
+		return Some(from_bigint(value));
+	}
+	let type_name = unsafe { crate::types::dict::type_name(result) }.unwrap_or("object");
+	Some(raise_type_error(&format!("{dunder} returned non-int (type {type_name})")))
+}
+
+fn warn_non_exact_int_return(dunder: &str, result: *mut PyObject) -> bool {
+	let type_name = unsafe { crate::types::dict::type_name(result) }.unwrap_or("object");
+	let message = std::ffi::CString::new(format!(
+		"{dunder} returned non-int (type {type_name}). The ability to return an instance of a \
+		 strict subclass of int as a result of {dunder} is deprecated, and may be removed in a \
+		 future version of Python."
+	))
+	.expect("type names and conversion method names cannot contain NUL");
+	let category =
+		crate::abi::exception_type_object(crate::types::exc::ExceptionKind::DeprecationWarning)
+			.cast::<PyObject>();
+	unsafe { crate::capi::warn_ex(category, &message, 1) >= 0 }
 }
 
 fn parse_int_text(text: &str, requested_base: i32) -> Result<BigInt, String> {
@@ -399,11 +506,35 @@ fn parse_int_text(text: &str, requested_base: i32) -> Result<BigInt, String> {
 	}
 
 	let (base, digits, prefixed) = detect_base(rest, requested_base)?;
+	if let Some(message) = input_digit_limit_error(digits, base) {
+		return Err(message);
+	}
 	let value = parse_digits(digits, base, prefixed).ok_or_else(invalid)?;
 	if requested_base == 0 && !prefixed && decimal_base_zero_is_invalid(digits, &value) {
 		return Err(invalid());
 	}
 	Ok(if negative { -value } else { value })
+}
+
+fn input_digit_limit_error(digits: &str, base: u32) -> Option<String> {
+	let limit = crate::native::sys::int_max_str_digits();
+	if limit == 0 || base.is_power_of_two() {
+		return None;
+	}
+	let mut count = 0;
+	for ch in digits.chars() {
+		if ch == '_' || !digit_value(ch).is_some_and(|digit| digit < base) {
+			continue;
+		}
+		count += 1;
+		if count > limit {
+			return Some(format!(
+				"Exceeds the limit ({limit} digits) for integer string conversion: value has {count} \
+				 digits; use sys.set_int_max_str_digits() to increase the limit"
+			));
+		}
+	}
+	None
 }
 
 fn detect_base(rest: &str, requested_base: i32) -> Result<(u32, &str, bool), String> {
@@ -465,12 +596,12 @@ fn digit_value(ch: char) -> Option<u32> {
 		'0'..='9' => Some(u32::from(ch as u8 - b'0')),
 		'a'..='z' => Some(u32::from(ch as u8 - b'a') + 10),
 		'A'..='Z' => Some(u32::from(ch as u8 - b'A') + 10),
-		_ => None,
+		_ => crate::native::decimal_digit_value(ch),
 	}
 }
 
 fn decimal_base_zero_is_invalid(digits: &str, value: &BigInt) -> bool {
-	digits.starts_with('0') && !value.is_zero()
+	digits.chars().next().and_then(digit_value) == Some(0) && !value.is_zero()
 }
 
 fn invalid_int_literal(text: &str, base: i32) -> String {
@@ -914,6 +1045,36 @@ pub fn from_bytes_function() -> *mut PyObject {
 		function as usize
 	});
 	*FUNCTION as *mut PyObject
+}
+
+/// Cached `bool.from_bytes` function object; it shares integer parsing but
+/// returns the canonical bool singleton, as the inherited classmethod would.
+#[must_use]
+pub fn bool_from_bytes_function() -> *mut PyObject {
+	static FUNCTION: LazyLock<usize> = LazyLock::new(|| {
+		let name = crate::intern::intern("from_bytes");
+		// SAFETY: Live builtin entry point with the runtime calling convention.
+		let function = unsafe {
+			abi::pon_make_function(
+				bool_from_bytes_entry as *const u8,
+				crate::builtins::variadic_arity(),
+				name,
+			)
+		};
+		function as usize
+	});
+	*FUNCTION as *mut PyObject
+}
+
+unsafe extern "C" fn bool_from_bytes_entry(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	let integer = unsafe { int_from_bytes_entry(argv, argc) };
+	if integer.is_null() {
+		return ptr::null_mut();
+	}
+	let Some(value) = (unsafe { to_bigint_including_bool(integer) }) else {
+		return raise_type_error("int.from_bytes returned a non-integer result");
+	};
+	crate::types::bool_::from_bool(!value.is_zero())
 }
 
 /// `int.from_bytes(bytes, byteorder='big', *, signed=False)`; keyword slots

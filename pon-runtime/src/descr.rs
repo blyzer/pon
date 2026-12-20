@@ -361,6 +361,9 @@ unsafe fn synthetic_type_attr(ty: *mut PyType, name_id: u32) -> *mut PyObject {
 	if type_name == "int" && name_id == intern::intern("from_bytes") {
 		return crate::types::int::from_bytes_function();
 	}
+	if type_name == "bool" && name_id == intern::intern("from_bytes") {
+		return crate::types::int::bool_from_bytes_function();
+	}
 	ptr::null_mut()
 }
 

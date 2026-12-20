@@ -32,6 +32,12 @@ use std::{
 
 pub(crate) use typeobj::is_capi_class;
 
+/// Delivers a warning through the same Python warning filters used by native
+/// extensions.
+pub(crate) unsafe fn warn_ex(category: *mut PyObject, message: &CStr, stack_level: isize) -> c_int {
+	unsafe { err::capi_err_warn_ex(category, message.as_ptr(), stack_level) }
+}
+
 use crate::{
 	abi,
 	intern::intern,

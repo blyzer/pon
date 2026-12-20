@@ -450,7 +450,7 @@ unsafe fn warn_as_error(category: *mut PyType, text: &str) -> c_int {
 	-1
 }
 
-unsafe extern "C" fn capi_err_warn_ex(
+pub(super) unsafe extern "C" fn capi_err_warn_ex(
 	category: *mut PyObject,
 	message: *const c_char,
 	stack_level: isize,

@@ -126,7 +126,10 @@ pub(crate) fn tuple_type() -> *mut PyType {
 /// `object` is not one (e.g. the native builtins_mod tuple representation,
 /// which shares the "tuple" type name but not the `PyTuple` layout).
 pub(crate) unsafe fn exact_tuple_slice<'a>(object: *mut PyObject) -> Option<&'a [*mut PyObject]> {
-	if object.is_null() || unsafe { (*object).ob_type } != tuple_type().cast_const() {
+	if object.is_null()
+		|| !crate::tag::is_heap(object)
+		|| unsafe { (*object).ob_type } != tuple_type().cast_const()
+	{
 		return None;
 	}
 	Some(unsafe { (*object.cast::<PyTuple>()).as_slice() })
@@ -136,7 +139,10 @@ pub(crate) unsafe fn exact_tuple_slice<'a>(object: *mut PyObject) -> Option<&'a 
 /// `object` is not one.  Fast consumers use this only when bypassing iteration
 /// cannot skip user-defined subclass hooks.
 pub(crate) unsafe fn exact_list_slice<'a>(object: *mut PyObject) -> Option<&'a [*mut PyObject]> {
-	if object.is_null() || unsafe { (*object).ob_type } != list_type().cast_const() {
+	if object.is_null()
+		|| !crate::tag::is_heap(object)
+		|| unsafe { (*object).ob_type } != list_type().cast_const()
+	{
 		return None;
 	}
 	Some(unsafe { (*object.cast::<PyList>()).as_slice() })
@@ -483,7 +489,11 @@ fn argv_as_slice<'a>(argv: *mut *mut PyObject, n: usize) -> Result<&'a [*mut PyO
 }
 
 fn is_list(object: *mut PyObject) -> bool {
-	unsafe { !object.is_null() && (*object).ob_type == list_type().cast_const() }
+	unsafe {
+		!object.is_null()
+			&& crate::tag::is_heap(object)
+			&& (*object).ob_type == list_type().cast_const()
+	}
 }
 
 /// Resolves the list cell block of either list layout: the exact seq-family
@@ -515,7 +525,11 @@ pub(crate) fn has_list_storage(object: *mut PyObject) -> bool {
 }
 
 fn is_tuple(object: *mut PyObject) -> bool {
-	unsafe { !object.is_null() && (*object).ob_type == tuple_type().cast_const() }
+	unsafe {
+		!object.is_null()
+			&& crate::tag::is_heap(object)
+			&& (*object).ob_type == tuple_type().cast_const()
+	}
 }
 
 /// Resolves the tuple cell block of either tuple layout: the exact
@@ -548,7 +562,11 @@ pub(crate) fn has_tuple_storage(object: *mut PyObject) -> bool {
 }
 
 fn is_range(object: *mut PyObject) -> bool {
-	unsafe { !object.is_null() && (*object).ob_type == range_type().cast_const() }
+	unsafe {
+		!object.is_null()
+			&& crate::tag::is_heap(object)
+			&& (*object).ob_type == range_type().cast_const()
+	}
 }
 
 /// `(len, start, step)` comparison key of an abi seq-family `PyRange`
@@ -575,16 +593,32 @@ unsafe extern "C" fn range_hash_slot(object: *mut PyObject) -> isize {
 }
 
 pub(crate) fn is_slice(object: *mut PyObject) -> bool {
-	unsafe { !object.is_null() && (*object).ob_type == slice_type().cast_const() }
+	unsafe {
+		!object.is_null()
+			&& crate::tag::is_heap(object)
+			&& (*object).ob_type == slice_type().cast_const()
+	}
 }
 
 fn is_seq_iter(object: *mut PyObject) -> bool {
-	unsafe { !object.is_null() && (*object).ob_type == seq_iter_type().cast_const() }
+	unsafe {
+		!object.is_null()
+			&& crate::tag::is_heap(object)
+			&& (*object).ob_type == seq_iter_type().cast_const()
+	}
 }
 
 fn object_type_name(object: *mut PyObject) -> String {
 	if object.is_null() {
 		return "NULL".to_owned();
+	}
+	if !crate::tag::is_heap(object) {
+		return if crate::tag::is_small_int(object) {
+			"int"
+		} else {
+			"object"
+		}
+		.to_owned();
 	}
 	unsafe {
 		let ty = (*object).ob_type;
@@ -832,6 +866,10 @@ fn object_len_raw(object: *mut PyObject, allow_mapping: bool) -> Result<usize, S
 	if object.is_null() {
 		return Err("sequence is NULL".to_owned());
 	}
+	if !crate::tag::is_heap(object) {
+		let kind = if allow_mapping { "object" } else { "sequence" };
+		return Err(format!("object of type {} is not a {kind}", object_type_name(object)));
+	}
 	unsafe {
 		if let Some(cells) = list_cells_ptr(object) {
 			return Ok((*cells).len);
@@ -936,6 +974,12 @@ fn sequence_item_raw(object: *mut PyObject, index: isize) -> Result<*mut PyObjec
 	}
 	if is_range(object) {
 		return range_item_object(object, index);
+	}
+	if !crate::tag::is_heap(object) {
+		return Err(format!(
+			"object of type {} does not support sequence indexing",
+			object_type_name(object)
+		));
 	}
 	unsafe {
 		let ty = (*object).ob_type;

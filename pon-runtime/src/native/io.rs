@@ -1945,21 +1945,8 @@ unsafe extern "C" fn stringio_next_method(argv: *mut *mut PyObject, argc: usize)
 /// classes to exist for subclassing/ABC registration, so unimplemented
 /// operations raise an honest `NotImplementedError` when actually called.
 const STREAM_METHOD_STUBS: &[&str] = &[
-	"read",
-	"read1",
-	"readinto",
-	"readline",
-	"write",
-	"seek",
-	"tell",
-	"truncate",
-	"detach",
-	"fileno",
-	"isatty",
-	"readable",
-	"writable",
-	"seekable",
-	"getvalue",
+	"read", "read1", "readinto", "readline", "write", "seek", "tell", "truncate", "detach",
+	"fileno", "isatty", "readable", "writable", "seekable", "getvalue",
 ];
 
 /// Reads the CPython-shaped `__IOBase_closed` instance marker; absent means
@@ -3499,9 +3486,10 @@ fn logical_line_end(mode: NewlineMode, text: &str, at_eof: bool) -> Option<usize
 			bytes.iter().position(|&byte| byte == b'\n').map(|i| i + 1)
 		},
 		NewlineMode::CarriageReturn => bytes.iter().position(|&byte| byte == b'\r').map(|i| i + 1),
-		NewlineMode::CarriageReturnLineFeed => {
-			bytes.windows(2).position(|pair| pair == b"\r\n").map(|i| i + 2)
-		},
+		NewlineMode::CarriageReturnLineFeed => bytes
+			.windows(2)
+			.position(|pair| pair == b"\r\n")
+			.map(|i| i + 2),
 		NewlineMode::UniversalPreserve => {
 			for (index, &byte) in bytes.iter().enumerate() {
 				if byte == b'\n' {
@@ -3509,7 +3497,11 @@ fn logical_line_end(mode: NewlineMode, text: &str, at_eof: bool) -> Option<usize
 				}
 				if byte == b'\r' {
 					if index + 1 < bytes.len() {
-						return Some(if bytes[index + 1] == b'\n' { index + 2 } else { index + 1 });
+						return Some(if bytes[index + 1] == b'\n' {
+							index + 2
+						} else {
+							index + 1
+						});
 					}
 					return at_eof.then_some(index + 1);
 				}
@@ -3544,7 +3536,6 @@ fn text_next_decoded_chunk(
 		Err(()) => Err(ptr::null_mut()),
 	}
 }
-
 
 unsafe extern "C" fn text_wrapper_read_method(
 	argv: *mut *mut PyObject,

@@ -6063,11 +6063,16 @@ unsafe extern "C" fn os_wcoredump(argv: *mut *mut PyObject, argc: usize) -> *mut
 }
 
 unsafe extern "C" fn os_sysconf(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
-	let name = match single_int_arg(argv, argc, "sysconf") {
+	let args = unsafe { call_args(argv, argc) };
+	if args.len() != 1 {
+		return crate::abi::return_null_with_error("os.sysconf expected one argument");
+	}
+	let name = match confname_arg(args[0], SYSCONF_NAMES) {
 		Ok(value) => value,
 		Err(error) => return error,
 	};
-	sysconf_result(unsafe { libc::sysconf(name as libc::c_int) })
+	clear_errno();
+	sysconf_result(unsafe { libc::sysconf(name) })
 }
 
 /// CPython's `conv_confname`: the integer itself, or a string key of the
@@ -6092,7 +6097,18 @@ fn confname_arg(
 				});
 		}
 	}
-	int_arg(object, "confstr").map(|value| value as libc::c_int)
+	let Some(value) = (unsafe { crate::types::int::to_bigint_including_bool(object) }) else {
+		return Err(crate::abi::exc::raise_kind_error_text(
+			ExceptionKind::TypeError,
+			"configuration names must be strings or integers",
+		));
+	};
+	value.to_i32().ok_or_else(|| {
+		crate::abi::exc::raise_kind_error_text(
+			ExceptionKind::OverflowError,
+			"Python int too large to convert to C int",
+		)
+	})
 }
 
 unsafe extern "C" fn os_confstr(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
@@ -6176,6 +6192,60 @@ fn sysconf_result(value: libc::c_long) -> *mut PyObject {
 		return raise_errno(current_errno(), None);
 	}
 	unsafe { crate::abi::pon_const_int(value as i64) }
+}
+
+#[cfg(test)]
+mod sysconf_tests {
+	use super::*;
+	use crate::thread_state::{pon_err_clear, test_state_lock};
+
+	fn call_sysconf(name: *mut PyObject) -> *mut PyObject {
+		let mut args = [name];
+		unsafe { os_sysconf(args.as_mut_ptr(), args.len()) }
+	}
+
+	fn integer_value(value: *mut PyObject) -> i64 {
+		unsafe { crate::types::int::to_bigint_including_bool(value) }
+			.and_then(|value| value.to_i64())
+			.expect("sysconf result should be an integer")
+	}
+
+	#[test]
+	fn sysconf_accepts_names_and_rejects_invalid_configuration_names() {
+		let _guard = test_state_lock();
+		assert_eq!(unsafe { crate::abi::pon_runtime_init() }, 0);
+		pon_err_clear();
+
+		let name = unsafe { pon_const_str(b"SC_IOV_MAX".as_ptr(), b"SC_IOV_MAX".len()) };
+		let named_result = call_sysconf(name);
+		assert!(!named_result.is_null());
+		let named_value = integer_value(named_result);
+		assert!(named_value > 0);
+
+		let numeric_name = SYSCONF_NAMES
+			.iter()
+			.find(|(name, _)| *name == "SC_IOV_MAX")
+			.map(|(_, value)| *value)
+			.expect("SC_IOV_MAX should be available");
+		let numeric_argument = unsafe { crate::abi::pon_const_int(i64::from(numeric_name)) };
+		let numeric_result = call_sysconf(numeric_argument);
+		assert!(!numeric_result.is_null());
+		assert_eq!(integer_value(numeric_result), named_value);
+
+		let unknown_name = unsafe { pon_const_str(b"SC_UNKNOWN".as_ptr(), b"SC_UNKNOWN".len()) };
+		assert!(call_sysconf(unknown_name).is_null());
+		assert!(crate::abi::exc::pending_exception_is("ValueError"));
+		pon_err_clear();
+
+		assert!(call_sysconf(unsafe { crate::abi::pon_none() }).is_null());
+		assert!(crate::abi::exc::pending_exception_is("TypeError"));
+		pon_err_clear();
+
+		let oversized_name = unsafe { crate::abi::pon_const_int(1_i64 << 40) };
+		assert!(call_sysconf(oversized_name).is_null());
+		assert!(crate::abi::exc::pending_exception_is("OverflowError"));
+		pon_err_clear();
+	}
 }
 
 #[cfg(not(target_os = "macos"))]
