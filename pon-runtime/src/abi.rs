@@ -7138,6 +7138,12 @@ fn current_global_module_context() -> Option<(u32, *mut PyObject)> {
 	current_defining_module_context().or_else(crate::import::active_module_context)
 }
 
+pub(crate) fn current_module_filename() -> Option<String> {
+	let (_, module) = current_global_module_context()?;
+	let filename = crate::import::module_object_attr(module, crate::intern::intern("__file__"))?;
+	unsafe { crate::types::type_::unicode_text(filename) }.map(str::to_owned)
+}
+
 fn module_context_registry_key(module_name: u32, module_object: *mut PyObject) -> u32 {
 	if module_object.is_null() {
 		module_name

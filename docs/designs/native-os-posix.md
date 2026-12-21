@@ -63,21 +63,16 @@ part of the evidence for a differential result; the metadata fix does not
 change the vendored test source or make Pon support a host operation.
 
 The source revision and executable version remain distinct. The vendored
-`REVISION` is `v3.14.0`; the shared conformance preflight now queries
-`sys.version_info[:3]` from `python3.14` and rejects any version other than
-`3.14.0` with an expected/actual diagnostic before a CPython-backed gate runs.
-Before that guard was added, this host resolved `python3.14` to 3.14.8 and
-`python3` to 3.15.0; the old 3.14.8 results are same-minor exploratory evidence,
-not exact evidence for the vendored 3.14.0 pin. If `python3.14` is absent, the
-pre-existing unsupported or built-in-golden behavior remains unchanged.
-
-The remaining environment action is to provision CPython 3.14.0 as
-`python3.14` in CI and in environments used to update floors. If patch-level
-flexibility is later intentional, first change the runner/report schema to
-record both the vendored source revision and actual runtime version, and define
-how floors are keyed. Do not relabel a patch-release result by changing only
-the floor tag. Keep the sysconfig priming step: it solves build-capability
-metadata selection, not version drift.
+`REVISION` is `v3.14.0`; the shared preflight queries the exact runtime version
+from `python3.14`, accepts stable `3.14.x` releases, and rejects other minor
+lines and pre-releases. Reports carry both `cpython_tag` (vendored source) and
+`cpython_version` (the executable actually run). Floor files additionally
+declare `cpython_runtime_line: "3.14"`, and floor checks require a matching
+vendored source tag and an actual version on that line. CI installs the current stable `3.14` release rather than
+hard-pinning patch `3.14.0`; a local 3.14.8 run is now valid evidence with its
+exact version visible, not evidence that the executable was 3.14.0. Keep the
+sysconfig priming step: it solves build-capability metadata selection, not
+version provenance.
 
 ## Qualification sequence
 

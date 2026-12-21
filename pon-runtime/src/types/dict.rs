@@ -755,7 +755,17 @@ unsafe fn object_equal_structural(
 			};
 			unsafe { slices_equal_structural(l, r) }
 		},
-		_ => Some(Ok(false)),
+		_ => {
+			let left_type = unsafe { (*left).ob_type };
+			let right_type = unsafe { (*right).ob_type };
+			if !left_type.is_null() && unsafe { (*left_type).tp_richcmp.is_some() }
+				|| !right_type.is_null() && unsafe { (*right_type).tp_richcmp.is_some() }
+			{
+				None
+			} else {
+				Some(Ok(false))
+			}
+		},
 	}
 }
 
@@ -1017,7 +1027,15 @@ fn hash_object_non_numeric(object: *mut PyObject) -> Result<isize, String> {
 			Some(hash) => hash,
 			None => object as usize as isize,
 		},
-		Some(_) => object as usize as isize,
+		Some(_) => {
+			let ty = unsafe { (*object).ob_type };
+			if !ty.is_null()
+				&& let Some(hash) = unsafe { (*ty).tp_hash }
+			{
+				return Ok(unsafe { hash(object) });
+			}
+			object as usize as isize
+		},
 		None => return Err("object has null type".to_owned()),
 	};
 	Ok(hash)

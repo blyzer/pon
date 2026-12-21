@@ -30,6 +30,9 @@ use std::{
 	sync::{LazyLock, Mutex, OnceLock},
 };
 
+pub(crate) use strings::{
+	intern_marshal_unicode, intern_python_unicode, is_interned_python_unicode,
+};
 pub(crate) use typeobj::is_capi_class;
 
 /// Delivers a warning through the same Python warning filters used by native

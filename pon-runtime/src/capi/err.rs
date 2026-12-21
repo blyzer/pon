@@ -465,7 +465,9 @@ pub(super) unsafe extern "C" fn capi_err_warn_ex(
 		return unsafe { warn_as_error(category, &text) };
 	}
 	let no_python_frame = abi::current_function_stack_depth() == 0;
-	let warn_name = if no_python_frame {
+	let source_filename = abi::current_module_filename();
+	let warn_explicit = no_python_frame || source_filename.is_some();
+	let warn_name = if warn_explicit {
 		"warn_explicit"
 	} else {
 		"warn"
@@ -480,7 +482,15 @@ pub(super) unsafe extern "C" fn capi_err_warn_ex(
 		return -1;
 	}
 	let category = category.cast::<PyObject>();
-	let result = if no_python_frame {
+	let result = if let Some(filename_text) = source_filename {
+		let filename = unsafe { abi::pon_const_str(filename_text.as_ptr(), filename_text.len()) };
+		let lineno = unsafe { abi::pon_const_int(i64::from(abi::current_line())) };
+		if filename.is_null() || lineno.is_null() {
+			return -1;
+		}
+		let mut argv = [message, category, filename, lineno];
+		unsafe { abi::pon_call(warn, argv.as_mut_ptr(), argv.len()) }
+	} else if no_python_frame {
 		// Direct C-extension calls from Rust tests have no Python frame for
 		// warnings.warn() to inspect. Match CPython's no-frame fallback by
 		// issuing the warning at an explicit synthetic <sys>:0 location.

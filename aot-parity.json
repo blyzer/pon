@@ -1,6 +1,7 @@
 {
   "suite": "aot-parity",
   "cpython_tag": "v3.14.0",
+  "cpython_version": "3.14.8",
   "results_file": "aot-parity.json",
   "summary": {
     "aot-pass": 233,
@@ -9,9 +10,9 @@
     "aot-error": 0
   },
   "refusal_buckets": [
-    { "message": "pon: failed to compute AoT reachability: `eval` reached statically at /work/pon/pon-conformance/corpus/cpython/dynexec.py:1:7 is unsupported in AoT builds; rebuild with --allow-dynamic to embed dynamic-code support", "count": 1, "modules": ["pon-conformance/corpus/cpython/dynexec.py"] },
-    { "message": "pon: failed to compute AoT reachability: `eval` reached statically at /work/pon/pon-conformance/corpus/cpython/kwargs_recordless.py:36:5 is unsupported in AoT builds; rebuild with --allow-dynamic to embed dynamic-code support", "count": 1, "modules": ["pon-conformance/corpus/cpython/kwargs_recordless.py"] },
-    { "message": "pon: failed to compute AoT reachability: `exec` reached statically at /work/pon/pon-conformance/corpus/cpython/exec_into_module_dict.py:10:1 is unsupported in AoT builds; rebuild with --allow-dynamic to embed dynamic-code support", "count": 1, "modules": ["pon-conformance/corpus/cpython/exec_into_module_dict.py"] }
+    { "message": "pon: failed to compute AoT reachability: `eval` reached statically at /Users/enverfrancisco/repositories/pon/pon-conformance/corpus/cpython/dynexec.py:1:7 is unsupported in AoT builds; rebuild with --allow-dynamic to embed dynamic-code support", "count": 1, "modules": ["pon-conformance/corpus/cpython/dynexec.py"] },
+    { "message": "pon: failed to compute AoT reachability: `eval` reached statically at /Users/enverfrancisco/repositories/pon/pon-conformance/corpus/cpython/kwargs_recordless.py:36:5 is unsupported in AoT builds; rebuild with --allow-dynamic to embed dynamic-code support", "count": 1, "modules": ["pon-conformance/corpus/cpython/kwargs_recordless.py"] },
+    { "message": "pon: failed to compute AoT reachability: `exec` reached statically at /Users/enverfrancisco/repositories/pon/pon-conformance/corpus/cpython/exec_into_module_dict.py:10:1 is unsupported in AoT builds; rebuild with --allow-dynamic to embed dynamic-code support", "count": 1, "modules": ["pon-conformance/corpus/cpython/exec_into_module_dict.py"] }
   ],
   "records": [
     { "module": "pon-conformance/corpus/cpython/classes_inheritance_super.py", "status": "aot-pass" },
@@ -77,7 +78,7 @@
     { "module": "pon-conformance/corpus/cpython/set_variadic_methods.py", "status": "aot-pass" },
     { "module": "pon-conformance/corpus/cpython/repr_cycles_recursion.py", "status": "aot-pass" },
     { "module": "pon-conformance/corpus/cpython/operator_native_module.py", "status": "aot-pass" },
-    { "module": "pon-conformance/corpus/cpython/exec_into_module_dict.py", "status": "aot-refused", "detail": "pon: failed to compute AoT reachability: `exec` reached statically at /work/pon/pon-conformance/corpus/cpython/exec_into_module_dict.py:10:1 is unsupported in AoT builds; rebuild with --allow-dynamic to embed dynamic-code support" },
+    { "module": "pon-conformance/corpus/cpython/exec_into_module_dict.py", "status": "aot-refused", "detail": "pon: failed to compute AoT reachability: `exec` reached statically at /Users/enverfrancisco/repositories/pon/pon-conformance/corpus/cpython/exec_into_module_dict.py:10:1 is unsupported in AoT builds; rebuild with --allow-dynamic to embed dynamic-code support" },
     { "module": "pon-conformance/corpus/cpython/builtin_dunder_buffer_io.py", "status": "aot-pass" },
     { "module": "pon-conformance/corpus/cpython/object_augassign_custom_methods.py", "status": "aot-pass" },
     { "module": "pon-conformance/corpus/cpython/object_callable_special_lookup.py", "status": "aot-pass" },
@@ -105,7 +106,7 @@
     { "module": "pon-conformance/corpus/cpython/str_methods_full.py", "status": "aot-pass" },
     { "module": "pon-conformance/corpus/cpython/bytes_full.py", "status": "aot-pass" },
     { "module": "pon-conformance/corpus/cpython/memoryview_basic.py", "status": "aot-pass" },
-    { "module": "pon-conformance/corpus/cpython/dynexec.py", "status": "aot-refused", "detail": "pon: failed to compute AoT reachability: `eval` reached statically at /work/pon/pon-conformance/corpus/cpython/dynexec.py:1:7 is unsupported in AoT builds; rebuild with --allow-dynamic to embed dynamic-code support" },
+    { "module": "pon-conformance/corpus/cpython/dynexec.py", "status": "aot-refused", "detail": "pon: failed to compute AoT reachability: `eval` reached statically at /Users/enverfrancisco/repositories/pon/pon-conformance/corpus/cpython/dynexec.py:1:7 is unsupported in AoT builds; rebuild with --allow-dynamic to embed dynamic-code support" },
     { "module": "pon-conformance/corpus/cpython/globals_locals.py", "status": "aot-pass" },
     { "module": "pon-conformance/corpus/cpython/del_stmt.py", "status": "aot-pass" },
     { "module": "pon-conformance/corpus/cpython/descriptors2.py", "status": "aot-pass" },
@@ -172,7 +173,7 @@
     { "module": "pon-conformance/corpus/cpython/ast_surface.py", "status": "aot-pass" },
     { "module": "pon-conformance/corpus/cpython/small_surfaces.py", "status": "aot-pass" },
     { "module": "pon-conformance/corpus/cpython/type_annotations_descr.py", "status": "aot-pass" },
-    { "module": "pon-conformance/corpus/cpython/kwargs_recordless.py", "status": "aot-refused", "detail": "pon: failed to compute AoT reachability: `eval` reached statically at /work/pon/pon-conformance/corpus/cpython/kwargs_recordless.py:36:5 is unsupported in AoT builds; rebuild with --allow-dynamic to embed dynamic-code support" },
+    { "module": "pon-conformance/corpus/cpython/kwargs_recordless.py", "status": "aot-refused", "detail": "pon: failed to compute AoT reachability: `eval` reached statically at /Users/enverfrancisco/repositories/pon/pon-conformance/corpus/cpython/kwargs_recordless.py:36:5 is unsupported in AoT builds; rebuild with --allow-dynamic to embed dynamic-code support" },
     { "module": "pon-conformance/corpus/cpython/os_functions.py", "status": "aot-pass" },
     { "module": "corpus/module_dir.py", "status": "aot-pass" },
     { "module": "pon-conformance/corpus/cpython/binascii_basic.py", "status": "aot-pass" },

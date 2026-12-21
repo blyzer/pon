@@ -1699,12 +1699,7 @@ pub(super) unsafe extern "C" fn sys_exit(argv: *mut *mut PyObject, argc: usize) 
 	crate::abi::exc::raise_system_exit(code)
 }
 
-/// `sys.intern(string)`.
-///
-/// pon has no canonical-identity string table, so the argument itself is
-/// returned after the CPython str type check: `intern` only promises an
-/// equal string usable as a dict key, and the embedded stdlib (`collections`
-/// namedtuple) never relies on cross-call identity folding.
+/// `sys.intern(string)`: return the process-canonical string object.
 unsafe extern "C" fn sys_intern(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
 	if argc != 1 {
 		return return_null_with_error(format!("intern() takes exactly 1 argument ({argc} given)"));
@@ -1721,7 +1716,7 @@ unsafe extern "C" fn sys_intern(argv: *mut *mut PyObject, argc: usize) -> *mut P
 	if unsafe { !crate::types::int::type_name_is(value, "str") } {
 		return return_null_with_error("intern() argument must be str");
 	}
-	value
+	crate::capi::intern_python_unicode(value)
 }
 
 /// `sys.getfilesystemencoding()`: `'utf-8'`.
@@ -2431,7 +2426,13 @@ unsafe extern "C" fn sys_is_interned(argv: *mut *mut PyObject, argc: usize) -> *
 	{
 		return raise_type_error("_is_interned() argument must be str");
 	}
-	unsafe { pon_const_bool(0) }
+	unsafe {
+		pon_const_bool(if crate::capi::is_interned_python_unicode(raw) {
+			1
+		} else {
+			0
+		})
+	}
 }
 
 unsafe extern "C" fn sys_is_immortal(_argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {

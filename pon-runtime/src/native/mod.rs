@@ -40,6 +40,7 @@ pub(crate) mod imp;
 pub(crate) mod io;
 pub(crate) mod itertools;
 mod lsprof;
+mod marshal;
 pub(crate) mod math;
 mod mmap;
 mod multibyte_codecs;
@@ -184,7 +185,7 @@ pub(crate) static NATIVE_MODULES: &[(&str, fn() -> Result<*mut PyObject, String>
 	("gc", gc::make_module),
 	("grp", grp::make_module),
 	("itertools", itertools::make_module),
-	("marshal", imp::make_marshal_module),
+	("marshal", marshal::make_module),
 	("math", math::make_module),
 	("mmap", mmap::make_module),
 	("os", os::make_module),

@@ -39,6 +39,22 @@ const MAX_DETAIL_BYTES: usize = 2000;
 /// unit's dotted name; the same bytes run on both sides.
 const DRIVER_TEMPLATE: &str = r#"# pon-conformance cpython-full driver (generated; do not edit).
 import sys
+
+# The oracle runs against its installed interpreter, but the vendored Lib is
+# first on PYTHONPATH. Prime that interpreter's build-time config before
+# re-importing the vendored sysconfig implementation, so its HAVE_* values
+# describe the running CPython binary rather than the vendored build host.
+if sys.implementation.name == "cpython":
+    import os
+
+    _vendor_lib = os.environ["PYTHONPATH"].split(os.pathsep)[-1]
+    if _vendor_lib in sys.path:
+        sys.path.remove(_vendor_lib)
+        import sysconfig as _runtime_sysconfig
+        _runtime_sysconfig.get_config_vars()
+        sys.modules.pop("sysconfig", None)
+        sys.path.insert(0, _vendor_lib)
+
 import unittest
 
 MODULE = "@MODULE@"
@@ -163,7 +179,8 @@ pub fn run_full_suite(root: &Path, opts: &FullSuiteOptions) -> Result<Scoreboard
 		selected = shard_units(selected, index, count);
 	}
 
-	let python_available = suite::python314_available();
+	let cpython_version = suite::python314_version()?;
+	let python_available = cpython_version.is_some();
 	let needs_pon = python_available
 		&& selected
 			.iter()
@@ -213,6 +230,7 @@ pub fn run_full_suite(root: &Path, opts: &FullSuiteOptions) -> Result<Scoreboard
 	let _ = fs::remove_dir_all(&ctx.scratch_base);
 
 	let mut scoreboard = Scoreboard::new("cpython-full", Some(suite::cpython_revision(root)));
+	scoreboard.cpython_version = cpython_version;
 	for (unit, slot) in selected.iter().zip(slots) {
 		let outcome = slot
 			.into_inner()

@@ -1,6 +1,6 @@
 //! Slice object implementation.
 
-use core::{mem::offset_of, ptr};
+use core::{ffi::c_int, mem::offset_of, ptr};
 
 use num_traits::ToPrimitive;
 
@@ -41,6 +41,47 @@ pub struct SliceIndices {
 /// type.
 pub fn install_slice_slots(ty: &mut PyType) {
 	ty.tp_getattro = Some(slice_getattro);
+	ty.tp_richcmp = Some(slice_richcmp);
+}
+
+unsafe extern "C" fn slice_richcmp(
+	left: *mut PyObject,
+	right: *mut PyObject,
+	op: c_int,
+) -> *mut PyObject {
+	let left_type = unsafe { (*left).ob_type };
+	let left = unsafe { &*left.cast::<PySlice>() };
+	let is_slice = unsafe { is_exact_type(right, left_type) };
+	let equal = if is_slice {
+		let right = unsafe { &*right.cast::<PySlice>() };
+		let mut equal = true;
+		for (left, right) in
+			[left.start, left.stop, left.step]
+				.into_iter()
+				.zip([right.start, right.stop, right.step])
+		{
+			if left == right {
+				continue;
+			}
+			let result =
+				unsafe { crate::abstract_op::rich_compare(crate::abstract_op::RICH_EQ, left, right) };
+			if result.is_null() {
+				return ptr::null_mut();
+			}
+			if !unsafe { crate::types::bool_::to_bool(result) }.unwrap_or(false) {
+				equal = false;
+				break;
+			}
+		}
+		equal
+	} else {
+		false
+	};
+	match op {
+		2 => crate::types::bool_::from_bool(equal),
+		3 => crate::types::bool_::from_bool(!equal),
+		_ => ptr::null_mut(),
+	}
 }
 
 unsafe extern "C" fn slice_getattro(object: *mut PyObject, name: *mut PyObject) -> *mut PyObject {

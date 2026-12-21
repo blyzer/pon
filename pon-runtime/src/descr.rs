@@ -894,6 +894,11 @@ unsafe fn instance_dict(object: *mut PyObject) -> *mut PyClassDict {
 		let ty = object.cast::<PyType>();
 		return unsafe { (*ty).tp_dict.cast::<PyClassDict>() };
 	}
+	if crate::native::io::is_bytesio_instance(object) {
+		// Native BytesIO payloads are not generic heap-instance allocations;
+		// their class may still have the heap-instance type id and a dict offset.
+		return ptr::null_mut();
+	}
 	// SAFETY: non-type heap objects carry a readable header.
 	let ty = unsafe { (*object).ob_type };
 	if !has_heap_instance_prefix(ty) || unsafe { (*ty).tp_dictoffset } == 0 {

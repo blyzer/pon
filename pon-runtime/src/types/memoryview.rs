@@ -11,7 +11,7 @@
 //! pretending it is an integer format.
 
 use std::{
-	ffi::c_void,
+	ffi::{c_int, c_void},
 	ptr,
 	sync::LazyLock,
 };
@@ -32,27 +32,27 @@ pub const RELEASED_ERROR: &str = "operation forbidden on released memoryview obj
 #[derive(Debug)]
 pub struct PyMemoryView {
 	/// Common object header; this field must remain first.
-	pub ob_base:  PyObjectHeader,
+	pub ob_base:         PyObjectHeader,
 	/// Borrowed exporter object, kept so repr/tracing seams can retain identity
 	/// later.
-	pub base:     *mut PyObject,
+	pub base:            *mut PyObject,
 	/// Raw byte pointer for the first visible element.
-	pub data:     *mut u8,
+	pub data:            *mut u8,
 	/// Visible byte length.
-	pub len:      usize,
+	pub len:             usize,
 	/// Whether writes through this view are forbidden.
-	pub readonly: bool,
+	pub readonly:        bool,
 	/// Element format code (`B` for byte views, numeric/native PEP-3118 codes
 	/// for array views).  Only codes accepted by [`item_width`] are stored.
-	pub format:   u8,
+	pub format:          u8,
 	/// Optional owned `Py_buffer` copy for foreign exporters.  It is opaque to
 	/// this module; the C-API layer supplies the matching release callback.
-	pub foreign_buffer: *mut c_void,
+	pub foreign_buffer:  *mut c_void,
 	/// Releases `foreign_buffer` exactly once when `release()` is called.
 	pub foreign_release: Option<unsafe extern "C" fn(*mut PyObject, *mut c_void)>,
 	/// Whether `release()` (or `__exit__`) ran; every subsequent buffer
 	/// operation raises `ValueError` with [`RELEASED_ERROR`].
-	pub released: bool,
+	pub released:        bool,
 }
 
 impl PyMemoryView {
@@ -94,9 +94,56 @@ impl PyMemoryView {
 }
 
 static MEMORYVIEW_TYPE: LazyLock<usize> = LazyLock::new(|| {
-	let ty = Box::new(PyType::new(ptr::null(), "memoryview", core::mem::size_of::<PyMemoryView>()));
+	let mut ty = PyType::new(ptr::null(), "memoryview", core::mem::size_of::<PyMemoryView>());
+	ty.tp_richcmp = Some(memoryview_richcmp);
+	let ty = Box::new(ty);
 	Box::into_raw(ty) as usize
 });
+
+unsafe extern "C" fn memoryview_richcmp(
+	left: *mut PyObject,
+	right: *mut PyObject,
+	op: c_int,
+) -> *mut PyObject {
+	if op != 2 && op != 3 {
+		return ptr::null_mut();
+	}
+	let equal = match (unsafe { memoryview_bytes(left) }, unsafe { memoryview_bytes(right) }) {
+		(Some(left), Some(right)) => left == right,
+		_ => false,
+	};
+	crate::types::bool_::from_bool(if op == 2 { equal } else { !equal })
+}
+
+unsafe fn memoryview_bytes(object: *mut PyObject) -> Option<&'static [u8]> {
+	if object.is_null() {
+		return None;
+	}
+	let type_name = unsafe { crate::types::dict::type_name(object) }?;
+	match type_name {
+		"memoryview" => {
+			let view = unsafe { &*object.cast::<PyMemoryView>() };
+			if view.released || view.format != b'B' {
+				return None;
+			}
+			if view.len == 0 {
+				return Some(&[]);
+			}
+			// SAFETY: A live byte-format view retains its exporter and `data` covers `len`
+			// bytes.
+			Some(unsafe { core::slice::from_raw_parts(view.data.cast_const(), view.len) })
+		},
+		"bytes" => {
+			// SAFETY: Exact bytes instances use the runtime's `PyBytes` layout.
+			Some(unsafe { (*object.cast::<bytes_::PyBytes>()).as_slice() })
+		},
+		"bytearray" => {
+			// SAFETY: Exact bytearray instances use the runtime's `PyByteArray` layout.
+			Some(unsafe { (&*object.cast::<bytearray_::PyByteArray>()).as_slice() })
+		},
+		_ => None,
+	}
+}
 
 /// Returns the process-lifetime memoryview type descriptor.
 #[must_use]
@@ -179,13 +226,7 @@ pub unsafe fn boxed_memoryview_from_object(
 	}
 	if let Some(array) = unsafe { array_::buffer_view(object) } {
 		debug_assert_eq!(array.len % array.itemsize, 0);
-		return Ok(boxed_memoryview_from_raw(
-			object,
-			array.data,
-			array.len,
-			false,
-			array.format,
-		));
+		return Ok(boxed_memoryview_from_raw(object, array.data, array.len, false, array.format));
 	}
 	if is_memoryview_type(ty) {
 		let view = unsafe { &*object.cast::<PyMemoryView>() };
@@ -304,12 +345,10 @@ pub unsafe fn element_value(
 	match view.format {
 		b'b' => Ok(MemoryViewListValue::Int(i64::from(i8::from_ne_bytes([chunk[0]])))),
 		b'B' => Ok(MemoryViewListValue::Unsigned(u64::from(chunk[0]))),
-		b'h' => Ok(MemoryViewListValue::Int(i64::from(i16::from_ne_bytes([
-			chunk[0], chunk[1],
-		])))),
-		b'H' => Ok(MemoryViewListValue::Unsigned(u64::from(u16::from_ne_bytes([
-			chunk[0], chunk[1],
-		])))),
+		b'h' => Ok(MemoryViewListValue::Int(i64::from(i16::from_ne_bytes([chunk[0], chunk[1]])))),
+		b'H' => {
+			Ok(MemoryViewListValue::Unsigned(u64::from(u16::from_ne_bytes([chunk[0], chunk[1]]))))
+		},
 		b'i' => Ok(MemoryViewListValue::Int(i64::from(i32::from_ne_bytes([
 			chunk[0], chunk[1], chunk[2], chunk[3],
 		])))),

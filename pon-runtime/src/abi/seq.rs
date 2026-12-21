@@ -3586,6 +3586,18 @@ mod tests {
 	}
 
 	#[test]
+	fn sequence_to_vec_rejects_tagged_small_int() {
+		let _guard = test_state_lock();
+		unsafe {
+			assert_eq!(pon_runtime_init(), 0);
+			let integer = crate::tag::tag_small_int(34);
+			assert!(crate::tag::is_small_int(integer));
+			assert!(sequence_to_vec(integer).is_err());
+		}
+		crate::thread_state::pon_err_clear();
+	}
+
+	#[test]
 	fn list_full_reverse_slice_preserves_length_and_order() {
 		let _guard = test_state_lock();
 		unsafe {

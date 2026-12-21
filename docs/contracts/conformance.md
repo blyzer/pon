@@ -7,26 +7,26 @@ for the ratcheted-floor decision.
 
 ## Differential environment and floors
 
-The vendored corpus, test sources, and committed floor tags are pinned to
-CPython `v3.14.0` (`pon-conformance/vendor/cpython-3.14/REVISION`). Corpus
-modules invoke the executable named `python3.14` with `TZ=UTC` and
-`PYTHONHASHSEED=0`. Before CPython-backed comparisons, the runner queries
-`sys.version_info[:3]` from `python3.14` and requires exactly `3.14.0`; a
-different patch version fails with an expected/actual diagnostic rather than
-being reported under the vendored tag. If the executable is absent, suites
-retain their existing unsupported or built-in-golden behavior. A passing
-differential module means byte-identical observable output for the validated
-executable and selected execution mode.
+The vendored corpus, test sources, and source tag in committed floors are pinned
+to CPython `v3.14.0` (`pon-conformance/vendor/cpython-3.14/REVISION`). The
+approved runtime policy accepts stable CPython 3.14 patch releases (`3.14.x`),
+including the locally installed 3.14.8, but rejects other minor lines and
+pre-releases. Corpus modules invoke `python3.14` with `TZ=UTC` and
+`PYTHONHASHSEED=0`. The runner records the actual stable executable version as
+`cpython_version`; `cpython_tag` continues to mean only the vendored source
+revision. If the executable is absent, suites retain their existing
+unsupported or built-in-golden behavior.
 
-For strict evidence against the declared `v3.14.0` pin, provision CPython
-3.14.0 at the runner's `python3.14` path (including in CI and environments
-used to update floors). A local CPython 3.14 patch release remains useful for
-exploratory same-minor testing, but the pinned gates reject it rather than
-labeling it as 3.14.0 evidence. If the project chooses to support any 3.14
-patch release as an oracle, change the runner/report schema to record both the
-vendored source revision and actual runtime version, and define how floors are
-keyed before accepting such results. Never relabel a patch-release result by
-changing only the floor tag.
+Each committed floor records both `cpython_tag` (vendored source revision) and
+`cpython_runtime_line` (`3.14`). Floor checks require a report to include an
+matching source tag and an actual runtime version on that line; floor updates
+derive the line from the validated executable and fail if its version is
+missing. This allows patch releases without relabeling results or allowing a
+different vendored source tag or CPython minor line to silently consume the
+same baseline. Since test sources stay at `v3.14.0`,
+the oracle's build metadata and patch behavior remain part of the recorded
+evidence; changes in a later 3.14 patch may still reveal differences that
+require investigation rather than automatic floor changes.
 
 The `cpython-full` oracle uses the selected installed CPython executable with
 the vendored CPython test and standard-library sources. Before those vendored
@@ -41,8 +41,8 @@ map](../designs/native-os-posix.md#oracle-metadata-and-vendored-tests) for the
 flow and its limitations.
 
 Priming `sysconfig` fixes build-capability metadata selection; the shared
-runner preflight independently validates the exact interpreter version before
-any CPython-backed gate begins.
+runner preflight independently validates that the interpreter is a stable
+CPython 3.14.x release before any CPython-backed gate begins.
 
 | Evidence | Current source of truth | Meaning |
 | --- | --- | --- |
@@ -83,7 +83,8 @@ does not establish that the per-test vectors matched.
 ## Change rules
 
 1. Add a focused regression case for a newly fixed behavior and run it against
-   the pinned CPython oracle.
+   the selected stable CPython 3.14.x oracle; retain its exact version in the
+   report.
 2. Keep corpus test inputs immutable after landing; add new coverage rather
    than editing an existing case to make a regression disappear.
 3. Advance a floor only with verified evidence and explain any intentional

@@ -39,10 +39,9 @@
 //! are identical, so `warnings`, `_py_warnings`, and `_warnings` observe one
 //! coherent state.
 //!
-//! `marshal`: pon has no bytecode objects to serialize, so the module carries
-//! the format `version` constant and four entry points that raise a typed
-//! `NotImplementedError` naming the gap.  Import always succeeds; only actual
-//! (de)serialization is refused, loudly.
+//! `marshal` is implemented in its own module: data values use the CPython
+//! marshal format, while code objects remain unsupported because Pon has no
+//! bytecode object representation.
 
 use std::{
 	path::PathBuf,
@@ -481,60 +480,6 @@ pub(super) fn make_warnings_module() -> Result<*mut PyObject, String> {
 		})
 		.collect();
 	install_module("_warnings", attrs)
-}
-
-fn marshal_not_implemented(operation: &str) -> *mut PyObject {
-	raise_kind_error_text(
-		ExceptionKind::NotImplementedError,
-		&format!("marshal.{operation} is not supported: pon has no marshaled code-object format"),
-	)
-}
-
-unsafe extern "C" fn marshal_dump_entry(_argv: *mut *mut PyObject, _argc: usize) -> *mut PyObject {
-	marshal_not_implemented("dump")
-}
-
-unsafe extern "C" fn marshal_dumps_entry(_argv: *mut *mut PyObject, _argc: usize) -> *mut PyObject {
-	marshal_not_implemented("dumps")
-}
-
-unsafe extern "C" fn marshal_load_entry(_argv: *mut *mut PyObject, _argc: usize) -> *mut PyObject {
-	marshal_not_implemented("load")
-}
-
-unsafe extern "C" fn marshal_loads_entry(_argv: *mut *mut PyObject, _argc: usize) -> *mut PyObject {
-	marshal_not_implemented("loads")
-}
-
-/// `marshal`: format version constant plus loudly-typed refusals (see module
-/// docs; import succeeds, serialization does not).
-pub(super) fn make_marshal_module() -> Result<*mut PyObject, String> {
-	let name = "marshal";
-	let name_object = str_object(name);
-	if name_object.is_null() {
-		return Err("failed to allocate marshal.__name__".to_owned());
-	}
-	let version = int_object(5);
-	if version.is_null() {
-		return Err("failed to allocate marshal.version".to_owned());
-	}
-	let mut attrs = vec![(intern("__name__"), name_object), (intern("version"), version)];
-	for (function_name, entry) in [
-		("dump", marshal_dump_entry as BuiltinFn),
-		("dumps", marshal_dumps_entry),
-		("load", marshal_load_entry),
-		("loads", marshal_loads_entry),
-	] {
-		// SAFETY: `entry` is a live builtin entry point.
-		let function = unsafe {
-			abi::pon_make_function(entry as *const u8, VARIADIC_ARITY, intern(function_name))
-		};
-		if function.is_null() {
-			return Err(format!("failed to allocate marshal.{function_name}"));
-		}
-		attrs.push((intern(function_name), function));
-	}
-	install_module(name, attrs)
 }
 
 // ---------------------------------------------------------------------------

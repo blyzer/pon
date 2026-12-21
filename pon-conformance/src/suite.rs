@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use crate::scoreboard::{Scoreboard, Status};
 
 pub const CPYTHON_TAG: &str = "v3.14.0";
+pub const CPYTHON_RUNTIME_LINE: &str = "3.14";
 pub(crate) const CPYTHON_VENDOR_DIR: &str = "pon-conformance/vendor/cpython-3.14";
 const CPYTHON_MANIFEST: &str = "pon-conformance/corpus/MANIFEST";
 
@@ -68,19 +69,26 @@ pub fn run_slice_suite(root: &Path, requested_modules: &[PathBuf]) -> Result<Sco
 			.map(|path| resolve_workspace_path(root, path))
 			.collect::<Vec<_>>()
 	};
-	let mode = if python314_available() {
+	let cpython_version = python314_version()?;
+	let mode = if cpython_version.is_some() {
 		ReferenceMode::Python314
 	} else {
 		ReferenceMode::BuiltInGoldens
 	};
 
-	match mode {
-		ReferenceMode::Python314 => println!("reference: python3.14"),
+	match &mode {
+		ReferenceMode::Python314 => println!(
+			"reference: CPython {} (vendored {})",
+			cpython_version.as_deref().unwrap_or_default(),
+			cpython_revision(root)
+		),
 		ReferenceMode::BuiltInGoldens => println!("reference: built-in Phase-A goldens"),
 	}
 
 	let pon_binary = ensure_pon(root)?;
-	let mut scoreboard = Scoreboard::new("slice", None);
+	let mut scoreboard =
+		Scoreboard::new("slice", cpython_version.as_ref().map(|_| cpython_revision(root)));
+	scoreboard.cpython_version = cpython_version;
 
 	for script in scripts {
 		let pon = run_pon(root, &pon_binary, &script)
@@ -133,7 +141,7 @@ pub fn run_cpython_suite(root: &Path, requested_modules: &[PathBuf]) -> Result<S
 		return Ok(scoreboard);
 	}
 
-	if !python314_available() {
+	let Some(cpython_version) = python314_version()? else {
 		for (label, ..) in modules {
 			scoreboard.push(
 				label,
@@ -142,7 +150,8 @@ pub fn run_cpython_suite(root: &Path, requested_modules: &[PathBuf]) -> Result<S
 			);
 		}
 		return Ok(scoreboard);
-	}
+	};
+	scoreboard.cpython_version = Some(cpython_version);
 
 	let pon_binary = ensure_pon(root)?;
 	for (label, script, missing_status, missing_detail) in modules {
@@ -199,19 +208,26 @@ pub fn run_ft_stress_suite(root: &Path, requested_modules: &[PathBuf]) -> Result
 			.map(|path| resolve_workspace_path(root, path))
 			.collect::<Vec<_>>()
 	};
-	let mode = if python314_available() {
+	let cpython_version = python314_version()?;
+	let mode = if cpython_version.is_some() {
 		ReferenceMode::Python314
 	} else {
 		ReferenceMode::BuiltInGoldens
 	};
 
-	match mode {
-		ReferenceMode::Python314 => println!("reference: python3.14"),
+	match &mode {
+		ReferenceMode::Python314 => println!(
+			"reference: CPython {} (vendored {})",
+			cpython_version.as_deref().unwrap_or_default(),
+			cpython_revision(root)
+		),
 		ReferenceMode::BuiltInGoldens => println!("reference: built-in FT stress goldens"),
 	}
 
 	let pon_binary = ensure_pon(root)?;
-	let mut scoreboard = Scoreboard::new("ft-stress", None);
+	let mut scoreboard =
+		Scoreboard::new("ft-stress", cpython_version.as_ref().map(|_| cpython_revision(root)));
+	scoreboard.cpython_version = cpython_version;
 
 	for script in scripts {
 		let pon = run_pon(root, &pon_binary, &script)
@@ -303,11 +319,51 @@ fn is_arithmetic_script(path: &Path) -> bool {
 			.is_some_and(|name| name.starts_with("arithmetic"))
 }
 
-pub(crate) fn python314_available() -> bool {
-	Command::new("python3.14")
-		.arg("--version")
+pub(crate) fn python314_version() -> Result<Option<String>> {
+	let output = match Command::new("python3.14")
+		.arg("-c")
+		.arg(
+			"import sys; v=sys.version_info; \
+			 suffix={'alpha':'a','beta':'b','candidate':'rc','final':''}[v.releaselevel]; \
+			 print('%d.%d.%d%s%s' % (v.major, v.minor, v.micro, suffix, str(v.serial) if suffix else \
+			 ''))",
+		)
 		.output()
-		.is_ok_and(|output| output.status.success())
+	{
+		Ok(output) => output,
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+		Err(error) => return Err(error).context("failed to query python3.14 version"),
+	};
+	if !output.status.success() {
+		bail!(
+			"failed to query python3.14 version (exit {}): {}",
+			output.status,
+			String::from_utf8_lossy(&output.stderr).trim()
+		);
+	}
+	let actual =
+		String::from_utf8(output.stdout).context("python3.14 version output was not UTF-8")?;
+	let actual = actual.trim();
+	validate_python314_version(actual)?;
+	Ok(Some(actual.to_owned()))
+}
+
+fn validate_python314_version(actual: &str) -> Result<()> {
+	let mut components = actual.split('.');
+	let version_line = (components.next(), components.next(), components.next(), components.next());
+	let is_stable_314 = matches!(
+		version_line,
+		(Some("3"), Some("14"), Some(patch), None)
+			if !patch.is_empty() && patch.bytes().all(|byte| byte.is_ascii_digit())
+	);
+	if !is_stable_314 {
+		bail!(
+			"CPython oracle version unsupported: expected a stable {CPYTHON_RUNTIME_LINE}.x release \
+			 for vendored {CPYTHON_TAG}, found {actual} from `python3.14`; install a stable CPython \
+			 {CPYTHON_RUNTIME_LINE}.x release and ensure `python3.14` resolves to it"
+		);
+	}
+	Ok(())
 }
 
 pub(crate) fn ensure_pon(root: &Path) -> Result<PathBuf> {
@@ -475,6 +531,23 @@ pub(crate) fn display_path(root: &Path, script: &Path) -> String {
 
 pub(crate) fn normalize_path(path: &Path) -> String {
 	path.to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn accepts_stable_patch_releases_on_the_cpython_314_line() {
+		assert!(validate_python314_version("3.14.0").is_ok());
+		assert!(validate_python314_version("3.14.8").is_ok());
+	}
+
+	#[test]
+	fn rejects_other_minor_lines_and_prereleases() {
+		assert!(validate_python314_version("3.15.0").is_err());
+		assert!(validate_python314_version("3.14.9rc1").is_err());
+	}
 }
 
 fn is_unsupported_pon_result(result: &RunResult) -> bool {

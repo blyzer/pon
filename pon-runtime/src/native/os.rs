@@ -82,6 +82,21 @@ pub(super) fn build_attrs(module: &'static str) -> Result<Vec<(u32, *mut PyObjec
 			}
 			attrs.push((intern(name), boxed));
 		}
+		let mut function_names = Vec::with_capacity(POSIX_HAVE_FUNCTIONS.len());
+		for name in POSIX_HAVE_FUNCTIONS {
+			let object = unsafe { pon_const_str(name.as_ptr(), name.len()) };
+			if object.is_null() {
+				return Err("failed to allocate posix._have_functions".to_owned());
+			}
+			function_names.push(object);
+		}
+		let have_functions = unsafe {
+			crate::abi::seq::pon_build_tuple(function_names.as_mut_ptr(), function_names.len())
+		};
+		if have_functions.is_null() {
+			return Err("failed to allocate posix._have_functions".to_owned());
+		}
+		attrs.push((intern("_have_functions"), have_functions));
 	}
 	attrs.push((intern("error"), builtin_global("OSError")?));
 	attrs.push(int_name_map_attr(module, "confstr_names", CONFSTR_NAMES)?);
@@ -110,6 +125,19 @@ pub(super) fn build_attrs(module: &'static str) -> Result<Vec<(u32, *mut PyObjec
 		return Err(format!("failed to allocate {module}.listdir defaults"));
 	}
 	attrs.push(phase_b_function_attr("listdir", os_listdir, &["path"], &mut listdir_defaults)?);
+	if module == "os" {
+		let mut popen_defaults =
+			unsafe { [pon_const_str(b"r".as_ptr(), 1), crate::abi::pon_const_int(-1)] };
+		if popen_defaults.iter().any(|value| value.is_null()) {
+			return Err("failed to allocate os.popen defaults".to_owned());
+		}
+		attrs.push(phase_b_function_attr(
+			"popen",
+			os_popen,
+			&["cmd", "mode", "buffering"],
+			&mut popen_defaults,
+		)?);
+	}
 	// `random` imports `urandom` at module top for its default seeding path.
 	let urandom =
 		unsafe { crate::abi::pon_make_function(os_urandom as *const u8, 1, intern("urandom")) };
@@ -200,6 +228,88 @@ pub(super) fn build_attrs(module: &'static str) -> Result<Vec<(u32, *mut PyObjec
 		&["path", "mode", "device", "dir_fd"],
 		&mut mknod_defaults,
 	)?);
+	let mut chown_defaults = unsafe { [crate::abi::pon_none(), crate::abi::pon_const_bool(1)] };
+	attrs.push(phase_b_function_attr(
+		"chown",
+		os_chown,
+		&["path", "uid", "gid", "dir_fd", "follow_symlinks"],
+		&mut chown_defaults,
+	)?);
+	let mut open_defaults = unsafe { [crate::abi::pon_const_int(0o777), crate::abi::pon_none()] };
+	attrs.push(phase_b_function_attr(
+		"open",
+		os_open,
+		&["path", "flags", "mode", "dir_fd"],
+		&mut open_defaults,
+	)?);
+	let mut readlink_defaults = unsafe { [crate::abi::pon_none()] };
+	attrs.push(phase_b_function_attr(
+		"readlink",
+		os_readlink,
+		&["path", "dir_fd"],
+		&mut readlink_defaults,
+	)?);
+	let mut rename_defaults = unsafe { [crate::abi::pon_none(), crate::abi::pon_none()] };
+	for name in ["rename", "replace"] {
+		attrs.push(phase_b_function_attr(
+			name,
+			if name == "rename" {
+				os_rename
+			} else {
+				os_replace
+			},
+			&["src", "dst", "src_dir_fd", "dst_dir_fd"],
+			&mut rename_defaults,
+		)?);
+	}
+	let mut unlink_defaults = unsafe { [crate::abi::pon_none()] };
+	attrs.push(phase_b_function_attr(
+		"unlink",
+		os_unlink,
+		&["path", "dir_fd"],
+		&mut unlink_defaults,
+	)?);
+	attrs.push(phase_b_function_attr("rmdir", os_rmdir, &["path", "dir_fd"], &mut unlink_defaults)?);
+	attrs.push(phase_b_function_attr("lstat", os_lstat, &["path", "dir_fd"], &mut unlink_defaults)?);
+	let mut mkdir_defaults = unsafe { [crate::abi::pon_const_int(0o777), crate::abi::pon_none()] };
+	attrs.push(phase_b_function_attr(
+		"mkdir",
+		os_mkdir,
+		&["path", "mode", "dir_fd"],
+		&mut mkdir_defaults,
+	)?);
+	let mut mkfifo_defaults = unsafe { [crate::abi::pon_const_int(0o666), crate::abi::pon_none()] };
+	attrs.push(phase_b_function_attr(
+		"mkfifo",
+		os_mkfifo,
+		&["path", "mode", "dir_fd"],
+		&mut mkfifo_defaults,
+	)?);
+	let mut utime_defaults = unsafe {
+		[
+			crate::abi::pon_none(),
+			crate::abi::pon_none(),
+			crate::abi::pon_none(),
+			crate::abi::pon_const_bool(1),
+		]
+	};
+	if chown_defaults.iter().any(|value| value.is_null())
+		|| open_defaults.iter().any(|value| value.is_null())
+		|| readlink_defaults.iter().any(|value| value.is_null())
+		|| rename_defaults.iter().any(|value| value.is_null())
+		|| unlink_defaults.iter().any(|value| value.is_null())
+		|| mkdir_defaults.iter().any(|value| value.is_null())
+		|| mkfifo_defaults.iter().any(|value| value.is_null())
+		|| utime_defaults.iter().any(|value| value.is_null())
+	{
+		return Err(format!("failed to allocate {module} descriptor defaults"));
+	}
+	attrs.push(phase_b_function_attr(
+		"utime",
+		os_utime,
+		&["path", "times", "ns", "dir_fd", "follow_symlinks"],
+		&mut utime_defaults,
+	)?);
 	attrs.push(posix_spawn_attr(module, "posix_spawn", os_posix_spawn)?);
 	attrs.push(posix_spawn_attr(module, "posix_spawnp", os_posix_spawnp)?);
 	// POSIX fd/path syscall surface shared with `posix` (CPython's `os.py`
@@ -242,21 +352,31 @@ pub(super) fn build_attrs(module: &'static str) -> Result<Vec<(u32, *mut PyObjec
 	if module == "os" {
 		// `os.py`-level surface that CPython does NOT re-export into `posix`.
 		//
-		// The empty capability sets are the honest non-fd contract: pon's
-		// syscall wrappers implement no `dir_fd`/`fd`/`follow_symlinks`
-		// variants, so membership probes (`os.stat in
-		// os.supports_follow_symlinks` in tempfile, `{os.open, ...} <=
-		// os.supports_dir_fd` in shutil) answer False and callers take their
-		// portable fallback paths instead of the fd-relative ones.  Plain
-		// mutable sets, exactly CPython's `os.py` (`supports_dir_fd = set()`
-		// populated per-platform); an empty frozenset would flunk
-		// `type(os.supports_dir_fd)` probes for no benefit.
-		for name in
-			["supports_dir_fd", "supports_effective_ids", "supports_fd", "supports_follow_symlinks"]
-		{
-			let mut entries: Vec<*mut PyObject> = Vec::new();
-			// SAFETY: A zero-element build reads nothing through the pointer.
-			let set = unsafe { crate::abi::map::pon_build_set(entries.as_mut_ptr(), 0) };
+		for (name, functions) in [
+			(
+				"supports_dir_fd",
+				&[
+					"access", "chmod", "chown", "link", "mkdir", "mkfifo", "mknod", "open", "readlink",
+					"rename", "rmdir", "stat", "symlink", "unlink", "utime", "lstat",
+				][..],
+			),
+			("supports_effective_ids", &[][..]),
+			("supports_fd", &["chmod", "chown", "listdir", "stat", "utime"][..]),
+			("supports_follow_symlinks", &["access", "chmod", "chown", "link", "stat", "utime"][..]),
+		] {
+			let mut entries = Vec::with_capacity(functions.len());
+			for function in functions {
+				let function_name = intern(function);
+				let Some((_, function_object)) = attrs
+					.iter()
+					.find(|(attribute, _)| *attribute == function_name)
+				else {
+					return Err(format!("{module}.{name} references missing function {function}"));
+				};
+				entries.push(*function_object);
+			}
+			// SAFETY: `entries` contains live function objects for the set.
+			let set = unsafe { crate::abi::map::pon_build_set(entries.as_mut_ptr(), entries.len()) };
 			if set.is_null() {
 				return Err(format!("failed to allocate {module}.{name}"));
 			}
@@ -560,8 +680,8 @@ fn posix_spawn_attr(
 	let params = ParamSpec {
 		names:                 names.as_ptr(),
 		total_param_count:     names.len() as u32,
-		positional_only_count: 0,
-		positional_count:      3,
+		positional_only_count: 3,
+		positional_count:      0,
 		keyword_only_count:    7,
 		varargs_name:          0,
 		varkw_name:            0,
@@ -829,6 +949,77 @@ unsafe extern "C" fn os_urandom(argv: *mut *mut PyObject, argc: usize) -> *mut P
 	unsafe { crate::abi::str_::pon_const_bytes(bytes.as_ptr(), bytes.len()) }
 }
 
+/// Read-mode `os.popen`: execute through the platform shell and expose captured
+/// text or bytes as an in-memory stream. Write modes require a live child pipe
+/// object and are deliberately rejected rather than simulated incorrectly.
+unsafe extern "C" fn os_popen(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	let args = unsafe { call_args(argv, argc) };
+	if !(1..=3).contains(&args.len()) {
+		return crate::abi::return_null_with_error("os.popen expected one to three arguments");
+	}
+	let Some(command) = (unsafe { crate::types::type_::unicode_text(args[0]) }) else {
+		return raise_type_error("os.popen() cmd must be a string");
+	};
+	let mode = args
+		.get(1)
+		.and_then(|value| unsafe { crate::types::type_::unicode_text(*value) })
+		.unwrap_or("r");
+	let binary = match mode {
+		"r" | "rt" => false,
+		"rb" => true,
+		"w" | "wt" | "wb" => {
+			return crate::abi::exc::raise_kind_error_text(
+				ExceptionKind::NotImplementedError,
+				"os.popen write modes are not implemented",
+			);
+		},
+		_ => {
+			return crate::abi::exc::raise_kind_error_text(ExceptionKind::ValueError, "invalid mode");
+		},
+	};
+	if let Some(buffering) = args.get(2).copied() {
+		if unsafe { crate::types::int::to_bigint_including_bool(buffering) }
+			.is_some_and(|value| value == 0.into())
+		{
+			return crate::abi::exc::raise_kind_error_text(
+				ExceptionKind::ValueError,
+				"popen() unbuffered streams are not supported",
+			);
+		}
+	}
+	let output = match std::process::Command::new("/bin/sh")
+		.arg("-c")
+		.arg(command)
+		.output()
+	{
+		Ok(output) => output,
+		Err(error) => return raise_errno(error.raw_os_error().unwrap_or(libc::EIO), Some(command)),
+	};
+	let io = unsafe { crate::import::pon_import_name(intern("io"), std::ptr::null(), 0, 0) };
+	if io.is_null() {
+		return std::ptr::null_mut();
+	}
+	let class_name = if binary { "BytesIO" } else { "StringIO" };
+	let stream_class =
+		unsafe { crate::abi::pon_get_attr(io, intern(class_name), std::ptr::null_mut()) };
+	if stream_class.is_null() {
+		return std::ptr::null_mut();
+	}
+	let contents = if binary {
+		unsafe { crate::abi::str_::pon_const_bytes(output.stdout.as_ptr(), output.stdout.len()) }
+	} else {
+		let contents = String::from_utf8_lossy(&output.stdout);
+		unsafe { pon_const_str(contents.as_ptr(), contents.len()) }
+	};
+	if contents.is_null() {
+		return std::ptr::null_mut();
+	}
+	let mut constructor_args = [contents];
+	unsafe {
+		crate::abi::pon_call(stream_class, constructor_args.as_mut_ptr(), constructor_args.len())
+	}
+}
+
 /// `os.stat_result` shape: serve the POSIX fields consumed by the vendored
 /// stdlib and Meson (`st_size`/`st_mtime`, permission/owner bits, and stable
 /// file identity). Unknown attributes still raise AttributeError so the next
@@ -854,6 +1045,18 @@ struct PyStatResult {
 	st_flags:    i64,
 }
 
+const STAT_RESULT_FIELDS: [&str; 10] = [
+	"st_mode", "st_ino", "st_dev", "st_nlink", "st_uid", "st_gid", "st_size", "st_atime",
+	"st_mtime", "st_ctime",
+];
+
+static STAT_RESULT_SEQUENCE: std::sync::LazyLock<crate::object::PySequenceMethods> =
+	std::sync::LazyLock::new(|| crate::object::PySequenceMethods {
+		sq_length: Some(stat_result_len),
+		sq_item: Some(stat_result_item),
+		..crate::object::PySequenceMethods::EMPTY
+	});
+
 fn stat_result_type() -> *mut crate::object::PyType {
 	static STAT_TYPE: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
 		let mut ty = crate::object::PyType::new(
@@ -861,11 +1064,39 @@ fn stat_result_type() -> *mut crate::object::PyType {
 			"os.stat_result",
 			std::mem::size_of::<PyStatResult>(),
 		);
+		ty.tp_as_sequence = &*STAT_RESULT_SEQUENCE as *const crate::object::PySequenceMethods
+			as *mut crate::object::PySequenceMethods;
 		ty.tp_getattro = Some(stat_result_getattro);
 		ty.tp_richcmp = Some(stat_result_richcmp);
 		Box::into_raw(Box::new(ty)) as usize
 	});
 	*STAT_TYPE as *mut crate::object::PyType
+}
+
+unsafe extern "C" fn stat_result_len(_object: *mut PyObject) -> isize {
+	STAT_RESULT_FIELDS.len() as isize
+}
+
+unsafe extern "C" fn stat_result_item(object: *mut PyObject, index: isize) -> *mut PyObject {
+	if index < 0 || index as usize >= STAT_RESULT_FIELDS.len() {
+		return crate::abi::exc::raise_kind_error_text(
+			ExceptionKind::IndexError,
+			"stat_result index out of range",
+		);
+	}
+	let result = object.cast::<PyStatResult>();
+	match index {
+		0 => unsafe { crate::abi::pon_const_int((*result).st_mode) },
+		1 => unsafe { crate::abi::pon_const_int((*result).st_ino) },
+		2 => unsafe { crate::abi::pon_const_int((*result).st_dev) },
+		3 => unsafe { crate::abi::pon_const_int((*result).st_nlink) },
+		4 => unsafe { crate::abi::pon_const_int((*result).st_uid) },
+		5 => unsafe { crate::abi::pon_const_int((*result).st_gid) },
+		6 => unsafe { crate::abi::pon_const_int((*result).st_size) },
+		7 => unsafe { crate::abi::number::pon_const_float((*result).st_atime) },
+		8 => unsafe { crate::abi::number::pon_const_float((*result).st_mtime) },
+		_ => unsafe { crate::abi::number::pon_const_float((*result).st_ctime) },
+	}
 }
 
 #[derive(PartialEq, PartialOrd)]
@@ -963,27 +1194,33 @@ unsafe extern "C" fn stat_result_getattro(
 	}
 }
 
-/// `os.stat(path, *, dir_fd=None, follow_symlinks=True)`: follows symlinks by
-/// default and honors the portable no-follow spelling through `lstat` metadata.
-/// fd-relative lookup is not in pon's advertised capability set.
+/// `os.stat(path, *, dir_fd=None, follow_symlinks=True)` over `fstatat(2)`.
 unsafe extern "C" fn os_stat(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
 	let args = unsafe { call_args(argv, argc) };
 	if !(1..=3).contains(&args.len()) {
 		return crate::abi::return_null_with_error("os.stat expected one argument");
 	}
 	if unsafe { crate::types::int::to_bigint_including_bool(args[0]) }.is_some() {
+		if optional_arg(args, 1).is_some_and(|value| !is_none_value(value)) {
+			return crate::abi::exc::raise_kind_error_text(
+				ExceptionKind::ValueError,
+				"stat: can't specify dir_fd if path is an open file descriptor",
+			);
+		}
 		return unsafe { os_fstat(argv, 1) };
 	}
 	let path_text = match path_arg(args[0], "stat") {
 		Ok(path) => path,
 		Err(error) => return error,
 	};
-	if let Err(error) = c_path(&path_text) {
-		return error;
-	}
-	if let Err(error) = reject_dir_fd(args, 1, "stat") {
-		return error;
-	}
+	let c_path = match c_path(&path_text) {
+		Ok(path) => path,
+		Err(error) => return error,
+	};
+	let dir_fd = match optional_fd_arg(args, 1, "stat dir_fd") {
+		Ok(fd) => fd.unwrap_or(libc::AT_FDCWD),
+		Err(error) => return error,
+	};
 	let follow_symlinks = match optional_arg(args, 2) {
 		Some(value) => match truth_arg(value) {
 			Ok(value) => value,
@@ -991,25 +1228,23 @@ unsafe extern "C" fn os_stat(argv: *mut *mut PyObject, argc: usize) -> *mut PyOb
 		},
 		None => true,
 	};
-	let result = if follow_symlinks {
-		std::fs::metadata(&path_text)
+	let mut raw = std::mem::MaybeUninit::<libc::stat>::uninit();
+	let flags = if follow_symlinks {
+		0
 	} else {
-		std::fs::symlink_metadata(&path_text)
+		libc::AT_SYMLINK_NOFOLLOW
 	};
-	match result {
-		Ok(metadata) => stat_result_object(&metadata),
-		Err(error) => {
-			raise_errno(error.raw_os_error().unwrap_or(libc::EIO), Some(path_text.as_str()))
-		},
+	// SAFETY: `c_path` is NUL-terminated and `raw` is an uninitialized output
+	// buffer.
+	if unsafe { libc::fstatat(dir_fd, c_path.as_ptr(), raw.as_mut_ptr(), flags) } < 0 {
+		return raise_errno(last_errno(), Some(&path_text));
 	}
+	// SAFETY: fstatat(2) success fills the entire stat structure.
+	stat_result_from_raw(unsafe { raw.assume_init() })
 }
 
 /// Boxes host metadata as the `os.stat_result` shape shared by `os.stat`
 /// and `os.lstat`.
-fn stat_result_object(metadata: &std::fs::Metadata) -> *mut PyObject {
-	stat_result_from_fields(stat_fields_from_metadata(metadata))
-}
-
 fn stat_fields_from_metadata(metadata: &std::fs::Metadata) -> StatFields {
 	#[cfg(unix)]
 	{
@@ -1138,6 +1373,26 @@ fn stat_result_from_fields(fields: StatFields) -> *mut PyObject {
 	.cast::<PyObject>()
 }
 
+fn stat_result_from_raw(raw: libc::stat) -> *mut PyObject {
+	stat_result_from_fields(StatFields {
+		st_size: stat_i64(raw.st_size),
+		st_atime: stat_timestamp(raw.st_atime, raw.st_atime_nsec),
+		st_mtime: stat_timestamp(raw.st_mtime, raw.st_mtime_nsec),
+		st_ctime: stat_timestamp(raw.st_ctime, raw.st_ctime_nsec),
+		st_atime_ns: stat_timestamp_ns(raw.st_atime, raw.st_atime_nsec),
+		st_mtime_ns: stat_timestamp_ns(raw.st_mtime, raw.st_mtime_nsec),
+		st_ctime_ns: stat_timestamp_ns(raw.st_ctime, raw.st_ctime_nsec),
+		st_mode: stat_i64(raw.st_mode),
+		st_ino: stat_i64(raw.st_ino),
+		st_dev: stat_i64(raw.st_dev),
+		st_nlink: stat_i64(raw.st_nlink),
+		st_uid: stat_i64(raw.st_uid),
+		st_gid: stat_i64(raw.st_gid),
+		#[cfg(target_os = "macos")]
+		st_flags: stat_i64(raw.st_flags),
+	})
+}
+
 /// `os.fstat(fd)` over `fstat(2)`: the stat_result for an open descriptor
 /// (`_pyio.FileIO.__init__` probes `S_ISDIR(st_mode)`; `netrc`'s security
 /// check compares `st_uid` against `os.getuid()`).
@@ -1157,25 +1412,7 @@ unsafe extern "C" fn os_fstat(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 		return raise_errno(last_errno(), None);
 	}
 	// SAFETY: fstat(2) success fills the whole struct.
-	let raw = unsafe { raw.assume_init() };
-	let fields = StatFields {
-		st_size: stat_i64(raw.st_size),
-		st_atime: stat_timestamp(raw.st_atime, raw.st_atime_nsec),
-		st_mtime: stat_timestamp(raw.st_mtime, raw.st_mtime_nsec),
-		st_ctime: stat_timestamp(raw.st_ctime, raw.st_ctime_nsec),
-		st_atime_ns: stat_timestamp_ns(raw.st_atime, raw.st_atime_nsec),
-		st_mtime_ns: stat_timestamp_ns(raw.st_mtime, raw.st_mtime_nsec),
-		st_ctime_ns: stat_timestamp_ns(raw.st_ctime, raw.st_ctime_nsec),
-		st_mode: stat_i64(raw.st_mode),
-		st_ino: stat_i64(raw.st_ino),
-		st_dev: stat_i64(raw.st_dev),
-		st_nlink: stat_i64(raw.st_nlink),
-		st_uid: stat_i64(raw.st_uid),
-		st_gid: stat_i64(raw.st_gid),
-		#[cfg(target_os = "macos")]
-		st_flags: stat_i64(raw.st_flags),
-	};
-	stat_result_from_fields(fields)
+	stat_result_from_raw(unsafe { raw.assume_init() })
 }
 
 /// `os.chmod(path, mode, follow_symlinks=True)` over `chmod(2)`
@@ -1189,7 +1426,7 @@ unsafe extern "C" fn os_chmod(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 		return crate::abi::return_null_with_error("os.chmod expected two arguments (path, mode)");
 	}
 	let fd = if unsafe { crate::types::int::to_bigint_including_bool(args[0]) }.is_some() {
-		match int_arg(args[0], "chmod fd") {
+		match fd_arg(args[0], "chmod fd") {
 			Ok(fd) => Some(fd),
 			Err(error) => return error,
 		}
@@ -1210,13 +1447,10 @@ unsafe extern "C" fn os_chmod(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 	};
 	// CPython: `chmod(path, mode, *, dir_fd=None, follow_symlinks=True)` —
 	// a real dir_fd routes through fchmodat(2).
-	let mut dir_fd: Option<i64> = None;
-	if let Some(dir_fd_arg) = optional_arg(args, 2) {
-		dir_fd = match int_arg(dir_fd_arg, "chmod dir_fd") {
-			Ok(value) => Some(value),
-			Err(error) => return error,
-		};
-	}
+	let dir_fd = match optional_fd_arg(args, 2, "chmod dir_fd") {
+		Ok(fd) => fd,
+		Err(error) => return error,
+	};
 	if let Some(follow_arg) = optional_arg(args, 3) {
 		let follow = match truth_arg(follow_arg) {
 			Ok(value) => value,
@@ -1262,7 +1496,7 @@ unsafe extern "C" fn os_chmod(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 				"chmod: cannot use dir_fd with a file descriptor",
 			);
 		}
-		if unsafe { libc::fchmod(fd as libc::c_int, mode as libc::mode_t) } < 0 {
+		if unsafe { libc::fchmod(fd, mode as libc::mode_t) } < 0 {
 			return raise_errno(last_errno(), None);
 		}
 		return unsafe { crate::abi::pon_none() };
@@ -1274,8 +1508,7 @@ unsafe extern "C" fn os_chmod(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 			Err(error) => return error,
 		};
 		// SAFETY: `c_path` is NUL-terminated; fd validity is the caller's contract.
-		if unsafe { libc::fchmodat(fd as libc::c_int, c_path.as_ptr(), mode as libc::mode_t, 0) } < 0
-		{
+		if unsafe { libc::fchmodat(fd, c_path.as_ptr(), mode as libc::mode_t, 0) } < 0 {
 			return raise_errno(last_errno(), Some(&path));
 		}
 		// SAFETY: Singleton accessor.
@@ -1310,20 +1543,17 @@ unsafe extern "C" fn os_umask(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 }
 
 /// `os.access(path, mode, *, dir_fd=None, effective_ids=False,
-/// follow_symlinks=True)`. The optional platform-specific variants are
-/// rejected rather than silently ignored.
+/// follow_symlinks=True)` over `faccessat(2)`.
 unsafe extern "C" fn os_access(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
 	// SAFETY: Live argument slots per the runtime calling convention.
 	let args = unsafe { call_args(argv, argc) };
 	if args.len() != 5 {
 		return crate::abi::return_null_with_type_error("os.access expected path and mode");
 	}
-	if optional_arg(args, 2).is_some() {
-		return crate::abi::exc::raise_kind_error_text(
-			ExceptionKind::NotImplementedError,
-			"access: dir_fd unavailable on this platform",
-		);
-	}
+	let dir_fd = match optional_fd_arg(args, 2, "access dir_fd") {
+		Ok(fd) => fd.unwrap_or(libc::AT_FDCWD),
+		Err(error) => return error,
+	};
 	if let Some(effective_ids) = optional_arg(args, 3) {
 		match truth_arg(effective_ids) {
 			Ok(false) => {},
@@ -1336,18 +1566,13 @@ unsafe extern "C" fn os_access(argv: *mut *mut PyObject, argc: usize) -> *mut Py
 			Err(error) => return error,
 		}
 	}
-	if let Some(follow_symlinks) = optional_arg(args, 4) {
-		match truth_arg(follow_symlinks) {
-			Ok(true) => {},
-			Ok(false) => {
-				return crate::abi::exc::raise_kind_error_text(
-					ExceptionKind::NotImplementedError,
-					"access: follow_symlinks unavailable on this platform",
-				);
-			},
+	let follow_symlinks = match optional_arg(args, 4) {
+		Some(follow_symlinks) => match truth_arg(follow_symlinks) {
+			Ok(follow_symlinks) => follow_symlinks,
 			Err(error) => return error,
-		}
-	}
+		},
+		None => true,
+	};
 	let path = match path_arg(args[0], "access") {
 		Ok(path) => path,
 		Err(error) => return error,
@@ -1360,9 +1585,13 @@ unsafe extern "C" fn os_access(argv: *mut *mut PyObject, argc: usize) -> *mut Py
 		Ok(c_path) => c_path,
 		Err(error) => return error,
 	};
-	// SAFETY: `c_path` is NUL-terminated; `access(2)` returning nonzero (with
-	// errno set) means "not accessible", which CPython folds into False.
-	let ok = unsafe { libc::access(c_path.as_ptr(), mode as libc::c_int) } == 0;
+	let flags = if follow_symlinks {
+		0
+	} else {
+		libc::AT_SYMLINK_NOFOLLOW
+	};
+	// SAFETY: `c_path` is NUL-terminated; access failures are reported as False.
+	let ok = unsafe { libc::faccessat(dir_fd, c_path.as_ptr(), mode as libc::c_int, flags) } == 0;
 	// SAFETY: Singleton accessor.
 	unsafe { crate::abi::number::pon_const_bool(i32::from(ok)) }
 }
@@ -1590,6 +1819,29 @@ const POSIX_PRIVATE_CONSTANTS: &[(&str, i32)] = &[
 	("_COPYFILE_STAT", libc::COPYFILE_STAT as i32),
 	#[cfg(target_os = "macos")]
 	("_COPYFILE_XATTR", libc::COPYFILE_XATTR as i32),
+];
+
+/// POSIX syscalls implemented by Pon and linked on the supported Unix targets.
+/// Kept in CPython's `HAVE_*` spelling for the vendored weak-link conformance
+/// tests and for consumers inspecting `posix._have_functions`.
+const POSIX_HAVE_FUNCTIONS: &[&str] = &[
+	"HAVE_FACCESSAT",
+	"HAVE_FCHMODAT",
+	"HAVE_FCHOWNAT",
+	"HAVE_FDOPENDIR",
+	"HAVE_FSTATAT",
+	"HAVE_FUTIMENS",
+	"HAVE_LINKAT",
+	"HAVE_MKDIRAT",
+	"HAVE_MKFIFOAT",
+	"HAVE_MKNODAT",
+	"HAVE_OPENAT",
+	"HAVE_PWRITEV",
+	"HAVE_READLINKAT",
+	"HAVE_RENAMEAT",
+	"HAVE_SYMLINKAT",
+	"HAVE_UNLINKAT",
+	"HAVE_UTIMENSAT",
 ];
 
 /// `os.py`-only constants.
@@ -3344,6 +3596,29 @@ unsafe extern "C" fn os_listdir(argv: *mut *mut PyObject, argc: usize) -> *mut P
 	if args.len() > 1 {
 		return crate::abi::return_null_with_error("os.listdir expected at most one argument");
 	}
+	if let Some(path_arg) = args.first().copied()
+		&& unsafe { crate::types::int::to_bigint_including_bool(path_arg) }.is_some()
+	{
+		let fd = match fd_arg(path_arg, "listdir fd") {
+			Ok(fd) => fd,
+			Err(error) => return error,
+		};
+		return match listdir_fd_names(fd) {
+			Ok(names) => {
+				let mut objects = Vec::with_capacity(names.len());
+				for name in names {
+					let name = String::from_utf8_lossy(&name);
+					let object = unsafe { pon_const_str(name.as_ptr(), name.len()) };
+					if object.is_null() {
+						return std::ptr::null_mut();
+					}
+					objects.push(object);
+				}
+				unsafe { crate::abi::seq::pon_build_list(objects.as_mut_ptr(), objects.len()) }
+			},
+			Err(errno) => raise_errno(errno, None),
+		};
+	}
 	let (path, bytes_result) = if args.first().copied().is_none_or(is_none_value) {
 		(".".to_owned(), false)
 	} else {
@@ -3388,6 +3663,44 @@ unsafe extern "C" fn os_listdir(argv: *mut *mut PyObject, argc: usize) -> *mut P
 	unsafe { crate::abi::seq::pon_build_list(names.as_mut_ptr(), names.len()) }
 }
 
+fn listdir_fd_names(fd: libc::c_int) -> Result<Vec<Vec<u8>>, i32> {
+	// Duplicated descriptors share their directory offset; CPython rewinds
+	// before each enumeration so repeated listdir(fd) calls return the same names.
+	// SAFETY: The kernel validates the descriptor and updates its shared offset.
+	if unsafe { libc::lseek(fd, 0, libc::SEEK_SET) } < 0 {
+		return Err(last_errno());
+	}
+	// SAFETY: Duplicate the descriptor because fdopendir takes ownership of it.
+	let duplicate = unsafe { libc::dup(fd) };
+	if duplicate < 0 {
+		return Err(last_errno());
+	}
+	// SAFETY: `duplicate` is an open descriptor; fdopendir owns it on success.
+	let directory = unsafe { libc::fdopendir(duplicate) };
+	if directory.is_null() {
+		let errno = last_errno();
+		// SAFETY: fdopendir failed and did not take ownership.
+		unsafe { libc::close(duplicate) };
+		return Err(errno);
+	}
+	let mut names = Vec::new();
+	loop {
+		// SAFETY: `directory` remains live until closedir below.
+		let entry = unsafe { libc::readdir(directory) };
+		if entry.is_null() {
+			break;
+		}
+		// SAFETY: POSIX dirent names are NUL-terminated.
+		let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+		if name != b"." && name != b".." {
+			names.push(name.to_vec());
+		}
+	}
+	// SAFETY: Closes the DIR and the duplicated descriptor.
+	unsafe { libc::closedir(directory) };
+	Ok(names)
+}
+
 fn walk_join(top: &str, name: &str) -> String {
 	if name.starts_with('/') {
 		name.to_owned()
@@ -3418,7 +3731,6 @@ const SYSCALL_FUNCTIONS: &[(&str, BuiltinFn, usize)] = &[
 	("_exit", os_exit, 1),
 	("abort", os_abort, 0),
 	("chdir", os_chdir, 1),
-	("chown", os_chown, 3),
 	("chroot", os_chroot, 1),
 	("close", os_close, 1),
 	("closerange", os_closerange, 2),
@@ -3467,15 +3779,11 @@ const SYSCALL_FUNCTIONS: &[(&str, BuiltinFn, usize)] = &[
 	("lseek", os_lseek, 3),
 	("execv", os_execv, 2),
 	("execve", os_execve, 3),
-	("lstat", os_lstat, crate::native::builtins_mod::VARIADIC_ARITY),
 	("major", os_major, 1),
 	("makedev", os_makedev, 2),
 	("minor", os_minor, 1),
-	("mkdir", os_mkdir, crate::native::builtins_mod::VARIADIC_ARITY),
-	("mkfifo", os_mkfifo, crate::native::builtins_mod::VARIADIC_ARITY),
 	("nice", os_nice, 1),
 	("openpty", os_openpty, 0),
-	("open", os_open, crate::native::builtins_mod::VARIADIC_ARITY),
 	("pipe", os_pipe, 0),
 	("posix_openpt", os_posix_openpt, 1),
 	("pread", os_pread, 3),
@@ -3487,11 +3795,7 @@ const SYSCALL_FUNCTIONS: &[(&str, BuiltinFn, usize)] = &[
 	("read", os_read, 2),
 	("readinto", os_readinto, 2),
 	("readv", os_readv, 2),
-	("readlink", os_readlink, 1),
-	("rename", os_rename, crate::native::builtins_mod::VARIADIC_ARITY),
-	("replace", os_replace, crate::native::builtins_mod::VARIADIC_ARITY),
 	("remove", os_unlink, 1),
-	("rmdir", os_rmdir, 1),
 	("sched_get_priority_max", os_sched_get_priority_max, 1),
 	("sched_get_priority_min", os_sched_get_priority_min, 1),
 	("sched_yield", os_sched_yield, 0),
@@ -3520,11 +3824,9 @@ const SYSCALL_FUNCTIONS: &[(&str, BuiltinFn, usize)] = &[
 	("ttyname", os_ttyname, 1),
 	("umask", os_umask, 1),
 	("uname", os_uname, 0),
-	("utime", os_utime, crate::native::builtins_mod::VARIADIC_ARITY),
 	("wait3", os_wait3, 1),
 	("wait4", os_wait4, 2),
 	("waitid", os_waitid, 3),
-	("unlink", os_unlink, 1),
 	("unlockpt", os_unlockpt, 1),
 	("unsetenv", os_unsetenv, 1),
 	("wait", os_wait, 0),
@@ -4895,11 +5197,23 @@ unsafe extern "C" fn os_utime(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 			"os.utime expected path and optional times/ns options",
 		);
 	}
-	let path = match path_arg(args[0], "utime") {
-		Ok(path) => path,
-		Err(error) => return error,
+	let fd = if unsafe { crate::types::int::to_bigint_including_bool(args[0]) }.is_some() {
+		match fd_arg(args[0], "utime fd") {
+			Ok(fd) => Some(fd),
+			Err(error) => return error,
+		}
+	} else {
+		None
 	};
-	let c_path = match c_path(&path) {
+	let path = if fd.is_none() {
+		match path_arg(args[0], "utime") {
+			Ok(path) => Some(path),
+			Err(error) => return error,
+		}
+	} else {
+		None
+	};
+	let c_path = match path.as_deref().map(c_path).transpose() {
 		Ok(path) => path,
 		Err(error) => return error,
 	};
@@ -4911,16 +5225,10 @@ unsafe extern "C" fn os_utime(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 			"utime: you may specify either 'times' or 'ns' but not both",
 		);
 	}
-	if args
-		.get(3)
-		.copied()
-		.is_some_and(|value| !is_none_value(value))
-	{
-		return crate::abi::exc::raise_kind_error_text(
-			ExceptionKind::NotImplementedError,
-			"utime: dir_fd is not supported",
-		);
-	}
+	let dir_fd = match optional_fd_arg(args, 3, "utime dir_fd") {
+		Ok(fd) => fd.unwrap_or(libc::AT_FDCWD),
+		Err(error) => return error,
+	};
 	let follow_symlinks = match args.get(4).copied().filter(|value| !is_none_value(*value)) {
 		Some(value) => match truth_arg(value) {
 			Ok(value) => value,
@@ -4928,6 +5236,12 @@ unsafe extern "C" fn os_utime(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 		},
 		None => true,
 	};
+	if fd.is_some() && (dir_fd != libc::AT_FDCWD || !follow_symlinks) {
+		return crate::abi::exc::raise_kind_error_text(
+			ExceptionKind::ValueError,
+			"utime: cannot use fd and dir_fd or follow_symlinks together",
+		);
+	}
 	let mut times = [libc::timespec { tv_sec: 0, tv_nsec: 0 }; 2];
 	let times_ptr = if let Some(ns_value) = ns_arg {
 		// `ns` carries exact integer nanoseconds.
@@ -4939,7 +5253,7 @@ unsafe extern "C" fn os_utime(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 					"utime: 'ns' must be a tuple of two ints",
 				);
 			},
-			Err(message) => return crate::abi::return_null_with_error(message),
+			Err(message) => return raise_type_error(&message),
 		};
 		for (slot, value) in times.iter_mut().zip(values) {
 			let nanos = match int_arg(value, "utime") {
@@ -4959,7 +5273,7 @@ unsafe extern "C" fn os_utime(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 					"utime: 'times' must be either a tuple of two ints or None",
 				);
 			},
-			Err(message) => return crate::abi::return_null_with_error(message),
+			Err(message) => return raise_type_error(&message),
 		};
 		for (slot, value) in times.iter_mut().zip(values) {
 			let seconds = match seconds_float(value, "utime") {
@@ -4980,8 +5294,20 @@ unsafe extern "C" fn os_utime(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 	} else {
 		libc::AT_SYMLINK_NOFOLLOW
 	};
-	if unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times_ptr, flags) } < 0 {
-		return raise_errno(last_errno(), Some(&path));
+	let result = if let Some(fd) = fd {
+		unsafe { libc::futimens(fd, times_ptr) }
+	} else {
+		unsafe {
+			libc::utimensat(
+				dir_fd,
+				c_path.as_ref().expect("path exists without fd").as_ptr(),
+				times_ptr,
+				flags,
+			)
+		}
+	};
+	if result < 0 {
+		return raise_errno(last_errno(), path.as_deref());
 	}
 	unsafe { crate::abi::pon_none() }
 }
@@ -5448,26 +5774,48 @@ unsafe extern "C" fn os_setpriority(argv: *mut *mut PyObject, argc: usize) -> *m
 	unsafe { crate::abi::pon_none() }
 }
 
-/// `os.readlink(path)` over `std::fs::read_link` (`posixpath.realpath`'s
-/// symlink resolution, reached from `sysconfig._safe_realpath`).  Non-link
-/// paths surface the host errno (EINVAL) like `readlink(2)`.
+/// `os.readlink(path, *, dir_fd=None)` over `readlinkat(2)`.
 unsafe extern "C" fn os_readlink(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
 	// SAFETY: Live argument slots per the runtime calling convention.
 	let args = unsafe { call_args(argv, argc) };
-	if args.len() != 1 {
-		return crate::abi::return_null_with_error("os.readlink expected one argument");
+	if !(1..=2).contains(&args.len()) {
+		return crate::abi::return_null_with_error("os.readlink expected one or two arguments");
 	}
-	let path = match path_arg(args[0], "readlink") {
+	let dir_fd = match optional_fd_arg(args, 1, "readlink dir_fd") {
+		Ok(fd) => fd.unwrap_or(libc::AT_FDCWD),
+		Err(error) => return error,
+	};
+	let (path, bytes_result) = match path_arg_with_bytes(args[0], "readlink") {
 		Ok(path) => path,
 		Err(error) => return error,
 	};
-	match std::fs::read_link(&path) {
-		Ok(target) => {
-			let text = target.to_string_lossy();
-			// SAFETY: String allocation helper follows the NULL-sentinel contract.
-			unsafe { pon_const_str(text.as_ptr(), text.len()) }
-		},
-		Err(error) => raise_errno(error.raw_os_error().unwrap_or(libc::EIO), Some(&path)),
+	let c_path = match c_path(&path) {
+		Ok(path) => path,
+		Err(error) => return error,
+	};
+	let mut buffer = vec![0u8; 256];
+	loop {
+		// SAFETY: The path is NUL-terminated and the vector is a writable output
+		// buffer.
+		let count = unsafe {
+			libc::readlinkat(dir_fd, c_path.as_ptr(), buffer.as_mut_ptr().cast(), buffer.len())
+		};
+		if count < 0 {
+			return raise_errno(last_errno(), Some(&path));
+		}
+		let count = count as usize;
+		if count < buffer.len() {
+			return if bytes_result {
+				unsafe { crate::abi::str_::pon_const_bytes(buffer.as_ptr(), count) }
+			} else {
+				let target = String::from_utf8_lossy(&buffer[..count]);
+				unsafe { pon_const_str(target.as_ptr(), target.len()) }
+			};
+		}
+		if buffer.len() >= 1 << 20 {
+			return raise_errno(libc::ENAMETOOLONG, Some(&path));
+		}
+		buffer.resize(buffer.len() * 2, 0);
 	}
 }
 unsafe extern "C" fn os_fchdir(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
@@ -5568,9 +5916,28 @@ fn chown_like(
 	call: unsafe extern "C" fn(*const libc::c_char, libc::uid_t, libc::gid_t) -> libc::c_int,
 ) -> *mut PyObject {
 	let args = unsafe { call_args(argv, argc) };
-	if args.len() != 3 {
-		return crate::abi::return_null_with_error(format!("os.{name} expected three arguments"));
+	let expected = if name == "chown" { 5 } else { 3 };
+	if args.len() != expected {
+		return crate::abi::return_null_with_error(format!(
+			"os.{name} expected {expected} arguments"
+		));
 	}
+	let dir_fd = if name == "chown" {
+		match optional_fd_arg(args, 3, "chown dir_fd") {
+			Ok(fd) => fd.unwrap_or(libc::AT_FDCWD),
+			Err(error) => return error,
+		}
+	} else {
+		libc::AT_FDCWD
+	};
+	let follow_symlinks = if name == "chown" {
+		match truth_arg(args[4]) {
+			Ok(value) => value,
+			Err(error) => return error,
+		}
+	} else {
+		false
+	};
 	let path = match path_arg(args[0], name) {
 		Ok(path) => path,
 		Err(error) => return error,
@@ -5587,7 +5954,21 @@ fn chown_like(
 		Ok(path) => path,
 		Err(error) => return error,
 	};
-	if unsafe { call(c_path.as_ptr(), uid as libc::uid_t, gid as libc::gid_t) } < 0 {
+	let result = if name == "chown" {
+		let flags = if follow_symlinks {
+			0
+		} else {
+			libc::AT_SYMLINK_NOFOLLOW
+		};
+		// SAFETY: NUL-terminated path, integer arguments are converted above.
+		unsafe {
+			libc::fchownat(dir_fd, c_path.as_ptr(), uid as libc::uid_t, gid as libc::gid_t, flags)
+		}
+	} else {
+		// SAFETY: NUL-terminated path, integer arguments are converted above.
+		unsafe { call(c_path.as_ptr(), uid as libc::uid_t, gid as libc::gid_t) }
+	};
+	if result < 0 {
 		return raise_errno(last_errno(), Some(&path));
 	}
 	unsafe { crate::abi::pon_none() }
@@ -5727,9 +6108,14 @@ fn rename_like(argv: *mut *mut PyObject, argc: usize, name: &str) -> *mut PyObje
 	if args.len() < 2 || args.len() > 4 {
 		return crate::abi::return_null_with_error(format!("os.{name} expected two paths"));
 	}
-	if let Err(error) = reject_dir_fd(args, 2, name).and_then(|()| reject_dir_fd(args, 3, name)) {
-		return error;
-	}
+	let src_dir_fd = match optional_fd_arg(args, 2, &format!("{name} src_dir_fd")) {
+		Ok(fd) => fd.unwrap_or(libc::AT_FDCWD),
+		Err(error) => return error,
+	};
+	let dst_dir_fd = match optional_fd_arg(args, 3, &format!("{name} dst_dir_fd")) {
+		Ok(fd) => fd.unwrap_or(libc::AT_FDCWD),
+		Err(error) => return error,
+	};
 	let src = match path_arg(args[0], name) {
 		Ok(path) => path,
 		Err(error) => return error,
@@ -5746,7 +6132,7 @@ fn rename_like(argv: *mut *mut PyObject, argc: usize, name: &str) -> *mut PyObje
 		Ok(path) => path,
 		Err(error) => return error,
 	};
-	if unsafe { libc::rename(c_src.as_ptr(), c_dst.as_ptr()) } < 0 {
+	if unsafe { libc::renameat(src_dir_fd, c_src.as_ptr(), dst_dir_fd, c_dst.as_ptr()) } < 0 {
 		return raise_errno_two(last_errno(), &src, &dst);
 	}
 	unsafe { crate::abi::pon_none() }
@@ -5757,18 +6143,14 @@ unsafe extern "C" fn os_link(argv: *mut *mut PyObject, argc: usize) -> *mut PyOb
 	if args.len() != 5 {
 		return crate::abi::return_null_with_type_error("os.link expected two paths");
 	}
-	if optional_arg(args, 2).is_some() {
-		return crate::abi::exc::raise_kind_error_text(
-			ExceptionKind::NotImplementedError,
-			"os.link: src_dir_fd unavailable on this platform",
-		);
-	}
-	if optional_arg(args, 3).is_some() {
-		return crate::abi::exc::raise_kind_error_text(
-			ExceptionKind::NotImplementedError,
-			"os.link: dst_dir_fd unavailable on this platform",
-		);
-	}
+	let src_dir_fd = match optional_fd_arg(args, 2, "link src_dir_fd") {
+		Ok(fd) => fd.unwrap_or(libc::AT_FDCWD),
+		Err(error) => return error,
+	};
+	let dst_dir_fd = match optional_fd_arg(args, 3, "link dst_dir_fd") {
+		Ok(fd) => fd.unwrap_or(libc::AT_FDCWD),
+		Err(error) => return error,
+	};
 	let follow_symlinks = match truth_arg(args[4]) {
 		Ok(value) => value,
 		Err(error) => return error,
@@ -5794,9 +6176,7 @@ unsafe extern "C" fn os_link(argv: *mut *mut PyObject, argc: usize) -> *mut PyOb
 	} else {
 		0
 	};
-	if unsafe { libc::linkat(libc::AT_FDCWD, c_src.as_ptr(), libc::AT_FDCWD, c_dst.as_ptr(), flags) }
-		< 0
-	{
+	if unsafe { libc::linkat(src_dir_fd, c_src.as_ptr(), dst_dir_fd, c_dst.as_ptr(), flags) } < 0 {
 		return raise_errno_two(last_errno(), &src, &dst);
 	}
 	unsafe { crate::abi::pon_none() }
@@ -5807,9 +6187,10 @@ unsafe extern "C" fn os_symlink(argv: *mut *mut PyObject, argc: usize) -> *mut P
 	if args.len() < 2 || args.len() > 4 {
 		return crate::abi::return_null_with_error("os.symlink expected source and destination");
 	}
-	if let Err(error) = reject_dir_fd(args, 3, "symlink") {
-		return error;
-	}
+	let dir_fd = match optional_fd_arg(args, 3, "symlink dir_fd") {
+		Ok(fd) => fd.unwrap_or(libc::AT_FDCWD),
+		Err(error) => return error,
+	};
 	if let Some(target_is_directory) = optional_arg(args, 2)
 		&& let Err(error) = truth_arg(target_is_directory)
 	{
@@ -5831,7 +6212,7 @@ unsafe extern "C" fn os_symlink(argv: *mut *mut PyObject, argc: usize) -> *mut P
 		Ok(path) => path,
 		Err(error) => return error,
 	};
-	if unsafe { libc::symlink(c_src.as_ptr(), c_dst.as_ptr()) } < 0 {
+	if unsafe { libc::symlinkat(c_src.as_ptr(), dir_fd, c_dst.as_ptr()) } < 0 {
 		return raise_errno(last_errno(), Some(&dst));
 	}
 	unsafe { crate::abi::pon_none() }
@@ -5955,14 +6336,15 @@ unsafe extern "C" fn os_mkfifo(argv: *mut *mut PyObject, argc: usize) -> *mut Py
 		Some(Ok(value)) => value,
 		Some(Err(error)) => return error,
 	};
-	if let Err(error) = reject_dir_fd(args, 2, "mkfifo") {
-		return error;
-	}
+	let dir_fd = match optional_fd_arg(args, 2, "mkfifo dir_fd") {
+		Ok(fd) => fd.unwrap_or(libc::AT_FDCWD),
+		Err(error) => return error,
+	};
 	let c_path = match c_path(&path) {
 		Ok(path) => path,
 		Err(error) => return error,
 	};
-	if unsafe { libc::mkfifo(c_path.as_ptr(), mode as libc::mode_t) } < 0 {
+	if unsafe { libc::mkfifoat(dir_fd, c_path.as_ptr(), mode as libc::mode_t) } < 0 {
 		return raise_errno(last_errno(), Some(&path));
 	}
 	unsafe { crate::abi::pon_none() }
@@ -6847,16 +7229,16 @@ unsafe extern "C" fn os_mknod(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 		Some(Ok(value)) => value,
 		Some(Err(error)) => return error,
 	};
-	if let Err(error) = reject_dir_fd(args, 3, "mknod") {
-		return error;
-	}
+	let dir_fd = match optional_fd_arg(args, 3, "mknod dir_fd") {
+		Ok(fd) => fd.unwrap_or(libc::AT_FDCWD),
+		Err(error) => return error,
+	};
 	let c_path = match c_path(&path) {
 		Ok(path) => path,
 		Err(error) => return error,
 	};
-	if unsafe {
-		libc::mknodat(libc::AT_FDCWD, c_path.as_ptr(), mode as libc::mode_t, device as libc::dev_t)
-	} < 0
+	if unsafe { libc::mknodat(dir_fd, c_path.as_ptr(), mode as libc::mode_t, device as libc::dev_t) }
+		< 0
 	{
 		return raise_errno(last_errno(), Some(&path));
 	}
@@ -6891,6 +7273,45 @@ fn int_arg(object: *mut PyObject, what: &str) -> Result<i64, *mut PyObject> {
 			&format!("{what} must be an integer"),
 		)),
 	}
+}
+
+fn fd_arg(object: *mut PyObject, what: &str) -> Result<libc::c_int, *mut PyObject> {
+	if unsafe { crate::types::bool_::to_bool(object) }.is_some()
+		&& unsafe {
+			crate::capi::warn_ex(
+				crate::abi::exception_type_object(ExceptionKind::RuntimeWarning).cast::<PyObject>(),
+				c"bool is used as a file descriptor",
+				2,
+			)
+		} < 0
+	{
+		return Err(std::ptr::null_mut());
+	}
+	if unsafe { crate::types::int::to_bigint_including_bool(object) }.is_none() {
+		let type_name = unsafe { crate::types::dict::type_name(object) }.unwrap_or("object");
+		let (function, parameter) = what.rsplit_once(' ').unwrap_or((what, "fd"));
+		return Err(raise_type_error(&format!(
+			"{function}: {parameter} should be integer or None, not {type_name}"
+		)));
+	}
+	let value = int_arg(object, what)?;
+	libc::c_int::try_from(value).map_err(|_| {
+		crate::abi::exc::raise_kind_error_text(
+			ExceptionKind::OverflowError,
+			&format!("{what} is too large to fit in a C integer"),
+		)
+	})
+}
+
+fn optional_fd_arg(
+	args: &[*mut PyObject],
+	index: usize,
+	what: &str,
+) -> Result<Option<libc::c_int>, *mut PyObject> {
+	optional_arg(args, index)
+		.filter(|object| !is_none_value(*object))
+		.map(|object| fd_arg(object, what))
+		.transpose()
 }
 
 /// Path argument: accepts str, bytes, and path-like objects returning either.
@@ -7129,19 +7550,6 @@ fn set_fd_cloexec(fd: libc::c_int, cloexec: bool) -> Result<(), i32> {
 	}
 }
 
-/// Honest refusal for the keyword-only fd-relative parameters: CPython
-/// raises NotImplementedError when `dir_fd` is unavailable on a platform,
-/// and pon's capability sets (`os.supports_dir_fd`) are empty.
-fn reject_dir_fd(args: &[*mut PyObject], index: usize, what: &str) -> Result<(), *mut PyObject> {
-	if optional_arg(args, index).is_none() {
-		return Ok(());
-	}
-	Err(crate::abi::exc::raise_kind_error_text(
-		ExceptionKind::NotImplementedError,
-		&format!("{what}: dir_fd unavailable on this platform"),
-	))
-}
-
 /// `os.open(path, flags, mode=0o777, *, dir_fd=None)` over `open(2)`;
 /// returns the raw fd as int.
 unsafe extern "C" fn os_open(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
@@ -7164,16 +7572,18 @@ unsafe extern "C" fn os_open(argv: *mut *mut PyObject, argc: usize) -> *mut PyOb
 		Some(Ok(mode)) => mode,
 		Some(Err(error)) => return error,
 	};
-	if let Err(error) = reject_dir_fd(args, 3, "open") {
-		return error;
-	}
+	let dir_fd = match optional_fd_arg(args, 3, "open dir_fd") {
+		Ok(fd) => fd.unwrap_or(libc::AT_FDCWD),
+		Err(error) => return error,
+	};
 	let c_path = match c_path(&path) {
 		Ok(c_path) => c_path,
 		Err(error) => return error,
 	};
 	// SAFETY: `c_path` is NUL-terminated; the variadic mode argument uses the
 	// default-promoted c_uint width `open(2)` expects.
-	let fd = unsafe { libc::open(c_path.as_ptr(), flags as libc::c_int, mode as libc::c_uint) };
+	let fd =
+		unsafe { libc::openat(dir_fd, c_path.as_ptr(), flags as libc::c_int, mode as libc::c_uint) };
 	if fd < 0 {
 		return raise_errno(last_errno(), Some(&path));
 	}
@@ -7475,13 +7885,17 @@ fn writable_bytes_target(object: *mut PyObject) -> Result<(*mut u8, usize), *mut
 	))
 }
 
-/// `os.unlink(path)` over `unlink(2)`.
+/// `os.unlink(path, *, dir_fd=None)` over `unlinkat(2)`.
 unsafe extern "C" fn os_unlink(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
 	// SAFETY: Live argument slots per the runtime calling convention.
 	let args = unsafe { call_args(argv, argc) };
-	if args.len() != 1 {
-		return crate::abi::return_null_with_error("os.unlink expected one argument");
+	if !(1..=2).contains(&args.len()) {
+		return crate::abi::return_null_with_error("os.unlink expected one or two arguments");
 	}
+	let dir_fd = match optional_fd_arg(args, 1, "unlink dir_fd") {
+		Ok(fd) => fd.unwrap_or(libc::AT_FDCWD),
+		Err(error) => return error,
+	};
 	let path = match path_arg(args[0], "unlink") {
 		Ok(path) => path,
 		Err(error) => return error,
@@ -7491,7 +7905,7 @@ unsafe extern "C" fn os_unlink(argv: *mut *mut PyObject, argc: usize) -> *mut Py
 		Err(error) => return error,
 	};
 	// SAFETY: `c_path` is NUL-terminated.
-	if unsafe { libc::unlink(c_path.as_ptr()) } < 0 {
+	if unsafe { libc::unlinkat(dir_fd, c_path.as_ptr(), 0) } < 0 {
 		return raise_errno(last_errno(), Some(&path));
 	}
 	// SAFETY: Singleton accessor.
@@ -7635,28 +8049,33 @@ unsafe extern "C" fn os_mkdir(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 		Some(Ok(mode)) => mode,
 		Some(Err(error)) => return error,
 	};
-	if let Err(error) = reject_dir_fd(args, 2, "mkdir") {
-		return error;
-	}
+	let dir_fd = match optional_fd_arg(args, 2, "mkdir dir_fd") {
+		Ok(fd) => fd.unwrap_or(libc::AT_FDCWD),
+		Err(error) => return error,
+	};
 	let c_path = match c_path(&path) {
 		Ok(c_path) => c_path,
 		Err(error) => return error,
 	};
 	// SAFETY: `c_path` is NUL-terminated.
-	if unsafe { libc::mkdir(c_path.as_ptr(), mode as libc::mode_t) } < 0 {
+	if unsafe { libc::mkdirat(dir_fd, c_path.as_ptr(), mode as libc::mode_t) } < 0 {
 		return raise_errno(last_errno(), Some(&path));
 	}
 	// SAFETY: Singleton accessor.
 	unsafe { crate::abi::pon_none() }
 }
 
-/// `os.rmdir(path)` over `rmdir(2)`.
+/// `os.rmdir(path, *, dir_fd=None)` over `unlinkat(AT_REMOVEDIR)`.
 unsafe extern "C" fn os_rmdir(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
 	// SAFETY: Live argument slots per the runtime calling convention.
 	let args = unsafe { call_args(argv, argc) };
-	if args.len() != 1 {
-		return crate::abi::return_null_with_error("os.rmdir expected one argument");
+	if !(1..=2).contains(&args.len()) {
+		return crate::abi::return_null_with_error("os.rmdir expected one or two arguments");
 	}
+	let dir_fd = match optional_fd_arg(args, 1, "rmdir dir_fd") {
+		Ok(fd) => fd.unwrap_or(libc::AT_FDCWD),
+		Err(error) => return error,
+	};
 	let path = match path_arg(args[0], "rmdir") {
 		Ok(path) => path,
 		Err(error) => return error,
@@ -7666,33 +8085,42 @@ unsafe extern "C" fn os_rmdir(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 		Err(error) => return error,
 	};
 	// SAFETY: `c_path` is NUL-terminated.
-	if unsafe { libc::rmdir(c_path.as_ptr()) } < 0 {
+	if unsafe { libc::unlinkat(dir_fd, c_path.as_ptr(), libc::AT_REMOVEDIR) } < 0 {
 		return raise_errno(last_errno(), Some(&path));
 	}
 	// SAFETY: Singleton accessor.
 	unsafe { crate::abi::pon_none() }
 }
 
-/// `os.lstat(path, *, dir_fd=None)` over `symlink_metadata` (never follows
-/// the final symlink, exactly `lstat(2)`); `posixpath.lexists` catches the
-/// OSError for missing paths.
+/// `os.lstat(path, *, dir_fd=None)` over `fstatat(AT_SYMLINK_NOFOLLOW)`.
 unsafe extern "C" fn os_lstat(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
 	// SAFETY: Live argument slots per the runtime calling convention.
 	let args = unsafe { call_args(argv, argc) };
 	if !(1..=2).contains(&args.len()) {
 		return crate::abi::return_null_with_error("os.lstat expected one argument");
 	}
+	let dir_fd = match optional_fd_arg(args, 1, "lstat dir_fd") {
+		Ok(fd) => fd.unwrap_or(libc::AT_FDCWD),
+		Err(error) => return error,
+	};
 	let path = match path_arg(args[0], "lstat") {
 		Ok(path) => path,
 		Err(error) => return error,
 	};
-	if let Err(error) = reject_dir_fd(args, 1, "lstat") {
-		return error;
+	let c_path = match c_path(&path) {
+		Ok(path) => path,
+		Err(error) => return error,
+	};
+	let mut raw = std::mem::MaybeUninit::<libc::stat>::uninit();
+	// SAFETY: `c_path` is NUL-terminated and `raw` is an uninitialized output
+	// buffer.
+	if unsafe { libc::fstatat(dir_fd, c_path.as_ptr(), raw.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) }
+		< 0
+	{
+		return raise_errno(last_errno(), Some(&path));
 	}
-	match std::fs::symlink_metadata(&path) {
-		Ok(metadata) => stat_result_object(&metadata),
-		Err(error) => raise_errno(error.raw_os_error().unwrap_or(libc::EIO), Some(&path)),
-	}
+	// SAFETY: fstatat(2) success fills the entire stat structure.
+	stat_result_from_raw(unsafe { raw.assume_init() })
 }
 
 /// `os.scandir(path='.')`: lazy directory iterator yielding `os.DirEntry`

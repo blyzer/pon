@@ -160,6 +160,10 @@ impl AotParityReport {
 			write!(json, ",\n  \"cpython_tag\": \"{}\"", escape_json(tag))
 				.expect("write to String cannot fail");
 		}
+		if let Some(version) = &self.scoreboard.cpython_version {
+			write!(json, ",\n  \"cpython_version\": \"{}\"", escape_json(version))
+				.expect("write to String cannot fail");
+		}
 		json.push_str(",\n  \"results_file\": \"");
 		json.push_str(AOT_PARITY_RESULTS_FILE);
 		json.push_str("\",\n  \"summary\": {\n");
@@ -238,7 +242,7 @@ pub fn run_aot_suite(root: &Path, requested_modules: &[PathBuf]) -> Result<Score
 		return Ok(scoreboard);
 	}
 
-	if !suite::python314_available() {
+	let Some(cpython_version) = suite::python314_version()? else {
 		for (label, _) in modules {
 			scoreboard.push(
 				label,
@@ -247,7 +251,8 @@ pub fn run_aot_suite(root: &Path, requested_modules: &[PathBuf]) -> Result<Score
 			);
 		}
 		return Ok(scoreboard);
-	}
+	};
+	scoreboard.cpython_version = Some(cpython_version);
 
 	let pon_binary = suite::ensure_pon(root)?;
 	let run_dir = aot_run_dir(root)?;
@@ -353,12 +358,13 @@ pub fn run_aot_suite(root: &Path, requested_modules: &[PathBuf]) -> Result<Score
 
 pub fn check_floor(scoreboard: &Scoreboard) -> ratchet::FloorCheck {
 	let floor = ratchet::Floor {
-		cpython_tag:     suite::CPYTHON_TAG.to_owned(),
-		passing_modules: AOT_FLOOR_MODULES
+		cpython_tag:          suite::CPYTHON_TAG.to_owned(),
+		cpython_runtime_line: suite::CPYTHON_RUNTIME_LINE.to_owned(),
+		passing_modules:      AOT_FLOOR_MODULES
 			.iter()
 			.map(|module| (*module).to_owned())
 			.collect(),
-		min_pass_count:  AOT_MIN_PASS_COUNT,
+		min_pass_count:       AOT_MIN_PASS_COUNT,
 	};
 	ratchet::check_floor(&floor, scoreboard)
 }
@@ -371,9 +377,11 @@ pub fn run_aot_parity_suite(root: &Path, requested_modules: &[PathBuf]) -> Resul
 		return Ok(report);
 	}
 
+	let cpython_version = suite::python314_version()?;
+	report.scoreboard.cpython_version = cpython_version.clone();
+	let python_available = cpython_version.is_some();
 	let pon_binary = suite::ensure_pon(root)?;
 	let run_dir = aot_run_dir(root)?;
-	let python_available = suite::python314_available();
 	let timeout = aot_timeout();
 
 	for (index, (label, script)) in modules.into_iter().enumerate() {

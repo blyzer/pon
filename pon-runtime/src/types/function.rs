@@ -11,6 +11,7 @@
 use core::ffi::c_int;
 use std::{
 	collections::{BTreeMap, HashMap, HashSet},
+	hash::{Hash, Hasher},
 	mem, ptr,
 	sync::{LazyLock, Mutex, atomic::Ordering},
 };
@@ -178,7 +179,7 @@ pub fn visit_function_gc_refs(function: *mut PyObject, visitor: &mut dyn FnMut(*
 }
 
 /// Owned, Rust-friendly copy of the C ABI `ParamSpec`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct OwnedParamSpec {
 	/// Interned parameter names in source/slot order, excluding
 	/// `*args`/`**kwargs`.
@@ -236,7 +237,7 @@ const CPY_CO_GENERATOR: u32 = 0x20;
 const CPY_CO_COROUTINE: u32 = 0x80;
 const CPY_CO_ASYNC_GENERATOR: u32 = 0x200;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct FunctionCodeMetadata {
 	name_interned: u32,
 	n_locals:      u32,
@@ -265,6 +266,8 @@ fn function_code_type() -> *mut PyType {
 	static CODE_TYPE: LazyLock<usize> = LazyLock::new(|| {
 		let mut ty = PyType::new(ptr::null(), "code", mem::size_of::<PyFunctionCodeObject>());
 		ty.tp_getattro = Some(function_code_getattro);
+		ty.tp_hash = Some(function_code_hash);
+		ty.tp_richcmp = Some(function_code_richcmp);
 		Box::into_raw(Box::new(ty)) as usize
 	});
 	*CODE_TYPE as *mut PyType
@@ -439,6 +442,188 @@ pub(crate) fn is_function_code_object(object: *mut PyObject) -> bool {
 	!object.is_null()
 		&& crate::tag::is_heap(object)
 		&& unsafe { (*object).ob_type } == function_code_type().cast_const()
+}
+
+/// Encodes the metadata-only code shell used by compiled function objects.
+pub(crate) fn marshal_function_code_object_payload(
+	object: *mut PyObject,
+) -> Result<Option<Vec<u8>>, String> {
+	let object = crate::tag::untag_arg(object);
+	if !is_function_code_object(object) {
+		return Ok(None);
+	}
+	let code = unsafe { &*object.cast::<PyFunctionCodeObject>() };
+	let name = resolve(code.metadata.name_interned)
+		.ok_or_else(|| "code object name is not interned".to_owned())?;
+	let mut payload = vec![1];
+	append_code_string(&mut payload, &name)?;
+	payload.extend_from_slice(&code.metadata.n_locals.to_le_bytes());
+	payload.extend_from_slice(&code.metadata.flags.to_le_bytes());
+	let Some(params) = &code.metadata.params else {
+		payload.push(0);
+		return Ok(Some(payload));
+	};
+	payload.push(1);
+	append_code_count(&mut payload, params.names.len())?;
+	for name in &params.names {
+		append_code_string(
+			&mut payload,
+			&resolve(*name).ok_or_else(|| "code parameter name is not interned".to_owned())?,
+		)?;
+	}
+	for count in [params.positional_only_count, params.positional_count, params.keyword_only_count] {
+		append_code_count(&mut payload, count)?;
+	}
+	for name in [params.varargs_name, params.varkw_name] {
+		if let Some(name) = name {
+			payload.push(1);
+			append_code_string(
+				&mut payload,
+				&resolve(name).ok_or_else(|| "code parameter name is not interned".to_owned())?,
+			)?;
+		} else {
+			payload.push(0);
+		}
+	}
+	Ok(Some(payload))
+}
+
+/// Reconstructs a metadata-only function code shell from its private marshal
+/// payload.
+pub(crate) fn unmarshal_function_code_object_payload(
+	payload: &[u8],
+) -> Result<*mut PyObject, String> {
+	if payload.first() != Some(&1) {
+		return Err("invalid Pon function-code marshal payload".to_owned());
+	}
+	let mut offset = 1;
+	let name = take_code_string(payload, &mut offset)?;
+	let n_locals = take_code_u32(payload, &mut offset)?;
+	let flags = take_code_u32(payload, &mut offset)?;
+	let params = match take_code_byte(payload, &mut offset)? {
+		0 => None,
+		1 => {
+			let count = take_code_count(payload, &mut offset)?;
+			let mut names = Vec::with_capacity(count);
+			for _ in 0..count {
+				names.push(intern(&take_code_string(payload, &mut offset)?));
+			}
+			let positional_only_count = take_code_count(payload, &mut offset)?;
+			let positional_count = take_code_count(payload, &mut offset)?;
+			let keyword_only_count = take_code_count(payload, &mut offset)?;
+			let varargs_name = take_code_optional_name(payload, &mut offset)?;
+			let varkw_name = take_code_optional_name(payload, &mut offset)?;
+			if positional_only_count + positional_count + keyword_only_count != names.len() {
+				return Err("invalid Pon function-code parameter counts".to_owned());
+			}
+			Some(OwnedParamSpec {
+				names,
+				positional_only_count,
+				positional_count,
+				keyword_only_count,
+				varargs_name,
+				varkw_name,
+			})
+		},
+		_ => return Err("invalid Pon function-code parameter marker".to_owned()),
+	};
+	if offset != payload.len() {
+		return Err("trailing bytes in Pon function-code marshal payload".to_owned());
+	}
+	Ok(Box::into_raw(Box::new(PyFunctionCodeObject {
+		ob_base:   PyObjectHeader::new(function_code_type()),
+		metadata:  FunctionCodeMetadata { name_interned: intern(&name), n_locals, flags, params },
+		overrides: Vec::new(),
+	}))
+	.cast::<PyObject>())
+}
+
+fn append_code_count(payload: &mut Vec<u8>, count: usize) -> Result<(), String> {
+	let count = u32::try_from(count).map_err(|_| "code metadata is too large".to_owned())?;
+	payload.extend_from_slice(&count.to_le_bytes());
+	Ok(())
+}
+
+fn append_code_string(payload: &mut Vec<u8>, value: &str) -> Result<(), String> {
+	append_code_count(payload, value.len())?;
+	payload.extend_from_slice(value.as_bytes());
+	Ok(())
+}
+
+fn take_code_byte(payload: &[u8], offset: &mut usize) -> Result<u8, String> {
+	let value = *payload
+		.get(*offset)
+		.ok_or_else(|| "truncated Pon function-code marshal payload".to_owned())?;
+	*offset += 1;
+	Ok(value)
+}
+
+fn take_code_u32(payload: &[u8], offset: &mut usize) -> Result<u32, String> {
+	let end = offset
+		.checked_add(4)
+		.ok_or_else(|| "invalid Pon function-code marshal payload".to_owned())?;
+	let bytes: [u8; 4] = payload
+		.get(*offset..end)
+		.ok_or_else(|| "truncated Pon function-code marshal payload".to_owned())?
+		.try_into()
+		.map_err(|_| "invalid Pon function-code marshal payload".to_owned())?;
+	*offset = end;
+	Ok(u32::from_le_bytes(bytes))
+}
+
+fn take_code_count(payload: &[u8], offset: &mut usize) -> Result<usize, String> {
+	usize::try_from(take_code_u32(payload, offset)?)
+		.map_err(|_| "Pon code metadata count is too large".to_owned())
+}
+
+fn take_code_string(payload: &[u8], offset: &mut usize) -> Result<String, String> {
+	let length = take_code_count(payload, offset)?;
+	let end = offset
+		.checked_add(length)
+		.ok_or_else(|| "invalid Pon function-code marshal payload".to_owned())?;
+	let value = payload
+		.get(*offset..end)
+		.ok_or_else(|| "truncated Pon function-code marshal payload".to_owned())?;
+	*offset = end;
+	String::from_utf8(value.to_vec()).map_err(|_| "Pon code metadata string is not UTF-8".to_owned())
+}
+
+fn take_code_optional_name(payload: &[u8], offset: &mut usize) -> Result<Option<u32>, String> {
+	match take_code_byte(payload, offset)? {
+		0 => Ok(None),
+		1 => Ok(Some(intern(&take_code_string(payload, offset)?))),
+		_ => Err("invalid Pon function-code optional name".to_owned()),
+	}
+}
+
+unsafe extern "C" fn function_code_richcmp(
+	left: *mut PyObject,
+	right: *mut PyObject,
+	op: c_int,
+) -> *mut PyObject {
+	let left = crate::tag::untag_arg(left);
+	let right = crate::tag::untag_arg(right);
+	let equal = is_function_code_object(right)
+		&& unsafe {
+			let left = &*left.cast::<PyFunctionCodeObject>();
+			let right = &*right.cast::<PyFunctionCodeObject>();
+			left.metadata == right.metadata && left.overrides == right.overrides
+		};
+	match op {
+		2 => crate::types::bool_::from_bool(equal),
+		3 => crate::types::bool_::from_bool(!equal),
+		_ => crate::types::bool_::from_bool(false),
+	}
+}
+
+unsafe extern "C" fn function_code_hash(object: *mut PyObject) -> isize {
+	let object = crate::tag::untag_arg(object);
+	let code = unsafe { &*object.cast::<PyFunctionCodeObject>() };
+	let mut hasher = std::collections::hash_map::DefaultHasher::new();
+	code.metadata.hash(&mut hasher);
+	code.overrides.hash(&mut hasher);
+	let hash = hasher.finish() as isize;
+	if hash == -1 { -2 } else { hash }
 }
 
 /// co_* keyword names accepted by `code.replace(**kwargs)` — the CPython

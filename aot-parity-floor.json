@@ -1,5 +1,6 @@
 {
   "cpython_tag": "v3.14.0",
+  "cpython_runtime_line": "3.14",
   "passing_modules": [
     "corpus/import_as_submodule.py",
     "corpus/module_dir.py",

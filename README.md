@@ -4,7 +4,7 @@
 
 # pon
 
-`pon` is a JIT & AoT native compiler and runtime for Python 3.14, written in Rust. There is no interpreter and no bytecode: every module is parsed with the ruff parser, lowered to one shared IR, and compiled to machine code through Cranelift — either just-in-time inside the process (`pon run`) or ahead-of-time into a standalone native executable (`pon build`). Memory is managed by a Green Tea garbage collector instead of reference counting, and correctness is enforced by a byte-exact differential harness against CPython v3.14.0.
+`pon` is a JIT & AoT native compiler and runtime for Python 3.14, written in Rust. There is no interpreter and no bytecode: every module is parsed with the ruff parser, lowered to one shared IR, and compiled to machine code through Cranelift — either just-in-time inside the process (`pon run`) or ahead-of-time into a standalone native executable (`pon build`). Memory is managed by a Green Tea garbage collector instead of reference counting, and correctness is enforced by a byte-exact differential harness against stable CPython 3.14.x using the vendored v3.14.0 corpus.
 
 The end goal is the bun/v8 of Python: a runtime that passes the CPython test suite, runs a multi-tier JIT well past CPython, ships single-binary executables, and includes batteries (package manager, tooling) out of the box. The project is under heavy active development — see [Status](#status) for what is true today versus where it is going.
 
@@ -103,7 +103,7 @@ All dependencies are declared once in the root `Cargo.toml` under `[workspace.de
 
 ## Conformance & testing
 
-The correctness contract is differential: a corpus module passes only if `pon` produces **byte-identical output** to CPython v3.14.0 (`TZ=UTC`, `PYTHONHASHSEED=0`). Passing sets are ratcheted into committed floor files, and CI fails on any regression below the floor.
+The correctness contract is differential: a corpus module passes only if `pon` produces **byte-identical output** to stable CPython 3.14.x (`TZ=UTC`, `PYTHONHASHSEED=0`) against the vendored v3.14.0 corpus. Reports record the actual interpreter patch version separately from the source tag; floors declare the `3.14` runtime line. Passing sets are ratcheted into committed floor files, and CI fails on any regression below the floor.
 
 | Suite | What it measures | Committed floor |
 | --- | --- | --- |
@@ -148,7 +148,7 @@ These pins are settled workspace-wide and enforced by `Cargo.lock` / `rust-toolc
 | Backend | all `cranelift-*` crates `=0.133.1`, lockstep |
 | Bignum | `num-bigint 0.4.6` behind `PyLong` |
 | CLIF flags | `preserve_frame_pointers=true`; `is_pic=false` JIT / `is_pic=true` AoT |
-| Reference | CPython v3.14.0, pinned in `pon-conformance/vendor/cpython-3.14/REVISION` |
+| Reference | CPython stable 3.14.x; vendored sources pinned to v3.14.0 in `pon-conformance/vendor/cpython-3.14/REVISION` |
 
 ## Status
 
