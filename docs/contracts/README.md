@@ -14,6 +14,7 @@ implementation change; see the [ADR rules](../adr/README.md).
 | [GC and threading](gc-threading.md) | Object/tag rules, roots, collector handshake, no-GIL boundary, and current stress-test limits. |
 | [Ahead-of-time builds](aot.md) | Static module closure, linking, dynamic-code opt-in, skipped modules, and qualification. |
 | [Conformance evidence](conformance.md) | Pinned differential environment, JIT/AoT floors, gate composition, and claims the tests do not establish. |
+| [Native OS and POSIX](native-os-posix.md) | Current host filesystem/process APIs, fd-relative capability metadata, `stat_result`, `os.popen` limits, and platform caveats. |
 | [Source-distribution build contract](package-building.md) | Current sdist-to-wheel flow, PEP 517 hooks, build isolation, caching, and the exact Flit fixture bridge. |
 
 The generated-code/embedder ABI is documented separately by

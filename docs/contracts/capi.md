@@ -106,6 +106,13 @@ by source compilation alone. This is not a claim that arbitrary native
 extensions are thread-safe or that no-GIL hardening is complete; concurrent
 package support requires its own tests.
 
+`PyErr_WarnEx` routes through the Python `warnings` module. When an active
+module context provides `__file__`, Pon uses `warnings.warn_explicit` with that
+filename and the current runtime source line; calls without a Python frame use
+the synthetic `<sys>:0` location. Otherwise the ordinary `warnings.warn`
+stack-level path is used. This is source-location attribution for Pon's
+current C-API bridge, not evidence of broader CPython warning-ABI compatibility.
+
 ## Claims and qualification gates
 
 A package may be called **Pon-rebuildable** only when its source build uses

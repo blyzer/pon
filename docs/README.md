@@ -25,6 +25,9 @@ proposed work. Use this authority order when records disagree:
 - [Designs](designs/) — implementation-oriented proposals and comparative
   assessments.
 - [Contracts](contracts/) — current public and runtime-facing contracts.
+- [Native OS/POSIX contract](contracts/native-os-posix.md) and
+  [implementation map](designs/native-os-posix.md) — host filesystem/process
+  behavior, capability reporting, and platform-specific qualification limits.
 - [Code-change audit](codebase/branch-change-audit.md) — source changes in
   this branch versus the checked-in upstream baseline and their documentation
   disposition.

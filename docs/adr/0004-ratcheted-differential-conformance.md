@@ -35,6 +35,10 @@ environment and stores passing modules in committed floor files.
 - A green floor proves only the listed corpus and configured checks. It does
   not establish arbitrary package, C-extension, or full CPython test-suite
   compatibility.
+- The vendored CPython source revision and the oracle executable version are
+  separate evidence. Verify and report the executable actually used; a
+  `cpython_tag` copied from the vendored revision is not sufficient runtime
+  provenance.
 
 ## Evidence and implementation map
 

@@ -55,8 +55,10 @@ The focused runtime tests in `pon-runtime/src/tag.rs` cover zero and signed
 boundary round trips, out-of-range rejection, heap and reserved-pattern
 classification, `NULL` pass-through, helper normalization, and agreement with
 the GC tag constants. `pon-codegen/src/baseline.rs` checks direct materializing
-of an in-range literal. These tests establish representation behavior, not
-complete Python integer conformance or a performance result.
+of an in-range literal. `pon-runtime/src/abi/seq.rs` also guards that
+`sequence_to_vec` rejects a tagged small integer without dereferencing it.
+These tests establish representation behavior, not complete Python integer
+conformance or a performance result.
 
 Changes to this representation require the focused runtime/codegen tests and
 the applicable JIT/AoT differential gates. GC-root or threading changes also

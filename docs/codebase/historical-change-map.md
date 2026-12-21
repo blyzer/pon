@@ -47,6 +47,19 @@ their fixtures, manifests, and gate scripts. A change touching multiple areas
 appears in more than one historical cluster where its architectural concern
 crosses boundaries.
 
+## Working-tree implementation follow-up (2026-12-20)
+
+The following source changes are present in the working tree after the
+2026-12-19 committed-history snapshot above. They are uncommitted and therefore
+are not included in its commit counts or attributed to a commit author.
+
+| Current source delta | Observed behavior | Documentation disposition |
+| --- | --- | --- |
+| `pon-runtime/src/native/os.rs`, `native/posix.rs`, and `native/sysconfigdata.rs` | Add fd-relative host filesystem operations, `os`/`posix` capability publication, `stat_result` sequence behavior, and read-mode buffered `os.popen`. | [Native OS/POSIX contract](../contracts/native-os-posix.md) and [implementation map](../designs/native-os-posix.md); no new ADR because this records current implementation and limits, not an evidenced cross-platform guarantee. |
+| `pon-conformance/src/full.rs`, `suite.rs`, and CPython-backed gate entry points | Prime the installed CPython oracle's build configuration before loading vendored `sysconfig` sources, so platform capability guards use the oracle binary's `HAVE_*` values; preflight now requires `python3.14` to report exactly 3.14.0 before comparisons. The previous host runtime was 3.14.8, which the new guard rejects. | [Conformance contract](../contracts/conformance.md) and [implementation map](../designs/native-os-posix.md#oracle-metadata-and-vendored-tests), distinguishing oracle build-metadata priming from exact-version validation. |
+| `pon-runtime/src/abi/seq.rs` | Add a regression that rejects tagged integer `34` as a sequence without dereferencing an immediate value. | Existing [value-representation contract](../contracts/value-representation.md) and [runtime ABI contract](../contracts/runtime-abi.md); no new architectural decision. |
+| `pon-runtime/src/abi.rs` and `pon-runtime/src/capi/err.rs` | Resolve the active module filename and use it with the current source line for C-API warning attribution when available. | Existing [C-extension contract](../contracts/capi.md); warning location is a behavior detail within the existing boundary. |
+
 ## What should and should not become an ADR
 
 The durable records are deliberately few:
