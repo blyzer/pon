@@ -24,11 +24,14 @@ execution-mode decision.
 ## Dynamic-code policy
 
 Ordinary AoT links `libpon_runtime.a` and does not promise availability of
-`compile`, `eval`, `exec`, or `ast.parse`. A build that explicitly permits
-dynamic code and reaches an allowed dynamic sink can link
-`libpon_aot_dynamic.a`; that archive installs parser/JIT hooks before runtime
-entry. Dynamic-code support is therefore an explicit build capability with an
-additional runtime dependency, not an automatic property of every AoT binary.
+`compile`, `eval`, `exec`, or `ast.parse`, or imports of Python source created
+after the build. `--allow-dynamic` explicitly selects
+`libpon_aot_dynamic.a`, even when no dynamic-code sink is visible in the static
+closure. That archive installs parser/JIT and source-module-loader hooks before
+runtime entry, so runtime-created pure-Python modules can be compiled when
+imported. Dynamic-code and runtime source-import support are optional build
+capabilities with additional runtime cost, not automatic properties of every
+AoT binary.
 
 ## Link and portability limits
 
@@ -46,6 +49,9 @@ embedded.
 - Test the default and dynamic-enabled modes independently.
 - Run the AoT parity floor for semantic evidence; a successful link is only
   build evidence.
+- Read the [AoT parity triage](../designs/aot-parity-triage.md) when a report
+  contains runtime failures or refusals; do not convert either category into a
+  passing floor without resolving or explicitly scoping the behavior.
 - Keep package installation and C-extension qualification separate from
   executable construction; see the
   [source-distribution build contract](package-building.md) and

@@ -247,3 +247,4 @@ pon-conformance/corpus/cpython/subprocess_input_roundtrip.py
 pon-conformance/corpus/cpython/type_mro_method.py
 pon-conformance/corpus/cpython/typing_namedtuple_construct.py
 pon-conformance/corpus/cpython/varargs_keyword_binding.py
+pon-conformance/corpus/cpython/marshal_function_code_shell.py

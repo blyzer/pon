@@ -2381,6 +2381,10 @@ fn is_text_io_wrapper_receiver(positional: &[*mut PyObject]) -> bool {
 	first_positional_type_name(positional) == Some("TextIOWrapper")
 }
 
+fn is_bytesio_receiver(positional: &[*mut PyObject]) -> bool {
+	matches!(first_positional_type_name(positional), Some("BytesIO" | "_io.BytesIO"))
+}
+
 pub(crate) fn bind_native_keywords_for_name(
 	name: &str,
 	positional: &[*mut PyObject],
@@ -2431,6 +2435,16 @@ pub(crate) fn bind_native_keywords_for_name(
 			"TextIOWrapper",
 			&["self", "buffer", "encoding", "errors", "newline", "line_buffering", "write_through"],
 			7,
+		),
+		// `_io.BytesIO(initial_bytes=b"...")`: `tp_new` consumes the
+		// initial buffer and native `__init__` is a no-op, but the bound
+		// native method still needs its signature to accept the keyword.
+		"__init__" if is_bytesio_receiver(positional) => bind_optional_named_keywords(
+			positional,
+			keywords,
+			"BytesIO",
+			&["self", "initial_bytes"],
+			2,
 		),
 		// `re.Pattern.sub(repl, string, count=0)` and `subn` share a shape.
 		"sub" | "subn" if is_re_pattern_receiver(positional) => bind_optional_named_keywords(

@@ -27,9 +27,10 @@ attribute undocumented rationale to the upstream author.
 3. Generate native code through Cranelift and have JIT and AoT code call the
    same Pon runtime helper ABI; do not create independent runtime semantics for
    the two deployment modes.
-4. Keep ordinary AoT builds free of the parser/JIT machinery needed by
-   `eval`/`exec`. Include those dynamic-code hooks only when the build opts in
-   with `--allow-dynamic` and the reachable program requires them.
+4. Keep ordinary AoT builds free of parser/JIT machinery. `--allow-dynamic`
+   explicitly selects the optional dynamic archive, including when source
+   modules may be created or discovered only at runtime; do not add this cost
+   to ordinary builds implicitly.
 
 ## Consequences
 

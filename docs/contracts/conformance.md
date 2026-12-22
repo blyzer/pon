@@ -74,11 +74,31 @@ The suites are independent meters:
 For `cpython-full`, per-test `ok`, `FAIL`, `ERROR`, and `skip` outcomes are
 distinct. In particular, `oracle=ok` versus `pon=skip` is a coverage difference,
 not a passed differential test, even though `unittest` itself counts a skip as
-non-failing. A killed process or malformed outcome block is also not a valid
-zero-mismatch result. The suite's fail/unsupported scoreboard records do not
-by themselves make the command exit nonzero; use and inspect the scoreboard,
-and use `--check-floor` for the committed ratchet. An exit code of zero alone
-does not establish that the per-test vectors matched.
+non-failing. One narrowly scoped exception is
+`test.test_marshal.CodeTestCase.test_same_filename_used`: CPython marks it as an
+implementation detail specific to CPython, and Pon records that exact reason as
+`skip-cpython-only`. When CPython also skipped a test, the comparator treats
+that marker as an equivalent skip outcome; it does not treat it as equivalent
+to a CPython pass, except for that exact pinned test/reason pair. Pon's
+supported function-code-shell marshal contract is independently exercised by
+`marshal_function_code_shell.py` in the shared corpus. The skipped test checks
+CPython's `co_filename` object identity across a parent and nested code object
+after marshal round-tripping; Pon's code-shell representation does not claim
+CPython bytecode or code-object graph identity. Other skips remain differential
+mismatches. A killed process or malformed outcome block is also not a valid
+zero-mismatch result. The suite's fail/unsupported scoreboard
+records do not by themselves make the command exit nonzero; use and inspect the
+scoreboard, and use `--check-floor` for the committed ratchet. An exit code of
+zero alone does not establish that the per-test vectors matched.
+
+In the current `test_marshal` run, Pon reports 15 skips and the CPython 3.14.8
+oracle reports 14. Six C-API tests skip on Pon because they are CPython-specific;
+the oracle skips the same six because this interpreter was built without
+`_testcapi`. Both sides also skip one `_testinternalcapi` test and seven
+large-value tests whose memory requirements exceed the host's available
+resources. The one additional Pon skip is `test_same_filename_used`, explained
+above; these counts and memory thresholds can differ by interpreter build and
+machine.
 
 ## Change rules
 

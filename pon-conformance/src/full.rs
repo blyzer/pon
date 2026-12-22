@@ -79,7 +79,10 @@ class _Result(unittest.TestResult):
 
     def addSkip(self, test, reason):
         super().addSkip(test, reason)
-        self.outcomes[test.id()] = "skip"
+        if reason == "implementation detail specific to cpython":
+            self.outcomes[test.id()] = "skip-cpython-only"
+        else:
+            self.outcomes[test.id()] = "skip"
 
     def addExpectedFailure(self, test, err):
         super().addExpectedFailure(test, err)
@@ -114,7 +117,8 @@ def main():
 main()
 "#;
 
-const OUTCOME_STRINGS: &[&str] = &["ok", "FAIL", "ERROR", "skip", "xfail", "xpass"];
+const OUTCOME_STRINGS: &[&str] =
+	&["ok", "FAIL", "ERROR", "skip", "skip-cpython-only", "xfail", "xpass"];
 
 /// Sorted per-test outcome vector: test id → outcome string (§5.4).
 type Outcomes = BTreeMap<String, String>;
@@ -705,6 +709,17 @@ fn parse_outcome_block(stdout: &[u8], dotted: &str) -> std::result::Result<Outco
 // ---------------------------------------------------------------------------
 
 const ABSENT: &str = "absent";
+const CPYTHON_ONLY_SCOPE_TEST: &str = "test.test_marshal.CodeTestCase.test_same_filename_used";
+const CPYTHON_ONLY_SCOPE_REGRESSION: &str =
+	"pon-conformance/corpus/cpython/marshal_function_code_shell.py";
+
+fn is_documented_cpython_only_skip(id: &str, oracle: &str, pon: &str) -> bool {
+	id == CPYTHON_ONLY_SCOPE_TEST && oracle == "ok" && pon == "skip-cpython-only"
+}
+
+fn is_equivalent_skip_outcome(oracle: &str, pon: &str) -> bool {
+	matches!(oracle, "skip" | "skip-cpython-only") && matches!(pon, "skip" | "skip-cpython-only")
+}
 
 /// Decision-table rows 8–10 given both parsed vectors.
 fn classify_vectors(
@@ -730,12 +745,25 @@ fn classify_vectors(
 			differing.push((id, ABSENT, pon_outcome));
 		}
 	}
+	let cpython_only_skips = differing
+		.iter()
+		.filter(|(id, oracle, pon)| is_documented_cpython_only_skip(id, oracle, pon))
+		.count();
+	differing.retain(|&(id, oracle, pon)| {
+		!is_documented_cpython_only_skip(id, oracle, pon) && !is_equivalent_skip_outcome(oracle, pon)
+	});
 	differing.sort_unstable();
 
 	let vectors_equal = differing.is_empty();
 	// Row 8.
 	if vectors_equal && oracle_exit == pon_exit {
-		return (Status::Pass, None);
+		let detail = (cpython_only_skips > 0).then(|| {
+			format!(
+				"{cpython_only_skips} CPython-only test(s) not applicable to Pon; supported \
+				 code-shell marshal behavior is covered by `{CPYTHON_ONLY_SCOPE_REGRESSION}`"
+			)
+		});
+		return (Status::Pass, detail);
 	}
 
 	// Row 9: matched + covered divergence entry.
@@ -944,11 +972,12 @@ mod tests {
 
 	#[test]
 	fn outcome_block_parser_takes_last_block_and_validates() {
-		let good = b"noise\nPONTEST BEGIN test.test_x\nPONTEST ok test.test_x.T.a\nPONTEST FAIL test.test_x.T.b\nPONTEST END 2\ntrailing";
+		let good = b"noise\nPONTEST BEGIN test.test_x\nPONTEST ok test.test_x.T.a\nPONTEST FAIL test.test_x.T.b\nPONTEST skip-cpython-only test.test_x.T.c\nPONTEST END 3\ntrailing";
 		let vector = parse_outcome_block(good, "test.test_x").expect("well-formed");
-		assert_eq!(vector.len(), 2);
+		assert_eq!(vector.len(), 3);
 		assert_eq!(vector["test.test_x.T.a"], "ok");
 		assert_eq!(vector["test.test_x.T.b"], "FAIL");
+		assert_eq!(vector["test.test_x.T.c"], "skip-cpython-only");
 
 		// A test that prints a fake block: only the LAST block is parsed.
 		let doubled = b"PONTEST BEGIN test.test_x\nPONTEST ok fake\nPONTEST END 1\nPONTEST BEGIN test.test_x\nPONTEST END 0\n";
@@ -1037,6 +1066,43 @@ mod tests {
 		let (status, detail) = classify_vectors(&base, 0, &base.clone(), 1, &target, &partial);
 		assert_eq!(status, Status::Fail);
 		assert_eq!(detail.as_deref(), Some("exit mismatch: oracle=0 pon=1"));
+	}
+
+	#[test]
+	fn only_the_pinned_cpython_only_marshal_test_is_scope_limited() {
+		let empty = Ledger::default();
+		let target = unit("test.test_marshal");
+		let id = CPYTHON_ONLY_SCOPE_TEST;
+		let oracle = outcomes(&[(id, "ok")]);
+		let pon = outcomes(&[(id, "skip-cpython-only")]);
+
+		let (status, detail) = classify_vectors(&oracle, 0, &pon, 0, &target, &empty);
+		assert_eq!(status, Status::Pass);
+		assert_eq!(
+			detail.as_deref(),
+			Some(
+				"1 CPython-only test(s) not applicable to Pon; supported code-shell marshal behavior \
+				 is covered by `pon-conformance/corpus/cpython/marshal_function_code_shell.py`"
+			)
+		);
+
+		let ordinary_skip = outcomes(&[(id, "skip")]);
+		assert_eq!(classify_vectors(&oracle, 0, &ordinary_skip, 0, &target, &empty).0, Status::Fail);
+
+		let unrelated_skip =
+			outcomes(&[("test.test_marshal.CodeTestCase.other", "skip-cpython-only")]);
+		assert_eq!(classify_vectors(&oracle, 0, &unrelated_skip, 0, &target, &empty).0, Status::Fail);
+
+		let cpython_skip = outcomes(&[(id, "skip")]);
+		let pon_cpython_only_skip = outcomes(&[(id, "skip-cpython-only")]);
+		assert_eq!(
+			classify_vectors(&cpython_skip, 0, &pon_cpython_only_skip, 0, &target, &empty).0,
+			Status::Pass
+		);
+		assert_eq!(
+			classify_vectors(&pon_cpython_only_skip, 0, &pon_cpython_only_skip, 0, &target, &empty).0,
+			Status::Pass
+		);
 	}
 
 	#[test]
