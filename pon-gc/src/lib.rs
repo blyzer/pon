@@ -310,6 +310,25 @@ pub extern "C" fn pon_gc_write_barrier(slot: *mut *mut u8, new: *mut u8) {
 	WriteBarrier::record(slot, new);
 }
 
+/// Records the current contents of `count` consecutive slots starting at
+/// `slots`, equivalent to calling [`pon_gc_write_barrier`] on each slot after
+/// all of them were written.
+///
+/// Generated code uses this for large argument arrays: one call per element is
+/// a safepoint each, and every element still waiting to be stored is live
+/// across all of them, so compiling an `n`-element array cost `n` squared.
+///
+/// # Safety
+///
+/// `slots` must be valid for reads of `count` consecutive `*mut u8` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pon_gc_write_barrier_range(slots: *mut *mut u8, count: usize) {
+	for index in 0..count {
+		let slot = unsafe { slots.add(index) };
+		WriteBarrier::record(slot, unsafe { slot.read() });
+	}
+}
+
 /// A raw slot update captured by the no-GIL write barrier.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WriteBarrierRecord {
@@ -2428,5 +2447,21 @@ mod tests {
 		let mut state = heap.lock_state();
 		assert_eq!(state.color_of(first), Some(MarkColor::White));
 		assert_eq!(state.color_of(second), Some(MarkColor::Black));
+	}
+
+	#[test]
+	fn range_write_barrier_records_every_heap_slot_in_order() {
+		let _guard = reset_write_barrier_for_test();
+		let mut slots = [0x1000 as *mut u8, tagged_small_int(7), ptr::null_mut(), 0x2000 as *mut u8];
+
+		WriteBarrier::begin_concurrent_marking();
+		unsafe { pon_gc_write_barrier_range(slots.as_mut_ptr(), slots.len()) };
+		WriteBarrier::end_concurrent_marking();
+
+		let recorded: Vec<usize> = WriteBarrier::drain_records()
+			.iter()
+			.map(|record| record.new_value().addr())
+			.collect();
+		assert_eq!(recorded, vec![0x1000, 0x2000], "heap pointers only, in slot order");
 	}
 }

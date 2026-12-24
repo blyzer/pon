@@ -331,6 +331,7 @@ fn runtime_message() -> String {
 fn register_threading_symbols(builder: &mut JITBuilder) {
 	builder.symbol(pon_codegen::FT_SAFEPOINT_POLL, jit_safepoint_poll as *const u8);
 	builder.symbol(pon_codegen::FT_GC_WRITE_BARRIER, jit_gc_write_barrier as *const u8);
+	builder.symbol(pon_codegen::FT_GC_WRITE_BARRIER_RANGE, jit_gc_write_barrier_range as *const u8);
 	builder.symbol(pon_codegen::FT_GC_STOP_REQUESTED, jit_gc_stop_requested as *const u8);
 }
 
@@ -340,6 +341,10 @@ unsafe extern "C" fn jit_safepoint_poll() -> i32 {
 
 unsafe extern "C" fn jit_gc_write_barrier(slot: *mut *mut PyObject, new: *mut PyObject) {
 	pon_gc::WriteBarrier::record(slot.cast::<*mut u8>(), new.cast::<u8>());
+}
+
+unsafe extern "C" fn jit_gc_write_barrier_range(slots: *mut *mut PyObject, count: usize) {
+	unsafe { pon_gc::pon_gc_write_barrier_range(slots.cast::<*mut u8>(), count) };
 }
 
 unsafe extern "C" fn jit_gc_stop_requested() -> bool {

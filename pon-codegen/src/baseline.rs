@@ -256,12 +256,17 @@ pub(crate) struct HelperFuncRefs {
 	pub(crate) deopt_note:            FuncRef,
 	pub(crate) safepoint_poll:        FuncRef,
 	pub(crate) gc_write_barrier:      FuncRef,
+	pub(crate) gc_write_barrier_range: FuncRef,
 }
 
 pub(crate) struct LowerState {
 	pub(crate) values:        HashMap<IrValue, ir::Value>,
 	pub(crate) locals:        Vec<Variable>,
 	pub(crate) local_defined: Vec<bool>,
+	/// Parameter slots proven bound for the whole function: never deleted, so
+	/// `LoadLocal` needs no unbound check and no helper call.  Only populated
+	/// for very large frames; see [`mark_bound_parameters`].
+	pub(crate) bound_params:  Vec<bool>,
 	/// Explicit per-local frame slots mirroring every named-local store.
 	///
 	/// Conservative collection scans frame memory, never registers, so a
@@ -292,6 +297,7 @@ impl LowerState {
 			locals:        Vec::with_capacity(local_count),
 			local_shadow:  Vec::with_capacity(local_count),
 			local_defined: vec![false; local_count],
+			bound_params:  vec![false; local_count],
 			cells:         HashMap::new(),
 			next_cell_id:  0,
 			last_value:    None,
@@ -479,6 +485,7 @@ pub fn compile_function<M: Module>(
 		ir,
 		ptr_ty,
 	)?;
+	mark_bound_parameters(&mut state, ir, entry_arg_count);
 	emit_safepoint_poll(&mut builder, &helper_refs, exception_exit);
 
 	let block_map: Vec<(pon_ir::ir::BlockId, ir::Block)> = ir
@@ -1127,6 +1134,7 @@ pub(crate) fn declare_helper_refs<M: Module>(
 		deopt_note: module.declare_func_in_func(helpers.deopt_note, func),
 		safepoint_poll: module.declare_func_in_func(helpers.safepoint_poll, func),
 		gc_write_barrier: module.declare_func_in_func(helpers.gc_write_barrier, func),
+		gc_write_barrier_range: module.declare_func_in_func(helpers.gc_write_barrier_range, func),
 	}
 }
 
@@ -1161,6 +1169,47 @@ pub(crate) fn parameter_bindings(
 		bindings.push((argv_slot, keyword_only_local + function.params.keyword_only_count));
 	}
 	bindings
+}
+
+/// Frames with at least this many locals skip the per-load unbound check for
+/// parameters that are never deleted.
+///
+/// Every `LoadLocal` is a helper call and therefore a safepoint, and every
+/// safepoint records the values live across it.  A function that keeps `n`
+/// parameters live until a final call (`namedtuple`'s generated `__new__`
+/// with 150,000 fields) costs `n` safepoints times `n` live values to compile.
+/// Ordinary functions stay far below this and keep the checked helper.
+pub(crate) const BOUND_PARAM_LOCALS_THRESHOLD: usize = 512;
+
+/// Marks parameters that can never be unbound inside `function`.
+///
+/// A parameter is bound at entry and only `del` unbinds it, so a function
+/// without `DeleteLocal` for that slot can load it directly.  The loaded
+/// value may be a tagged immediate: every helper accepts those (see
+/// `untag_prelude!`), exactly as it does for any other SSA value.
+pub(crate) fn mark_bound_parameters(
+	state: &mut LowerState,
+	function: &Function,
+	entry_arg_count: usize,
+) {
+	if function.n_locals < BOUND_PARAM_LOCALS_THRESHOLD {
+		return;
+	}
+	let mut deleted = vec![false; function.n_locals];
+	for block in &function.blocks {
+		for inst in &block.insts {
+			if let InstKind::DeleteLocal(slot) = &inst.kind {
+				if let Some(flag) = deleted.get_mut(slot.0 as usize) {
+					*flag = true;
+				}
+			}
+		}
+	}
+	for (_, local_slot) in parameter_bindings(function, entry_arg_count) {
+		if local_slot < deleted.len() && !deleted[local_slot] {
+			state.bound_params[local_slot] = true;
+		}
+	}
 }
 
 pub(crate) fn initialize_parameter_locals(
@@ -2105,14 +2154,32 @@ pub(crate) fn build_call_argv(
 		align_shift: ptr_bytes.trailing_zeros() as u8,
 		key:         None,
 	});
+	// A barrier call per element is a safepoint per element, with every element
+	// not yet stored live across it: quadratic to compile.  Large arrays store
+	// everything first and record the whole run with one call.
+	let batched = args.len() > BATCHED_BARRIER_ARRAY_LEN;
 	for (index, arg) in args.iter().enumerate() {
 		let value = state.value(*arg)?;
 		let offset = offset_i32(index * ptr_bytes)?;
-		store_stack_pyobject(builder, helpers, slot, offset, value, ptr_ty);
+		if batched {
+			builder.ins().stack_store(value, slot, offset);
+		} else {
+			store_stack_pyobject(builder, helpers, slot, offset, value, ptr_ty);
+		}
 	}
 	let addr = builder.ins().stack_addr(ptr_ty, slot, 0);
+	if batched {
+		let count = builder.ins().iconst(ptr_ty, args.len() as i64);
+		builder
+			.ins()
+			.call(helpers.gc_write_barrier_range, &[addr, count]);
+	}
 	Ok(PyObjectArray::slot(addr, slot, size))
 }
+
+/// Argument arrays longer than this record their write barrier once for the
+/// whole array instead of once per element.
+const BATCHED_BARRIER_ARRAY_LEN: usize = 32;
 
 fn store_stack_pyobject(
 	builder: &mut FunctionBuilder<'_>,
@@ -2336,12 +2403,18 @@ mod tests {
 			_new: *mut pon_runtime::object::PyObject,
 		) {
 		}
+		unsafe extern "C" fn write_barrier_range(
+			_slots: *mut *mut pon_runtime::object::PyObject,
+			_count: usize,
+		) {
+		}
 		unsafe extern "C" fn stop_requested() -> bool {
 			false
 		}
 
 		builder.symbol(crate::FT_SAFEPOINT_POLL, safepoint_poll as *const u8);
 		builder.symbol(crate::FT_GC_WRITE_BARRIER, write_barrier as *const u8);
+		builder.symbol(crate::FT_GC_WRITE_BARRIER_RANGE, write_barrier_range as *const u8);
 		builder.symbol(crate::FT_GC_STOP_REQUESTED, stop_requested as *const u8);
 	}
 
@@ -2651,6 +2724,102 @@ mod tests {
 			selector_for_known_or_future_unary_op(None),
 			Err(CodegenError::Unsupported("unary op"))
 		));
+	}
+
+	fn wide_function(n_locals: usize, delete_last: bool) -> IrModule {
+		let mut insts: Vec<Inst> = (0..n_locals)
+			.map(|slot| Inst::new(Value(slot as u32), InstKind::LoadLocal(LocalId(slot as u32))))
+			.collect();
+		if delete_last {
+			insts.push(Inst::new(
+				Value(n_locals as u32),
+				InstKind::DeleteLocal(LocalId(n_locals as u32 - 1)),
+			));
+		}
+		IrModule {
+			functions: vec![Function {
+				name: "wide".to_owned(),
+				arity: n_locals,
+				is_coroutine: false,
+				is_generator: false,
+				is_async_generator: false,
+				params: Default::default(),
+				n_locals,
+				blocks: vec![Block { id: BlockId(0), insts, term: Terminator::Return(Value(0)) }],
+			}],
+			main:      FunctionId(0),
+			names:     vec![],
+		}
+	}
+
+	/// Helper calls in the rendered function body (the module's declaration
+	/// list printed ahead of it also names every helper, so count `call`s).
+	fn call_count(clif: &str) -> usize {
+		clif
+			.lines()
+			.filter(|line| line.contains("= call ") || line.trim_start().starts_with("call "))
+			.count()
+	}
+
+	#[test]
+	fn wide_functions_load_bound_parameters_without_a_helper_call() {
+		let narrow = call_count(&compiled_clif(&wide_function(8, false), 0));
+		let wide = call_count(&compiled_clif(&wide_function(BOUND_PARAM_LOCALS_THRESHOLD, false), 0));
+
+		assert!(narrow >= 8, "narrow frames keep one checked load per local, saw {narrow}");
+		assert!(
+			wide < 16,
+			"wide frames load bound parameters directly, saw {wide} calls for \
+			 {BOUND_PARAM_LOCALS_THRESHOLD} loads"
+		);
+	}
+
+	#[test]
+	fn wide_functions_still_check_parameters_that_are_deleted() {
+		let plain =
+			call_count(&compiled_clif(&wide_function(BOUND_PARAM_LOCALS_THRESHOLD, false), 0));
+		let deleted =
+			call_count(&compiled_clif(&wide_function(BOUND_PARAM_LOCALS_THRESHOLD, true), 0));
+
+		// The deleted slot keeps its checked load, and the `del` itself is a call.
+		assert_eq!(deleted, plain + 2, "plain {plain}, with a deleted parameter {deleted}");
+	}
+
+	fn wide_tuple(n: usize) -> IrModule {
+		let mut insts: Vec<Inst> = (0..n)
+			.map(|slot| Inst::new(Value(slot as u32), InstKind::LoadLocal(LocalId(slot as u32))))
+			.collect();
+		insts.push(Inst::new(Value(n as u32), InstKind::BuildTuple {
+			elts: (0..n).map(|slot| Value(slot as u32)).collect(),
+		}));
+		IrModule {
+			functions: vec![Function {
+				name:               "wide_tuple".to_owned(),
+				arity:              n,
+				is_coroutine:       false,
+				is_generator:       false,
+				is_async_generator: false,
+				params:             Default::default(),
+				n_locals:           n,
+				blocks:             vec![Block {
+					id: BlockId(0),
+					insts,
+					term: Terminator::Return(Value(n as u32)),
+				}],
+			}],
+			main:      FunctionId(0),
+			names:     vec![],
+		}
+	}
+
+	#[test]
+	fn large_argument_arrays_record_one_write_barrier() {
+		let small = call_count(&compiled_clif(&wide_tuple(8), 0));
+		let large = call_count(&compiled_clif(&wide_tuple(BOUND_PARAM_LOCALS_THRESHOLD), 0));
+
+		// Eight elements keep a barrier call each; a wide array adds a constant.
+		assert!(small >= 8 + 8, "small arrays barrier per element, saw {small}");
+		assert!(large < 24, "large arrays batch the barrier, saw {large} calls");
 	}
 
 	#[test]
