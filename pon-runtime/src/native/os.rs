@@ -1117,9 +1117,7 @@ unsafe extern "C" fn popen_stream_close(argv: *mut *mut PyObject, argc: usize) -
 	}
 	let close =
 		unsafe { crate::abi::pon_get_attr(popen.stream, intern("close"), std::ptr::null_mut()) };
-	if close.is_null()
-		|| unsafe { crate::abi::pon_call(close, std::ptr::null_mut(), 0) }.is_null()
-	{
+	if close.is_null() || unsafe { crate::abi::pon_call(close, std::ptr::null_mut(), 0) }.is_null() {
 		return std::ptr::null_mut();
 	}
 	if popen.returncode == 0 {
