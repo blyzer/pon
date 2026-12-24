@@ -76,6 +76,9 @@ pub fn concat(left: &str, right: &str) -> String {
 /// Repeats a Python string, saturating negative counts to the empty string.
 #[must_use]
 pub fn repeat(text: &str, count: isize) -> String {
+	if text.is_empty() {
+		return String::new();
+	}
 	let count = usize::try_from(count).unwrap_or(0);
 	let mut out = String::with_capacity(text.len().saturating_mul(count));
 	for _ in 0..count {

@@ -1035,6 +1035,22 @@ fn raise_slice_error(message: String) -> *mut PyObject {
 
 /// Sequence-repeat count failures: non-int counts are CPython TypeError;
 /// counts beyond the index range are OverflowError.
+/// Whether repeating `len` bytes `count` times can be allocated. The repeat
+/// helpers allocate infallibly, so a result this large must be refused first:
+/// a failed allocation there aborts the process.
+fn repeat_fits(len: usize, count: isize) -> bool {
+	const ALWAYS_FITS: usize = 1 << 20;
+	match len.checked_mul(count.max(0) as usize) {
+		Some(total) if total <= ALWAYS_FITS => true,
+		Some(total) => Vec::<u8>::new().try_reserve_exact(total).is_ok(),
+		None => false,
+	}
+}
+
+fn raise_repeat_too_large() -> *mut PyObject {
+	raise_typed(ExceptionKind::MemoryError, "repeated sequence is too large")
+}
+
 fn raise_repeat_error(message: String) -> *mut PyObject {
 	if message == "repeat count is out of range" {
 		raise_typed(ExceptionKind::OverflowError, &message)
@@ -2394,6 +2410,7 @@ pub unsafe extern "C" fn pon_str_repeat(value: *mut PyObject, count: isize) -> *
 				}
 				super::surrogate::alloc(out)
 			},
+			None if !repeat_fits(text.len(), count) => raise_repeat_too_large(),
 			None => alloc_str_object(&str_type::repeat(&text, count)),
 		},
 		Err(message) => super::return_null_with_error(message),
@@ -2420,6 +2437,7 @@ pub unsafe extern "C" fn pon_bytes_concat(
 pub unsafe extern "C" fn pon_bytes_repeat(value: *mut PyObject, count: isize) -> *mut PyObject {
 	crate::untag_prelude!(value);
 	super::catch_object_helper(|| match expect_bytes_like(value) {
+		Ok(bytes) if !repeat_fits(bytes.len(), count) => raise_repeat_too_large(),
 		Ok(bytes) => as_object_ptr(bytes_type::boxed_bytes(&bytes_type::repeat(&bytes, count))),
 		Err(message) => super::return_null_with_error(message),
 	})
@@ -2447,6 +2465,7 @@ pub unsafe extern "C" fn pon_bytearray_concat(
 pub unsafe extern "C" fn pon_bytearray_repeat(value: *mut PyObject, count: isize) -> *mut PyObject {
 	crate::untag_prelude!(value);
 	super::catch_object_helper(|| match expect_bytes_like(value) {
+		Ok(bytes) if !repeat_fits(bytes.len(), count) => raise_repeat_too_large(),
 		Ok(bytes) => {
 			as_object_ptr(bytearray_type::boxed_bytearray(&bytearray_type::repeat(&bytes, count)))
 		},
@@ -4746,6 +4765,10 @@ fn bytearray_assign_slice(
 	if indices.step == 1 {
 		bytearray_type::set_slice(array, indices.start as usize, indices.stop as usize, replacement);
 		return Ok(());
+	}
+	// As in CPython, assigning nothing to a stepped slice deletes it.
+	if replacement.is_empty() {
+		return bytearray_delete_slice(object, key);
 	}
 	if replacement.len() != indices.len {
 		return Err("attempt to assign bytes of different size to extended slice".to_owned());

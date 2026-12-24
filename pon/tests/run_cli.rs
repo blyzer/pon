@@ -1081,9 +1081,9 @@ else:
 
 #[cfg(unix)]
 #[test]
-fn array_slices_may_end_before_they_start() {
+fn slices_may_end_before_they_start() {
 	assert_script_passes(
-		"pon-array-slices",
+		"pon-slices",
 		r#"
 from array import array
 def make(): return array("h", range(5))
@@ -1095,6 +1095,35 @@ a[3:1] = array("h", [9])
 assert a.tolist() == [0, 1, 2, 9, 3, 4]
 a[2:4] = array("h")
 assert a.tolist() == [0, 1, 3, 4]
+items = [0, 1, 2, 3]
+assert items[3:1] == []
+del items[3:1]
+items[3:1] = [9]
+assert items == [0, 1, 2, 9, 3]
+items[2:0] = []
+assert items == [0, 1, 2, 9, 3]
+def raises(kind, action):
+    try:
+        action()
+    except kind:
+        return True
+    return False
+assert raises(ValueError, lambda: items.__setitem__(slice(None, None, 2), [1]))
+import sys
+assert raises(MemoryError, lambda: [0, 1] * sys.maxsize)
+assert raises(MemoryError, lambda: (0,) * (sys.maxsize // 4))
+assert [] * sys.maxsize == []
+for data in ("ab", b"ab", bytearray(b"ab")):
+    assert raises(MemoryError, lambda: data * sys.maxsize), data
+    assert raises(MemoryError, lambda: data * (sys.maxsize // 4)), data
+    assert len(data * 1_000_000) == 2_000_000
+    assert not data[:0] * sys.maxsize
+a = make()
+a[::2] = array("h")
+assert a.tolist() == [1, 3]
+data = bytearray(b"abcd")
+data[::2] = b""
+assert data == b"bd"
 "#,
 	);
 }

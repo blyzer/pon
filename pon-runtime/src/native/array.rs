@@ -884,6 +884,11 @@ fn array_assign_slice(
 		array.data.splice(start..stop, replacement);
 		return Ok(());
 	}
+	// As in CPython's `array`, assigning nothing to a stepped slice deletes it.
+	if replacement_len == 0 {
+		array_delete_slice(array, indices);
+		return Ok(());
+	}
 	if replacement_len != indices.len {
 		return Err(format!(
 			"attempt to assign array of size {} to extended slice of size {}",
