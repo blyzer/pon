@@ -329,12 +329,19 @@ pub fn merge_shards(root: &Path, dir: &Path) -> Result<Scoreboard> {
 	let units = discover_units(&root.join(suite::CPYTHON_VENDOR_DIR).join("Lib/test"))?;
 	check_ledger_staleness(&ledger::load_ledger(root)?, &units)?;
 	let mut merged = Scoreboard::new("cpython-full", Some(suite::cpython_revision(root)));
-	for entry in fs::read_dir(dir)? {
+	for (index, entry) in fs::read_dir(dir)?.enumerate() {
 		let path = entry?.path();
 		let part: Scoreboard = serde_json::from_reader(fs::File::open(&path)?)
 			.with_context(|| format!("invalid scoreboard {}", path.display()))?;
 		if part.suite != merged.suite || part.cpython_tag != merged.cpython_tag {
 			bail!("unexpected suite or CPython revision in {}", path.display());
+		}
+		// The floor checks the oracle's version, so carry it over; one report
+		// cannot describe shards that ran against different interpreters.
+		if index == 0 {
+			merged.cpython_version = part.cpython_version;
+		} else if part.cpython_version != merged.cpython_version {
+			bail!("CPython runtime version differs between shards in {}", path.display());
 		}
 		merged.records.extend(part.records);
 	}
@@ -1076,13 +1083,27 @@ mod tests {
 		for (i, unit) in units.iter().enumerate() {
 			parts[i % 2].push(unit.dotted.clone(), Status::Pass, None);
 		}
+		for part in &mut parts {
+			part.cpython_version = Some("3.14.0".to_owned());
+		}
 		let write = |index: usize, part: &Scoreboard| {
 			fs::write(dir.join(format!("{index}.json")), part.to_json()).unwrap()
 		};
 		write(0, &parts[0]);
 		assert!(merge_shards(&root, &dir).is_err());
 		write(1, &parts[1]);
-		assert_eq!(merge_shards(&root, &dir).unwrap().pass_count(), units.len());
+		let merged = merge_shards(&root, &dir).unwrap();
+		assert_eq!(merged.pass_count(), units.len());
+		// The merged report must satisfy the version check the floor applies.
+		assert_eq!(merged.cpython_version.as_deref(), Some("3.14.0"));
+		let check = crate::ratchet::check_floor(&crate::ratchet::Floor::default_floor(), &merged);
+		assert!(check.is_ok(), "{}", check.message());
+		for version in [Some("3.14.1".to_owned()), None] {
+			let mut other = parts[1].clone();
+			other.cpython_version = version;
+			write(1, &other);
+			assert!(merge_shards(&root, &dir).is_err());
+		}
 		let mut wrong = parts[1].clone();
 		wrong.records[0]
 			.module
