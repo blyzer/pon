@@ -172,9 +172,19 @@ pub fn from_i64(value: i64) -> *mut PyObject {
 	unsafe { abi::pon_const_int(value) }
 }
 
+/// Whether the running code may convert past `sys.set_int_max_str_digits()`.
+///
+/// `decimal` is served by the pure-Python `_pydecimal`, which stores
+/// coefficients as text and so converts through `str(int)` and `int(str)`.
+/// CPython's C `_decimal` has no such limit, so `_pydecimal` is exempt here.
+/// Call this only once the limit is exceeded: it looks up the calling function.
+fn digit_limit_exempt() -> bool {
+	crate::abi::current_defining_module() == Some(crate::intern::intern("_pydecimal"))
+}
+
 pub(crate) fn bigint_to_decimal_string(value: &BigInt) -> Result<String, String> {
 	let limit = crate::native::sys::int_max_str_digits();
-	if limit != 0 && decimal_digits_definitely_exceed(value, limit) {
+	if limit != 0 && decimal_digits_definitely_exceed(value, limit) && !digit_limit_exempt() {
 		let message = format!(
 			"Exceeds the limit ({limit} digits) for integer string conversion; use \
 			 sys.set_int_max_str_digits() to increase the limit"
@@ -184,7 +194,7 @@ pub(crate) fn bigint_to_decimal_string(value: &BigInt) -> Result<String, String>
 	}
 	let text = value.to_str_radix(10);
 	let digits = text.strip_prefix('-').unwrap_or(&text).len();
-	if limit != 0 && digits > limit {
+	if limit != 0 && digits > limit && !digit_limit_exempt() {
 		let message = format!(
 			"Exceeds the limit ({limit} digits) for integer string conversion; use \
 			 sys.set_int_max_str_digits() to increase the limit"
@@ -528,6 +538,9 @@ fn input_digit_limit_error(digits: &str, base: u32) -> Option<String> {
 		}
 		count += 1;
 		if count > limit {
+			if digit_limit_exempt() {
+				return None;
+			}
 			return Some(format!(
 				"Exceeds the limit ({limit} digits) for integer string conversion: value has {count} \
 				 digits; use sys.set_int_max_str_digits() to increase the limit"

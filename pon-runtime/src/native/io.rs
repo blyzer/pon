@@ -4520,12 +4520,12 @@ fn fspath_coerce(obj: *mut PyObject) -> Result<Option<std::path::PathBuf>, OpenE
 	}
 	let ty = unsafe { (*raw).ob_type.cast_mut() };
 	if unsafe { type_::unicode_text(raw) }.is_none()
-		&& !bytes_::is_bytes_type(ty)
+		&& !super::os::bytes_path(raw)
 		&& unsafe { crate::descr::lookup_in_type(ty, crate::intern::intern("__fspath__")) }.is_null()
 	{
 		return Ok(None);
 	}
-	let bytes = super::os::path_bytes(raw).map_err(|_| OpenError::Pending)?;
+	let bytes = super::os::path_bytes(raw, "open").map_err(|_| OpenError::Pending)?;
 	if bytes.contains(&0) {
 		return Err(OpenError::Value("embedded null byte".to_owned()));
 	}

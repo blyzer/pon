@@ -245,10 +245,74 @@ struct FunctionCodeMetadata {
 	params:        Option<OwnedParamSpec>,
 }
 
+/// Which function body a code shell describes. Shells carry no bytecode, so
+/// this is what separates two functions with the same name and signature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CodeBody {
+	/// Tier-0 entry address: fixed for a function's life, and shared by every
+	/// function made from the same `def`.
+	Entry(usize),
+	/// A body marshalled by another process; it matches only itself.
+	Foreign { process: u64, id: u64 },
+}
+
+/// Bodies marshalled by this process. Payloads name a body by its position
+/// here, so they do not expose code addresses.
+#[derive(Default)]
+struct MarshalledBodies {
+	entries: Vec<usize>,
+	ids:     HashMap<usize, u64>,
+}
+
+static MARSHALLED_BODIES: LazyLock<Mutex<MarshalledBodies>> = LazyLock::new(Mutex::default);
+
+/// Random per-process tag telling this process's marshalled bodies from others.
+fn marshal_process_tag() -> u64 {
+	use std::hash::BuildHasher;
+	static TAG: LazyLock<u64> =
+		LazyLock::new(|| std::collections::hash_map::RandomState::new().hash_one(0_u8));
+	*TAG
+}
+
+impl CodeBody {
+	fn to_marshal(self) -> (u64, u64) {
+		match self {
+			Self::Entry(entry) => {
+				let mut bodies = MARSHALLED_BODIES
+					.lock()
+					.unwrap_or_else(|poison| poison.into_inner());
+				let next = bodies.entries.len() as u64;
+				let id = *bodies.ids.entry(entry).or_insert(next);
+				if id == next {
+					bodies.entries.push(entry);
+				}
+				(marshal_process_tag(), id)
+			},
+			Self::Foreign { process, id } => (process, id),
+		}
+	}
+
+	fn from_marshal(process: u64, id: u64) -> Self {
+		if process == marshal_process_tag() {
+			let bodies = MARSHALLED_BODIES
+				.lock()
+				.unwrap_or_else(|poison| poison.into_inner());
+			if let Some(&entry) = usize::try_from(id)
+				.ok()
+				.and_then(|index| bodies.entries.get(index))
+			{
+				return Self::Entry(entry);
+			}
+		}
+		Self::Foreign { process, id }
+	}
+}
+
 #[repr(C)]
 struct PyFunctionCodeObject {
 	ob_base:   PyObjectHeader,
 	metadata:  FunctionCodeMetadata,
+	body:      CodeBody,
 	/// co_* attribute replacements installed by `code.replace(**kwargs)`:
 	/// `(interned co_* name, replacement object)` pairs, last write wins.
 	/// Values are raw unrooted addresses — the accepted `FUNCTION_RECORDS`
@@ -429,6 +493,8 @@ fn alloc_code_object(function: *mut PyObject) -> *mut PyObject {
 	Box::into_raw(Box::new(PyFunctionCodeObject {
 		ob_base:   PyObjectHeader::new(function_code_type()),
 		metadata:  code_metadata_for_function(function),
+		// SAFETY: Callers pass a live function object; NULL was rejected above.
+		body:      CodeBody::Entry(unsafe { (*function.cast::<PyFunction>()).code } as usize),
 		overrides: Vec::new(),
 	}))
 	.cast::<PyObject>()
@@ -459,6 +525,9 @@ pub(crate) fn marshal_function_code_object_payload(
 	append_code_string(&mut payload, &name)?;
 	payload.extend_from_slice(&code.metadata.n_locals.to_le_bytes());
 	payload.extend_from_slice(&code.metadata.flags.to_le_bytes());
+	let (process, body_id) = code.body.to_marshal();
+	payload.extend_from_slice(&process.to_le_bytes());
+	payload.extend_from_slice(&body_id.to_le_bytes());
 	let Some(params) = &code.metadata.params else {
 		payload.push(0);
 		return Ok(Some(payload));
@@ -500,11 +569,14 @@ pub(crate) fn unmarshal_function_code_object_payload(
 	let name = take_code_string(payload, &mut offset)?;
 	let n_locals = take_code_u32(payload, &mut offset)?;
 	let flags = take_code_u32(payload, &mut offset)?;
+	let process = take_code_u64(payload, &mut offset)?;
+	let body_id = take_code_u64(payload, &mut offset)?;
 	let params = match take_code_byte(payload, &mut offset)? {
 		0 => None,
 		1 => {
 			let count = take_code_count(payload, &mut offset)?;
-			let mut names = Vec::with_capacity(count);
+			// The count is untrusted: grow as names are read, not up front.
+			let mut names = Vec::new();
 			for _ in 0..count {
 				names.push(intern(&take_code_string(payload, &mut offset)?));
 			}
@@ -533,6 +605,7 @@ pub(crate) fn unmarshal_function_code_object_payload(
 	Ok(Box::into_raw(Box::new(PyFunctionCodeObject {
 		ob_base:   PyObjectHeader::new(function_code_type()),
 		metadata:  FunctionCodeMetadata { name_interned: intern(&name), n_locals, flags, params },
+		body:      CodeBody::from_marshal(process, body_id),
 		overrides: Vec::new(),
 	}))
 	.cast::<PyObject>())
@@ -571,6 +644,12 @@ fn take_code_u32(payload: &[u8], offset: &mut usize) -> Result<u32, String> {
 	Ok(u32::from_le_bytes(bytes))
 }
 
+fn take_code_u64(payload: &[u8], offset: &mut usize) -> Result<u64, String> {
+	let low = take_code_u32(payload, offset)?;
+	let high = take_code_u32(payload, offset)?;
+	Ok(u64::from(low) | (u64::from(high) << 32))
+}
+
 fn take_code_count(payload: &[u8], offset: &mut usize) -> Result<usize, String> {
 	usize::try_from(take_code_u32(payload, offset)?)
 		.map_err(|_| "Pon code metadata count is too large".to_owned())
@@ -607,7 +686,9 @@ unsafe extern "C" fn function_code_richcmp(
 		&& unsafe {
 			let left = &*left.cast::<PyFunctionCodeObject>();
 			let right = &*right.cast::<PyFunctionCodeObject>();
-			left.metadata == right.metadata && left.overrides == right.overrides
+			left.metadata == right.metadata
+				&& left.body == right.body
+				&& left.overrides == right.overrides
 		};
 	match op {
 		2 => crate::types::bool_::from_bool(equal),
@@ -621,6 +702,7 @@ unsafe extern "C" fn function_code_hash(object: *mut PyObject) -> isize {
 	let code = unsafe { &*object.cast::<PyFunctionCodeObject>() };
 	let mut hasher = std::collections::hash_map::DefaultHasher::new();
 	code.metadata.hash(&mut hasher);
+	code.body.hash(&mut hasher);
 	code.overrides.hash(&mut hasher);
 	let hash = hasher.finish() as isize;
 	if hash == -1 { -2 } else { hash }
@@ -740,6 +822,7 @@ unsafe extern "C" fn function_code_replace_trampoline(
 	Box::into_raw(Box::new(PyFunctionCodeObject {
 		ob_base: PyObjectHeader::new(function_code_type()),
 		metadata: code.metadata.clone(),
+		body: code.body,
 		overrides,
 	}))
 	.cast::<PyObject>()
