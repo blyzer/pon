@@ -1,0 +1,381 @@
+import gc, sys
+
+def churn():
+    junk = [[i] for i in range(3000)]
+    gc.collect()
+    junk = {i: str(i) for i in range(500)}
+    gc.collect()
+
+def c_re_match():
+    import re
+    m = re.match(r"(\w+)-(\d+)", "abc-123 tail")
+    churn()
+    return (m.group(1), m.group(2), m.span(), m.groups())
+
+def c_re_pattern():
+    import re
+    p = re.compile(r"(?P<a>\d+)\s*(?P<b>[a-z]+)")
+    churn()
+    return (p.findall("1 a 22 bb 333 ccc"), p.pattern, p.sub(lambda m: m.group("b").upper(), "1 a 2 b"))
+
+def c_re_iter():
+    import re
+    it = re.finditer(r"\d+", "a1b22c333")
+    churn()
+    return [m.group() for m in it]
+
+def c_re_split_sub():
+    import re
+    churn()
+    return (re.split(r"[,;]\s*", "a, b;c,d"), re.sub(r"(\d)", r"<\1>", "a1b2"))
+
+def c_csv():
+    import csv, io
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    churn()
+    w.writerow(["a", "b c", 'd"e'])
+    w.writerow([1, 2.5, None])
+    r = csv.reader(io.StringIO(buf.getvalue()))
+    churn()
+    return list(r)
+
+def c_csv_dict():
+    import csv, io
+    r = csv.DictReader(io.StringIO("x,y\n1,2\n3,4\n"))
+    churn()
+    return [dict(row) for row in r]
+
+def c_tee():
+    import itertools
+    a, b = itertools.tee(iter(range(10)))
+    churn()
+    return (list(a), list(b))
+
+def c_itertools():
+    import itertools
+    g = itertools.groupby("aabbbc")
+    p = itertools.product("ab", repeat=2)
+    ch = itertools.chain([1, 2], (3, 4))
+    s = itertools.islice(itertools.count(5), 4)
+    z = itertools.zip_longest("ab", "xyz", fillvalue="-")
+    acc = itertools.accumulate([1, 2, 3, 4])
+    churn()
+    return ([(k, len(list(v))) for k, v in g], list(p), list(ch), list(s), list(z), list(acc))
+
+def c_functools():
+    import functools
+    part = functools.partial(lambda a, b, c: (a, b, c), 1, c=3)
+    key = functools.cmp_to_key(lambda x, y: (x > y) - (x < y))
+    @functools.lru_cache(maxsize=None)
+    def sq(n):
+        return [n * n]
+    churn()
+    return (part(2), sorted([3, 1, 2], key=key), sq(4), sq(4), functools.reduce(lambda a, b: a + b, range(5)))
+
+def c_collections():
+    import collections
+    dq = collections.deque([1, 2, 3], maxlen=5)
+    od = collections.OrderedDict([("a", [1]), ("b", [2])])
+    P = collections.namedtuple("P", "x y")
+    cm = collections.ChainMap({"a": [1]}, {"b": [2]})
+    cnt = collections.Counter("abracadabra")
+    dd = collections.defaultdict(list)
+    dd["k"].append([1])
+    churn()
+    dq.append(4)
+    return (list(dq), list(od.items()), P(1, [2]), dict(cm), cnt.most_common(2), dict(dd))
+
+def c_operator():
+    import operator
+    ig = operator.itemgetter(1, 0)
+    ag = operator.attrgetter("real")
+    mc = operator.methodcaller("upper")
+    churn()
+    return (ig("ab"), ag(3), mc("x"))
+
+def c_super_property():
+    class A:
+        def f(self):
+            return ["A"]
+        @property
+        def p(self):
+            return [self._v]
+        @p.setter
+        def p(self, v):
+            self._v = v
+    class B(A):
+        def f(self):
+            return super().f() + ["B"]
+    b = B()
+    s = super(B, b)
+    churn()
+    b.p = [9]
+    return (b.f(), s.f(), b.p)
+
+def c_weakref():
+    import weakref
+    class O:
+        pass
+    o = O()
+    r = weakref.ref(o)
+    d = weakref.WeakValueDictionary()
+    d["k"] = o
+    churn()
+    return (r() is o, d["k"] is o)
+
+def c_io_struct_json():
+    import io, struct, json
+    b = io.BytesIO(b"abc")
+    sio = io.StringIO("line1\nline2\n")
+    st = struct.Struct("<I2s")
+    churn()
+    return (b.read(), sio.readlines(), st.unpack(st.pack(7, b"ab")), json.loads(json.dumps({"a": [1, 2, {"b": None}]})))
+
+def c_heapq_bisect():
+    import heapq, bisect
+    h = [5, 3, 8, 1]
+    heapq.heapify(h)
+    churn()
+    out = [heapq.heappop(h) for _ in range(len(h))]
+    return (out, bisect.bisect([1, 3, 5], 4))
+
+def c_builtins_iters():
+    e = enumerate("abc")
+    z = zip("ab", [[1], [2]])
+    m = map(lambda x: [x], range(3))
+    f = filter(None, [0, 1, 2])
+    r = reversed([1, 2, 3])
+    churn()
+    return (list(e), list(z), list(m), list(f), list(r), sorted("cba", key=lambda c: [c]))
+
+def c_generators():
+    def gen(n):
+        for i in range(n):
+            yield [i]
+    g = gen(4)
+    next(g)
+    churn()
+    return list(g)
+
+def c_contextlib():
+    import contextlib
+    @contextlib.contextmanager
+    def cm():
+        yield [1]
+    with cm() as v:
+        churn()
+        return v
+
+def c_string_methods():
+    s = "a,b,c"
+    f = s.split
+    churn()
+    return (f(","), "x".join(["1", "2"]), "abc".upper, )[:2]
+
+def c_str_format():
+    t = "{} {name}"
+    churn()
+    return t.format([1], name=[2])
+
+def c_dict_views():
+    d = {"a": [1], "b": [2]}
+    k, v, i = d.keys(), d.values(), d.items()
+    churn()
+    return (list(k), list(v), list(i))
+
+def c_set_frozen():
+    s = {1, 2, 3}
+    fs = frozenset([4, 5])
+    churn()
+    return (sorted(s | fs), sorted(s & {2, 3}))
+
+def c_exceptions():
+    try:
+        try:
+            raise ValueError([1])
+        except ValueError as e:
+            churn()
+            raise KeyError("k") from e
+    except KeyError as k:
+        return (k.args, k.__cause__.args)
+
+def c_class_attrs():
+    class K:
+        x = [1]
+        @staticmethod
+        def s():
+            return [2]
+        @classmethod
+        def c(cls):
+            return [cls.x]
+        def m(self):
+            return [3]
+    k = K()
+    f = K.s
+    g = K.c
+    h = k.m
+    churn()
+    return (f(), g(), h(), K.x)
+
+def c_temp_bound_method():
+    out = []
+    def w(n):
+        churn()
+        return [n]
+    for k in range(3):
+        out.append(w(k))
+    return out
+
+def c_deque_entries():
+    from collections import deque
+    d = deque()
+    for i in range(40):
+        d.append([i, str(i)])
+    churn()
+    d.appendleft(["front"])
+    churn()
+    return (len(d), d[0], d[-1], [e[0] for e in list(d)[1:5]])
+
+def c_deque_iterators():
+    from collections import deque
+    def fwd():
+        q = deque([[1], [2], [3]])
+        it = iter(q)
+        del q
+        churn()
+        return [x[0] for x in it]
+    def back():
+        q = deque([[1], [2], [3]])
+        it = reversed(q)
+        del q
+        churn()
+        return [x[0] for x in it]
+    return (fwd(), back())
+
+def c_deque_maxlen_dropped():
+    from collections import deque
+    d = deque(maxlen=3)
+    for i in range(10):
+        d.append([i])
+        if i % 3 == 0:
+            churn()
+    return list(d)
+
+def c_iterator_sources():
+    import itertools
+    def only(make):
+        it = make()
+        churn()
+        return list(it)
+    return (
+        only(lambda: map(lambda x: [x[0] + 1], [[i] for i in range(4)])),
+        only(lambda: filter(lambda x: x[0] % 2 == 0, [[i] for i in range(6)])),
+        only(lambda: zip([[i] for i in range(3)], [[i] for i in range(3)])),
+        only(lambda: enumerate([[i] for i in range(3)])),
+        only(lambda: reversed([[i] for i in range(3)])),
+        only(lambda: itertools.chain([[0]], [[1]])),
+        only(lambda: itertools.islice([[i] for i in range(9)], 2, 5)),
+        only(lambda: itertools.product([[0], [1]], [[2]])),
+        only(lambda: itertools.combinations([[i] for i in range(3)], 2)),
+        only(lambda: iter("abc" * 4)),
+    )
+
+def c_tee_clone_collected():
+    import itertools
+    a, b = itertools.tee([[i] for i in range(30)])
+    del b
+    churn()
+    first = list(a)
+    c, d = itertools.tee(iter([[i] for i in range(10)]))
+    churn()
+    return (len(first), first[-1], list(c) == list(d))
+
+def c_cmp_to_key_keys():
+    import functools
+    data = [[i] for i in range(60)]
+    data.reverse()
+    data.sort(key=functools.cmp_to_key(lambda x, y: x[0] - y[0]))
+    churn()
+    return [x[0] for x in data[:5]]
+
+def dyn(prefix, n):
+    # Built at run time, so the result is a heap string no constant pool holds.
+    return prefix + "".join(chr(97 + (i % 26)) for i in range(n))
+
+def c_sre_match_dynamic():
+    import re
+    pat = "(" + dyn("", 3) + ")-(\\d+)"
+    text = dyn("", 3) + "-" + str(12345) + dyn(" tail ", 4)
+    m = re.match(pat, text)
+    del pat
+    churn()
+    return (m.group(0), m.group(2), m.string, m.re.pattern, m.span())
+
+def c_sre_pattern_dynamic():
+    import re
+    p = re.compile(dyn("(?P<w>", 2) + ")" + "|(?P<d>\\d+)")
+    churn()
+    return (p.pattern, sorted(p.groupindex), [m.group() for m in p.finditer(dyn("", 3) + "12")])
+
+def c_sre_iter_dynamic():
+    import re
+    it = re.finditer("\\d+", dyn("a", 3) + "1b22c333")
+    churn()
+    return [m.group() for m in it]
+
+def c_csv_reader_dynamic():
+    import csv
+    lines = [",".join([dyn("x", i % 3), str(i)]) for i in range(5)]
+    r = csv.reader(iter(lines))
+    del lines
+    churn()
+    return list(r)
+
+def c_csv_writer_dynamic():
+    import csv, io
+    buf = io.StringIO(dyn("", 2))
+    w = csv.writer(buf)
+    del buf
+    churn()
+    w.writerow([dyn("a", 2), 1])
+    return w.writerow([1])
+
+def c_super_dynamic():
+    class A:
+        def f(self):
+            return [1]
+    class B(A):
+        def f(self):
+            return [2]
+    def make():
+        obj = B()
+        obj.tag = [dyn("t", 4)]
+        return super(B, obj)
+    s = make()
+    churn()
+    return (s.f(), type(s).__name__)
+
+def c_unread_local_with_weakref():
+    import weakref
+    class O:
+        def __init__(self):
+            self.v = [dyn("v", 4)]
+    def unread():
+        o = O()
+        p = weakref.proxy(o)
+        r = weakref.ref(o)
+        churn()
+        return (p.v, r() is not None)
+    def many():
+        objs = [O() for _ in range(4)]
+        refs = [weakref.ref(o) for o in objs]
+        churn()
+        return [x().v for x in refs]
+    return (unread(), many())
+
+CASES = [n for n in dir() if n.startswith("c_")]
+if len(sys.argv) > 1:
+    CASES = [c for c in CASES if c == sys.argv[1]]
+for name in sorted(CASES):
+    print(name, repr(globals()[name]()))

@@ -23,6 +23,7 @@ use super::{
 };
 use crate::{
 	abi::{self, pon_get_iter, pon_iter_next},
+	gcroot::HeldRoots,
 	intern::intern,
 	object::{PyMappingMethods, PyObject, PyObjectHeader, PyType},
 	thread_state::{pon_err_clear, pon_err_occurred, pon_err_set},
@@ -163,20 +164,41 @@ fn iterator_type() -> *mut PyType {
 	*ITERATOR_TYPE as *mut PyType
 }
 
+impl HeldRoots for SrePattern {
+	unsafe fn held_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
+		push(self.pattern_obj);
+		push(self.groupindex_obj);
+	}
+}
+
+impl HeldRoots for SreMatch {
+	unsafe fn held_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
+		push(self.pattern_obj);
+		push(self.string_obj);
+	}
+}
+
+impl HeldRoots for SreIterator {
+	unsafe fn held_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
+		for &item in &self.items {
+			push(item);
+		}
+	}
+}
+
 fn alloc_pattern(
 	pattern: vm::Pattern,
 	pattern_obj: *mut PyObject,
 	groupindex_obj: *mut PyObject,
 	flags: i64,
 ) -> *mut PyObject {
-	Box::into_raw(Box::new(SrePattern {
+	crate::gcroot::alloc_traced(SrePattern {
 		ob_base: PyObjectHeader::new(pattern_type()),
 		pattern,
 		pattern_obj,
 		groupindex_obj,
 		flags,
-	}))
-	.cast::<PyObject>()
+	})
 }
 
 fn alloc_match(
@@ -184,22 +206,20 @@ fn alloc_match(
 	pattern_obj: *mut PyObject,
 	string_obj: *mut PyObject,
 ) -> *mut PyObject {
-	Box::into_raw(Box::new(SreMatch {
+	crate::gcroot::alloc_traced(SreMatch {
 		ob_base: PyObjectHeader::new(match_type()),
 		matched,
 		pattern_obj,
 		string_obj,
-	}))
-	.cast::<PyObject>()
+	})
 }
 
 fn alloc_iterator(items: Vec<*mut PyObject>) -> *mut PyObject {
-	Box::into_raw(Box::new(SreIterator {
+	crate::gcroot::alloc_traced(SreIterator {
 		ob_base: PyObjectHeader::new(iterator_type()),
 		items,
 		index: 0,
-	}))
-	.cast::<PyObject>()
+	})
 }
 
 unsafe fn as_pattern<'a>(object: *mut PyObject) -> Option<&'a mut SrePattern> {

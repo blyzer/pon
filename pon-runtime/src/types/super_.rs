@@ -62,13 +62,19 @@ pub unsafe fn new_super(
 	if unsafe { !mro::is_subtype(obj_type, start) } {
 		return raise_super("super(type, obj): obj is not an instance or subtype of type");
 	}
-	Box::into_raw(Box::new(PySuper {
+	crate::gcroot::alloc_traced(PySuper {
 		ob_base: PyObjectHeader::new(super_type),
 		start,
 		obj,
 		obj_type,
-	}))
-	.cast::<PyObject>()
+	})
+}
+
+impl crate::gcroot::HeldRoots for PySuper {
+	unsafe fn held_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
+		// `start` and `obj_type` are immortal type objects.
+		push(self.obj);
+	}
 }
 
 /// Descriptor-aware attribute lookup for `super` proxies.

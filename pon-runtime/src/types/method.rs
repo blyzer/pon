@@ -7,7 +7,12 @@
 use core::{mem, ptr};
 use std::sync::OnceLock;
 
+use pon_gc::{GcTypeInfo, TypeId};
+
 use crate::object::{PyObject, PyObjectHeader, PyType};
+
+/// GC type id of [`PyMethod`].
+pub const TYPE_ID_METHOD: TypeId = TypeId(44);
 
 static METHOD_TYPE: OnceLock<usize> = OnceLock::new();
 
@@ -109,12 +114,44 @@ impl PyMethod {
 	}
 }
 
-/// Allocate a bound method pair.
+/// Reports the function and receiver a bound method holds.
+unsafe extern "C" fn trace_method(object: *mut u8, visitor: &mut dyn FnMut(*mut u8)) {
+	if object.is_null() {
+		return;
+	}
+	// SAFETY: Only called for live blocks of `TYPE_ID_METHOD`, which
+	// `new_bound_method` initialized as a `PyMethod`.
+	let method = unsafe { &*object.cast::<PyMethod>() };
+	for field in [method.function, method.receiver] {
+		if !field.is_null() && crate::tag::is_heap(field) {
+			visitor(field.cast::<u8>());
+		}
+	}
+}
+
+/// Allocate a bound method pair on the GC heap.
+///
+/// A leaked box was invisible to the collector: `out.append(f())` holds the
+/// freshly bound `out.append` only as a temporary while `f()` runs, and a
+/// collection inside `f()` swept the function it wraps.  The fallback to a
+/// leaked box applies only when the runtime lock is already held by this
+/// thread (allocation would self-deadlock) or the runtime is not initialized.
 pub fn new_bound_method(
 	function: *mut PyObject,
 	receiver: *mut PyObject,
 ) -> Result<*mut PyMethod, String> {
-	Ok(Box::into_raw(Box::new(PyMethod::new(function, receiver)?)))
+	let value = PyMethod::new(function, receiver)?;
+	let info =
+		GcTypeInfo { size: mem::size_of::<PyMethod>(), trace: trace_method, finalize: None };
+	Ok(match crate::abi::try_alloc_gc_object(TYPE_ID_METHOD, info) {
+		Some(block) => {
+			let block = block.cast::<PyMethod>();
+			// SAFETY: `try_alloc_gc_object` returned a zeroed block of the method size.
+			unsafe { ptr::write(block, value) };
+			block
+		},
+		None => Box::into_raw(Box::new(value)),
+	})
 }
 
 /// Returns `(function, receiver)` when `object` is a bound-method pair.
@@ -128,16 +165,6 @@ pub(crate) fn bound_method_parts(object: *mut PyObject) -> Option<(*mut PyObject
 	}
 	let method = unsafe { &*object.cast::<PyMethod>() };
 	Some((method.function, method.receiver))
-}
-
-/// Release a method pair allocated with [`new_bound_method`].
-pub unsafe fn drop_bound_method(method: *mut PyMethod) {
-	if !method.is_null() {
-		// SAFETY: The caller promises the pointer came from `Box::into_raw`.
-		unsafe {
-			drop(Box::from_raw(method));
-		}
-	}
 }
 
 /// Split a method pair into `(callable, receiver)`.
@@ -163,7 +190,6 @@ mod tests {
 		let method = new_bound_method(function, receiver).unwrap();
 		unsafe {
 			assert_eq!(split_bound_method(method).unwrap(), (function, receiver));
-			drop_bound_method(method);
 		}
 	}
 

@@ -19,7 +19,7 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 
 use crate::{
 	abi::{self, pon_get_iter, pon_iter_next},
-	gcroot::{HeldRoots, RootRegistry},
+	gcroot::HeldRoots,
 	intern::{intern, resolve},
 	object::{
 		PyFunction, PyMappingMethods, PyObject, PyObjectHeader, PySequenceMethods, PyType, UnaryFunc,
@@ -469,14 +469,6 @@ unsafe extern "C" fn placeholder_getattro_slot(
 /// heap and are invisible to marking (`crate::gcroot`).  Numeric payloads
 /// (range families) and placeholders hold no references and are never
 /// registered.  Objects are immortal, so the registry only grows.
-static REGISTRY: RootRegistry = RootRegistry::new();
-
-/// References held by live ref-holding native payloads.  Consumed by
-/// `crate::abi::collect` while the runtime lock is held.
-pub(crate) fn gc_held_roots() -> Vec<*mut PyObject> {
-	REGISTRY.held_roots()
-}
-
 impl HeldRoots for NativeObject {
 	unsafe fn held_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
 		match &self.payload {
@@ -518,12 +510,13 @@ fn alloc_native(payload: NativePayload, ty: *mut PyType) -> *mut PyObject {
 			| NativePayload::Filter { .. }
 			| NativePayload::CallableSentinelIterator { .. }
 	);
-	let object = Box::into_raw(Box::new(NativeObject { ob_base: PyObjectHeader::new(ty), payload }))
-		.cast::<PyObject>();
+	let value = NativeObject { ob_base: PyObjectHeader::new(ty), payload };
 	if holds_refs {
-		REGISTRY.register::<NativeObject>(object)
+		// Traced GC allocation: the sources and callables it holds stay alive
+		// while it does, and it is reclaimed once unreferenced.
+		crate::gcroot::alloc_traced(value)
 	} else {
-		object
+		Box::into_raw(Box::new(value)).cast::<PyObject>()
 	}
 }
 
@@ -1050,8 +1043,8 @@ pub unsafe extern "C" fn builtin_print(argv: *mut *mut PyObject, argc: usize) ->
 		},
 		None => (args, &[][..]),
 	};
-	let mut sep: Option<String> = None;
-	let mut end: Option<String> = None;
+	let mut sep: Option<Vec<u8>> = None;
+	let mut end: Option<Vec<u8>> = None;
 	let mut file: *mut PyObject = ptr::null_mut();
 	let mut flush = false;
 	for &(name, value) in kw_pairs {
@@ -1071,9 +1064,11 @@ pub unsafe extern "C" fn builtin_print(argv: *mut *mut PyObject, argc: usize) ->
 						);
 					};
 					if slot == "sep" {
-						sep = Some(text.to_owned());
+						sep =
+							Some(abi::surrogate::raw(value).unwrap_or_else(|| text.as_bytes().to_vec()));
 					} else {
-						end = Some(text.to_owned());
+						end =
+							Some(abi::surrogate::raw(value).unwrap_or_else(|| text.as_bytes().to_vec()));
 					}
 				}
 			},
@@ -1103,17 +1098,19 @@ pub unsafe extern "C" fn builtin_print(argv: *mut *mut PyObject, argc: usize) ->
 	let mut texts = Vec::with_capacity(args.len());
 	for value in args.iter().copied() {
 		match try_str_text(value) {
-			Ok(text) => texts.push(text),
+			Ok(text) => {
+				texts.push(abi::surrogate::raw(value).unwrap_or_else(|| text.as_bytes().to_vec()))
+			},
 			Err(()) => return ptr::null_mut(),
 		}
 	}
-	let mut payload = texts.join(sep.as_deref().unwrap_or(" "));
-	payload.push_str(end.as_deref().unwrap_or("\n"));
+	let mut payload = texts.join(sep.as_deref().unwrap_or(b" "));
+	payload.extend_from_slice(end.as_deref().unwrap_or(b"\n"));
 	if !file.is_null() {
 		// Explicit `file=`: route through the object's own `write` (and
 		// `flush`) methods so swapped streams (io.StringIO capture shims)
 		// observe the output, matching CPython's `print`.
-		let payload_object = alloc_str(&payload);
+		let payload_object = abi::surrogate::alloc(payload);
 		if payload_object.is_null() {
 			return ptr::null_mut();
 		}
@@ -1142,8 +1139,19 @@ pub unsafe extern "C" fn builtin_print(argv: *mut *mut PyObject, argc: usize) ->
 		}
 		return unsafe { abi::pon_none() };
 	}
+	let mut bytes = Vec::with_capacity(payload.len());
+	let mut i = 0;
+	while i < payload.len() {
+		if let Some(b) = abi::surrogate::escaped_byte(&payload[i..]) {
+			bytes.push(b);
+			i += 3;
+		} else {
+			bytes.push(payload[i]);
+			i += 1;
+		}
+	}
 	let mut stdout = io::stdout().lock();
-	if write!(stdout, "{payload}").is_err() {
+	if stdout.write_all(&bytes).is_err() {
 		return fail("failed to write stdout");
 	}
 	if stdout.flush().is_err() {
@@ -1374,6 +1382,7 @@ pub unsafe extern "C" fn builtin_str(argv: *mut *mut PyObject, argc: usize) -> *
 	};
 	match args.len() {
 		0 => alloc_str(""),
+		1 if crate::abi::surrogate::raw(args[0]).is_some() => args[0],
 		1 => match try_str_text(args[0]) {
 			Ok(text) => alloc_str(&text),
 			Err(()) => ptr::null_mut(),
@@ -1398,6 +1407,13 @@ pub unsafe extern "C" fn builtin_format(argv: *mut *mut PyObject, argc: usize) -
 	} else {
 		String::new()
 	};
+	if crate::abi::surrogate::has(args[0]) {
+		if spec.is_empty() {
+			return args[0];
+		}
+		const MESSAGE: &str = "unsupported format specifier on surrogate string";
+		return unsafe { crate::abi::exc::pon_raise_value_error(MESSAGE.as_ptr(), MESSAGE.len()) };
+	}
 	match abi::str_::format_object_with_spec(args[0], &spec) {
 		Ok(text) => alloc_str(&text),
 		Err(message) => fail_preserving(message),
@@ -2432,7 +2448,10 @@ pub(crate) fn repr_text_no_dispatch(object: *mut PyObject) -> Result<String, ()>
 		return unsafe { exception_repr_text(object) };
 	}
 	if let Some(text) = object_to_string(object) {
-		return Ok(crate::types::str_::repr(&text));
+		return Ok(crate::types::str_::repr_with_bytes(
+			&text,
+			crate::abi::surrogate::raw(object).as_deref(),
+		));
 	}
 	if is_none(object) {
 		return Ok("None".to_owned());

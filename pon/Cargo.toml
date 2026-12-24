@@ -8,6 +8,10 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Count every system allocation and report it under PON_GC_STATS (see docs/gc-diagnostics.md).
+alloc-stats = ["pon-runtime/alloc-stats"]
+
 [dependencies]
 pon-ir.workspace = true
 pon-jit.workspace = true

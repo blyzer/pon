@@ -28,6 +28,7 @@ struct Cli {
 	diff_floor:        bool,
 	modules:           Vec<String>,
 	timeout:           Option<u64>,
+	merge_shards:      Option<PathBuf>,
 	shard:             Option<(u32, u32)>,
 	jobs:              Option<usize>,
 	seed:              Option<u64>,
@@ -67,6 +68,18 @@ fn run_cli() -> Result<()> {
 	let cli = parse_cli(env::args().skip(1))?;
 	let root = suite::workspace_root();
 
+	if cli.merge_shards.is_some()
+		&& (cli.suite != SuiteName::CpythonFull
+			|| !cli.check_floor
+			|| cli.update_floor
+			|| cli.jobs.is_some()
+			|| cli.timeout.is_some()
+			|| cli.bench
+			|| cli.bench_python
+			|| cli.bench_python_sync)
+	{
+		bail!("--merge-shards requires cpython-full --check-floor without execution or update flags");
+	}
 	// Pinned validation (J0.7 §2): the full-suite flags are CLI errors with
 	// most other suites; floor ops on partial full/parity runs are CLI errors.
 	if matches!(cli.suite, SuiteName::CpythonFull | SuiteName::AotParity)
@@ -235,6 +248,23 @@ fn run_cli() -> Result<()> {
 			}
 		},
 		(Mode::Jit, SuiteName::CpythonFull) => {
+			if cli.check_floor || cli.update_floor || cli.diff_floor {
+				let version = Command::new("python3.14")
+					.args([
+						"-c",
+						"import platform; print(platform.python_implementation(), \
+						 platform.python_version())",
+					])
+					.output()
+					.context("full floor operations require python3.14")?;
+				let tag = suite::cpython_revision(&root);
+				let expected = format!("CPython {}", tag.trim_start_matches('v'));
+				if !version.status.success()
+					|| String::from_utf8_lossy(&version.stdout).trim() != expected
+				{
+					bail!("full floor operations require {expected} on PATH as python3.14");
+				}
+			}
 			let opts = full::FullSuiteOptions {
 				modules: cli.modules.clone(),
 				timeout: Duration::from_secs(cli.timeout.unwrap_or(full::DEFAULT_TIMEOUT_SECS)),
@@ -242,14 +272,21 @@ fn run_cli() -> Result<()> {
 				jobs:    cli.jobs.unwrap_or_else(default_jobs),
 			};
 			let floor = ratchet::Floor::read_or_default_at(&root, ratchet::FULL_FLOOR_FILE)?;
-			let scoreboard = full::run_full_suite(&root, &opts)?;
+			if cli.check_floor && (floor.min_pass_count == 0 || floor.passing_modules.is_empty()) {
+				bail!("missing or empty cpython-full baseline");
+			}
+			let mut scoreboard = match &cli.merge_shards {
+				Some(dir) => full::merge_shards(&root, dir)?,
+				None => full::run_full_suite(&root, &opts)?,
+			};
 			println!("{}", scoreboard.to_json());
+			full::retain_floor_evidence(&mut scoreboard);
 
 			if cli.diff_floor {
 				eprint!("{}", ratchet::diff_floor(&floor, &scoreboard));
 			}
 
-			if cli.check_floor {
+			if cli.check_floor || cli.update_floor {
 				let report = ratchet::check_floor(&floor, &scoreboard);
 				if !report.is_ok() {
 					bail!("{}", report.message())
@@ -257,6 +294,9 @@ fn run_cli() -> Result<()> {
 			}
 
 			if cli.update_floor {
+				if scoreboard.pass_count() == 0 {
+					bail!("refusing to overwrite the full floor without any passing modules");
+				}
 				let cpython_tag = scoreboard
 					.cpython_tag
 					.as_deref()
@@ -306,6 +346,7 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<Cli> {
 	let mut modules = Vec::new();
 	let mut timeout = None;
 	let mut shard = None;
+	let mut merge_shards = None;
 	let mut jobs = None;
 	let mut seed = None;
 	let mut count = None;
@@ -340,6 +381,7 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<Cli> {
 				}
 				timeout = Some(secs);
 			},
+			"--merge-shards" => merge_shards = Some(PathBuf::from(args.next().ok_or_else(usage)?)),
 			"--shard" => {
 				let value = args.next().ok_or_else(usage)?;
 				shard = Some(parse_shard(&value)?);
@@ -399,6 +441,7 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<Cli> {
 		bench_python_sync,
 		modules,
 		timeout,
+		merge_shards,
 		shard,
 		jobs,
 		seed,
@@ -437,7 +480,7 @@ fn usage() -> anyhow::Error {
 		"usage: pon-conformance [--bench|--bench-python|--bench-python-sync] [--mode jit|aot] \
 		 [--suite slice|cpython|cpython-aot-subset|aot-parity|cpython-full|ft-stress|fuzz] \
 		 [--check-floor] [--update-floor] [--diff-floor] [--modules <selectors...>] [--timeout \
-		 <secs>] [--shard <i>/<N>] [--jobs <J>] [--seed N] [--count K]"
+		 <secs>] [--shard <i>/<N>] [--merge-shards <dir>] [--jobs <J>] [--seed N] [--count K]"
 	)
 }
 

@@ -23,9 +23,11 @@
 use core::ffi::c_int;
 use std::{
 	collections::VecDeque,
-	ptr,
+	mem, ptr,
 	sync::{LazyLock, Mutex},
 };
+
+use pon_gc::{GcTypeInfo, TypeId};
 
 use super::{builtins_mod::VARIADIC_ARITY, install_module};
 use crate::{
@@ -41,6 +43,11 @@ type BuiltinFn = unsafe extern "C" fn(*mut *mut PyObject, usize) -> *mut PyObjec
 
 // ---------------------------------------------------------------------------
 // Layouts
+
+/// GC type id of [`PyDeque`].
+pub const TYPE_ID_DEQUE: TypeId = TypeId(45);
+/// GC type id of [`PyDequeIter`].
+pub const TYPE_ID_DEQUE_ITER: TypeId = TypeId(46);
 
 #[repr(C)]
 struct PyDeque {
@@ -115,14 +122,18 @@ fn deque_type() -> *mut PyType {
 // ---------------------------------------------------------------------------
 // Registry (GC roots) and allocation
 
-/// Every deque/iterator allocation, for GC root reporting.  Objects are
-/// immortal leaked boxes, so the registry only grows.
+/// Deques allocated before the GC heap was published (runtime startup).
+///
+/// Every later deque is a GC allocation: it is found by the stack scan or a
+/// container that holds it, its [`trace_deque`] keeps its entries alive, and an
+/// unreferenced one is reclaimed by [`finalize_deque`].  A leaked box is
+/// invisible to the collector, so this fallback list reports its entries as
+/// roots instead.  It stays empty in a running program.
 static REGISTRY: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
-/// GC roots held by native deques: every stored entry.  Consumed by
-/// `crate::abi::collect` while the runtime lock is held; must not re-enter
-/// the runtime.  Type pointers are read without forcing the `LazyLock`
-/// (uninitialized types mean no deques exist yet).
+/// GC roots held by fallback (leaked-box) deques: every stored entry.
+/// Consumed by `crate::abi::collect` while the runtime lock is held; must not
+/// re-enter the runtime.
 pub(crate) fn gc_held_roots() -> Vec<*mut PyObject> {
 	let registry = REGISTRY.lock().unwrap_or_else(|poison| poison.into_inner());
 	let mut roots = Vec::new();
@@ -138,17 +149,95 @@ pub(crate) fn gc_held_roots() -> Vec<*mut PyObject> {
 	roots
 }
 
+/// Reports every entry a deque holds to the collector.
+unsafe extern "C" fn trace_deque(object: *mut u8, visitor: &mut dyn FnMut(*mut u8)) {
+	if object.is_null() {
+		return;
+	}
+	// A finalized deque can still be reached through a stale conservative
+	// pointer until a later cycle frees it; its entries are already dropped.
+	// SAFETY: Every block of this id begins with an object header.
+	if unsafe { (*object.cast::<PyObject>()).ob_type }.is_null() {
+		return;
+	}
+	// SAFETY: Only called for live blocks of `TYPE_ID_DEQUE`, which
+	// `alloc_deque` initialized as a `PyDeque`.
+	let deque = unsafe { &*object.cast::<PyDeque>() };
+	for &entry in &deque.entries {
+		if !entry.is_null() && crate::tag::is_heap(entry) {
+			visitor(entry.cast::<u8>());
+		}
+	}
+}
+
+/// Drops the Rust-owned entry buffer of a deque the collector is freeing.
+unsafe extern "C" fn finalize_deque(object: *mut u8) {
+	if object.is_null() {
+		return;
+	}
+	// SAFETY: Only called once for a dead `TYPE_ID_DEQUE` block. The entry
+	// buffer is never touched again, and clearing the type makes `trace_deque`
+	// and `as_deque` treat the block as torn down if a stale pointer reaches it.
+	unsafe {
+		ptr::drop_in_place(&raw mut (*object.cast::<PyDeque>()).entries);
+		(*object.cast::<PyObject>()).ob_type = ptr::null();
+	}
+}
+
+/// Reports the deque an iterator walks, so a live iterator keeps it alive.
+unsafe extern "C" fn trace_deque_iter(object: *mut u8, visitor: &mut dyn FnMut(*mut u8)) {
+	if object.is_null() {
+		return;
+	}
+	// SAFETY: Only called for live blocks of `TYPE_ID_DEQUE_ITER`.
+	let deque = unsafe { (*object.cast::<PyDequeIter>()).deque };
+	if !deque.is_null() {
+		visitor(deque.cast::<u8>());
+	}
+}
+
 fn alloc_deque(entries: VecDeque<*mut PyObject>, maxlen: Option<usize>) -> *mut PyObject {
-	let object = Box::into_raw(Box::new(PyDeque {
-		ob_base: PyObjectHeader::new(deque_type()),
-		entries,
-		maxlen,
-	}));
-	REGISTRY
-		.lock()
-		.unwrap_or_else(|poison| poison.into_inner())
-		.push(object as usize);
-	object.cast::<PyObject>()
+	let value = PyDeque { ob_base: PyObjectHeader::new(deque_type()), entries, maxlen };
+	let info = GcTypeInfo {
+		size:     mem::size_of::<PyDeque>(),
+		trace:    trace_deque,
+		finalize: Some(finalize_deque),
+	};
+	match crate::abi::try_alloc_gc_object(TYPE_ID_DEQUE, info) {
+		Some(block) => {
+			let block = block.cast::<PyDeque>();
+			// SAFETY: `try_alloc_gc_object` returned a zeroed block of the deque size.
+			unsafe { ptr::write(block, value) };
+			block.cast::<PyObject>()
+		},
+		None => {
+			let object = Box::into_raw(Box::new(value));
+			REGISTRY
+				.lock()
+				.unwrap_or_else(|poison| poison.into_inner())
+				.push(object as usize);
+			object.cast::<PyObject>()
+		},
+	}
+}
+
+/// Allocates a deque iterator on the GC heap (leaked box before startup).
+fn alloc_deque_iter(iter_type: *mut PyType, deque: *mut PyDeque, reverse: bool) -> *mut PyObject {
+	let value = PyDequeIter { ob_base: PyObjectHeader::new(iter_type), deque, index: 0, reverse };
+	let info = GcTypeInfo {
+		size:     mem::size_of::<PyDequeIter>(),
+		trace:    trace_deque_iter,
+		finalize: None,
+	};
+	match crate::abi::try_alloc_gc_object(TYPE_ID_DEQUE_ITER, info) {
+		Some(block) => {
+			let block = block.cast::<PyDequeIter>();
+			// SAFETY: `try_alloc_gc_object` returned a zeroed block of the iterator size.
+			unsafe { ptr::write(block, value) };
+			block.cast::<PyObject>()
+		},
+		None => Box::into_raw(Box::new(value)).cast::<PyObject>(),
+	}
 }
 
 unsafe fn as_deque<'a>(object: *mut PyObject) -> Option<&'a mut PyDeque> {
@@ -409,13 +498,7 @@ unsafe extern "C" fn deque_iter(object: *mut PyObject) -> *mut PyObject {
 	if unsafe { as_deque(object) }.is_none() {
 		return fail("deque receiver is invalid");
 	}
-	let iter = Box::into_raw(Box::new(PyDequeIter {
-		ob_base: PyObjectHeader::new(*DEQUE_ITER_TYPE as *mut PyType),
-		deque:   untag(object).cast::<PyDeque>(),
-		index:   0,
-		reverse: false,
-	}));
-	iter.cast::<PyObject>()
+	alloc_deque_iter(*DEQUE_ITER_TYPE as *mut PyType, untag(object).cast::<PyDeque>(), false)
 }
 
 unsafe extern "C" fn deque_reversed_method(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
@@ -426,13 +509,7 @@ unsafe extern "C" fn deque_reversed_method(argv: *mut *mut PyObject, argc: usize
 	if unsafe { as_deque(receiver) }.is_none() {
 		return fail("deque.__reversed__ receiver is invalid");
 	}
-	let iter = Box::into_raw(Box::new(PyDequeIter {
-		ob_base: PyObjectHeader::new(*DEQUE_REVERSE_ITER_TYPE as *mut PyType),
-		deque:   receiver.cast::<PyDeque>(),
-		index:   0,
-		reverse: true,
-	}));
-	iter.cast::<PyObject>()
+	alloc_deque_iter(*DEQUE_REVERSE_ITER_TYPE as *mut PyType, receiver.cast::<PyDeque>(), true)
 }
 
 unsafe extern "C" fn identity_iter(object: *mut PyObject) -> *mut PyObject {

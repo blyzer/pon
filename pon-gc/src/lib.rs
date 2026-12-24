@@ -310,6 +310,25 @@ pub extern "C" fn pon_gc_write_barrier(slot: *mut *mut u8, new: *mut u8) {
 	WriteBarrier::record(slot, new);
 }
 
+/// Records the current contents of `count` consecutive slots starting at
+/// `slots`, equivalent to calling [`pon_gc_write_barrier`] on each slot after
+/// all of them were written.
+///
+/// Generated code uses this for large argument arrays: one call per element is
+/// a safepoint each, and every element still waiting to be stored is live
+/// across all of them, so compiling an `n`-element array cost `n` squared.
+///
+/// # Safety
+///
+/// `slots` must be valid for reads of `count` consecutive `*mut u8` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pon_gc_write_barrier_range(slots: *mut *mut u8, count: usize) {
+	for index in 0..count {
+		let slot = unsafe { slots.add(index) };
+		WriteBarrier::record(slot, unsafe { slot.read() });
+	}
+}
+
 /// A raw slot update captured by the no-GIL write barrier.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WriteBarrierRecord {
@@ -458,6 +477,41 @@ impl ConcurrentWorkerState {
 	}
 }
 
+/// Allocated objects and bytes for one registered type, from [`Heap::stats`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TypeStats {
+	/// Raw numeric type identifier ([`TypeId::0`]).
+	pub type_id: u32,
+	/// Allocated objects of this type, swept or not.
+	pub objects: usize,
+	/// Block bytes those objects occupy (slot size for small objects).
+	pub bytes:   usize,
+}
+
+/// A census of the heap taken by [`Heap::stats`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HeapStats {
+	/// Allocated objects across spans and large blocks.
+	pub objects:       usize,
+	/// Block bytes of those objects.
+	pub bytes:         usize,
+	/// Of `objects`, how many are individually allocated large blocks.
+	pub large_objects: usize,
+	/// Spans currently owned by the heap.
+	pub spans:         usize,
+	/// Per-type totals, ordered by descending `bytes` then ascending id.
+	pub types:         Vec<TypeStats>,
+}
+
+/// The allocation containing a pointer, from [`Heap::describe_objects`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ObjectInfo {
+	/// Raw numeric type identifier of the allocation.
+	pub type_id: u32,
+	/// Block bytes of the allocation (slot size for small objects).
+	pub bytes:   usize,
+}
+
 /// Non-moving stop-the-world heap for managed runtime allocations.
 ///
 /// The heap owns all memory returned by [`Heap::alloc`].  Allocation addresses
@@ -514,6 +568,30 @@ impl Heap {
 	#[must_use]
 	pub fn live_bytes(&self) -> usize {
 		self.live_bytes.load(Ordering::Relaxed)
+	}
+
+	/// A point-in-time census of the heap, grouped by registered type.
+	///
+	/// Takes the heap lock and walks every span, so it is a diagnostic, not a
+	/// hot-path call. Counts include objects that are unreachable but not yet
+	/// swept; call it right after [`Heap::collect`] to see survivors.
+	#[must_use]
+	pub fn stats(&self) -> HeapStats {
+		self.lock_state().census()
+	}
+
+	/// Describes the allocation containing each pointer (start or interior).
+	///
+	/// The answer for a pointer outside the heap, or into a free slot, is
+	/// `None`. Diagnostic only: it takes the heap lock and may rebuild the
+	/// large-object index.
+	#[must_use]
+	pub fn describe_objects(&self, pointers: &[*mut u8]) -> Vec<Option<ObjectInfo>> {
+		let mut state = self.lock_state();
+		pointers
+			.iter()
+			.map(|&pointer| state.describe(pointer))
+			.collect()
 	}
 
 	/// Allocates a zeroed, aligned, non-moving object for `type_id`.
@@ -656,11 +734,15 @@ impl Heap {
 		}
 		if !pending.is_empty() {
 			let mut state = self.lock_state();
-			for entry in &pending {
+			// Roots were appended in batch order. Nested collections normally
+			// finish first, leaving this batch at the end. Search from the back
+			// so each removal is constant time in that case, while still
+			// handling overlapping collections that moved roots via swap_remove.
+			for entry in pending.iter().rev() {
 				if let Some(position) = state
 					.pending_finalizer_roots
 					.iter()
-					.position(|root| *root == entry.start)
+					.rposition(|root| *root == entry.start)
 				{
 					state.pending_finalizer_roots.swap_remove(position);
 				}
@@ -1139,6 +1221,7 @@ impl HeapState {
 			list.clear();
 		}
 		let mut kept_empty = [false; NUM_SIZE_CLASSES];
+		let poison = poison_enabled();
 
 		for span_index in 0..self.spans.len() {
 			let Some(span) = self.spans[span_index].as_mut() else {
@@ -1155,7 +1238,24 @@ impl HeapState {
 				// implicitly freed for reuse.
 				let keep = span.mark_bits[word_index]
 					| (span.alloc_bits[word_index] & span.young_bits[word_index]);
-				freed += (span.alloc_bits[word_index] & !keep).count_ones();
+				let dead = span.alloc_bits[word_index] & !keep;
+				if poison && dead != 0 {
+					let mut bits = dead;
+					while bits != 0 {
+						let slot = word_index * 64 + bits.trailing_zeros() as usize;
+						bits &= bits - 1;
+						// SAFETY: `slot` was allocated in this span, so
+						// `elem_size` bytes at its address belong to the heap.
+						unsafe {
+							std::ptr::write_bytes(
+								(span.base + slot * span.elem_size as usize) as *mut u8,
+								POISON_BYTE,
+								span.elem_size as usize,
+							);
+						}
+					}
+				}
+				freed += dead.count_ones();
 				live += keep.count_ones();
 				span.alloc_bits[word_index] = keep;
 				span.mark_bits[word_index] = 0;
@@ -1207,6 +1307,82 @@ impl HeapState {
 		self.large_index_dirty = true;
 
 		(detached, reclaimed)
+	}
+
+	/// Walks every span and large block for [`Heap::stats`].
+	fn census(&self) -> HeapStats {
+		let mut by_type: std::collections::BTreeMap<u16, (usize, usize)> =
+			std::collections::BTreeMap::new();
+		let mut stats = HeapStats::default();
+		for span in self.spans.iter().flatten() {
+			stats.spans += 1;
+			let elem_size = span.elem_size as usize;
+			for (word_index, &word) in span.alloc_bits.iter().enumerate() {
+				let mut bits = word;
+				while bits != 0 {
+					let bit = bits.trailing_zeros();
+					bits &= bits - 1;
+					let slot = word_index * 64 + bit as usize;
+					let entry = by_type.entry(span.type_ids[slot]).or_default();
+					entry.0 += 1;
+					entry.1 += elem_size;
+					stats.objects += 1;
+					stats.bytes += elem_size;
+				}
+			}
+		}
+		for large in &self.large {
+			let entry = by_type.entry(large.type_id).or_default();
+			entry.0 += 1;
+			entry.1 += large.size;
+			stats.objects += 1;
+			stats.large_objects += 1;
+			stats.bytes += large.size;
+		}
+		stats.types = by_type
+			.into_iter()
+			.map(|(type_id, (objects, bytes))| TypeStats {
+				type_id: u32::from(type_id),
+				objects,
+				bytes,
+			})
+			.collect();
+		stats
+			.types
+			.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.type_id.cmp(&b.type_id)));
+		stats
+	}
+
+	/// The allocation containing `pointer`, if any, for
+	/// [`Heap::describe_objects`].
+	fn describe(&mut self, pointer: *mut u8) -> Option<ObjectInfo> {
+		self.prepare_large_index();
+		let address = pointer.addr();
+		let base = address & !(SPAN_BYTES - 1);
+		if let Ok(position) = self
+			.span_base_index
+			.binary_search_by_key(&base, |&(existing, _)| existing)
+		{
+			let span_index = self.span_base_index[position].1;
+			let span = self.spans[span_index as usize].as_ref()?;
+			let slot = ((address - base) as u32) / span.elem_size;
+			if slot >= span.nelems || !bit_get(&span.alloc_bits, slot) {
+				return None;
+			}
+			return Some(ObjectInfo {
+				type_id: u32::from(span.type_ids[slot as usize]),
+				bytes:   span.elem_size as usize,
+			});
+		}
+		let position = self
+			.large_index
+			.partition_point(|&(start, _)| start <= address);
+		let &(start, large_index) = self.large_index[..position].last()?;
+		let large = self.large.get(large_index as usize)?;
+		(address - start < large.size).then_some(ObjectInfo {
+			type_id: u32::from(large.type_id),
+			bytes:   large.size,
+		})
 	}
 
 	/// Total allocated objects (spans plus large blocks); test observability.
@@ -1267,6 +1443,16 @@ const fn class_elem_size(class: usize) -> usize {
 
 /// The single span layout: `SPAN_BYTES` at `SPAN_BYTES` alignment, so span
 /// bases are recoverable from interior pointers by masking.
+/// Byte written over swept small-object slots under `PON_GC_POISON=1`, so a
+/// use-after-free dereferences `0xDBDB...` and faults at the offending access.
+const POISON_BYTE: u8 = 0xDB;
+
+/// Debug aid: overwrite every swept small-object slot with [`POISON_BYTE`].
+fn poison_enabled() -> bool {
+	static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*ENABLED.get_or_init(|| std::env::var("PON_GC_POISON").is_ok_and(|v| v != "0" && !v.is_empty()))
+}
+
 fn span_layout() -> Layout {
 	Layout::from_size_align(SPAN_BYTES, SPAN_BYTES).unwrap_or_else(|_| std::process::abort())
 }
@@ -1778,6 +1964,32 @@ mod tests {
 	}
 
 	#[test]
+	fn finalizer_roots_are_released_after_a_large_batch() {
+		static FINALIZED: AtomicUsize = AtomicUsize::new(0);
+
+		unsafe extern "C" fn finalize(_object: *mut u8) {
+			FINALIZED.fetch_add(1, Ordering::SeqCst);
+		}
+
+		const OBJECTS: usize = 8_192;
+		FINALIZED.store(0, Ordering::SeqCst);
+		let heap = Heap::new();
+		heap.register_type(TYPE_ID, type_info(8, Some(finalize)));
+		for _ in 0..OBJECTS {
+			heap.alloc(8, TYPE_ID);
+		}
+
+		heap.collect(&mut Roots(Vec::new()));
+		heap.collect(&mut Roots(Vec::new()));
+
+		assert_eq!(FINALIZED.load(Ordering::SeqCst), OBJECTS);
+		assert!(
+			heap.lock_state().pending_finalizer_roots.is_empty(),
+			"every finalizer root must be released once its callback returns"
+		);
+	}
+
+	#[test]
 	fn finalizer_runs_once_when_allocation_is_swept() {
 		static FINALIZED: AtomicUsize = AtomicUsize::new(0);
 
@@ -1794,6 +2006,55 @@ mod tests {
 		heap.collect(&mut Roots(Vec::new()));
 
 		assert_eq!(FINALIZED.load(Ordering::SeqCst), 1);
+	}
+
+	#[test]
+	fn finalizer_batch_releases_all_temporary_roots() {
+		unsafe extern "C" fn finalize(_object: *mut u8) {}
+
+		let heap = Heap::new();
+		heap.register_type(TYPE_ID, type_info(16, Some(finalize)));
+		for _ in 0..8192 {
+			let _ = heap.alloc(16, TYPE_ID);
+		}
+		heap.collect(&mut Roots(Vec::new()));
+		heap.collect(&mut Roots(Vec::new()));
+		assert!(heap.lock_state().pending_finalizer_roots.is_empty());
+		assert_eq!(heap.lock_state().live_object_count(), 8192);
+		heap.collect(&mut Roots(Vec::new()));
+		assert_eq!(heap.lock_state().live_object_count(), 0);
+	}
+
+	#[test]
+	fn stats_group_allocations_by_type_and_describe_interior_pointers() {
+		const OTHER: TypeId = TypeId(2);
+		let heap = Heap::new();
+		heap.register_type(TYPE_ID, type_info(16, None));
+		heap.register_type(OTHER, type_info(4096, None));
+		let small = heap.alloc(16, TYPE_ID);
+		let _second = heap.alloc(16, TYPE_ID);
+		let large = heap.alloc(1 << 20, OTHER);
+
+		let stats = heap.stats();
+		assert_eq!(stats.objects, 3);
+		assert_eq!(stats.large_objects, 1);
+		assert_eq!(stats.types.len(), 2);
+		// Largest bytes first: the large block, then the two small slots.
+		assert_eq!(stats.types[0], TypeStats { type_id: OTHER.0, objects: 1, bytes: 1 << 20 });
+		assert_eq!(stats.types[1].type_id, TYPE_ID.0);
+		assert_eq!(stats.types[1].objects, 2);
+		assert_eq!(stats.bytes, stats.types.iter().map(|t| t.bytes).sum::<usize>());
+
+		let info = heap.describe_objects(&[
+			small,
+			small.wrapping_add(8),
+			large.wrapping_add(4096),
+			core::ptr::null_mut(),
+		]);
+		assert_eq!(info[0].map(|o| o.type_id), Some(TYPE_ID.0));
+		assert_eq!(info[1], info[0]);
+		assert_eq!(info[2], Some(ObjectInfo { type_id: OTHER.0, bytes: 1 << 20 }));
+		assert_eq!(info[3], None);
 	}
 
 	#[test]
@@ -2186,5 +2447,21 @@ mod tests {
 		let mut state = heap.lock_state();
 		assert_eq!(state.color_of(first), Some(MarkColor::White));
 		assert_eq!(state.color_of(second), Some(MarkColor::Black));
+	}
+
+	#[test]
+	fn range_write_barrier_records_every_heap_slot_in_order() {
+		let _guard = reset_write_barrier_for_test();
+		let mut slots = [0x1000 as *mut u8, tagged_small_int(7), ptr::null_mut(), 0x2000 as *mut u8];
+
+		WriteBarrier::begin_concurrent_marking();
+		unsafe { pon_gc_write_barrier_range(slots.as_mut_ptr(), slots.len()) };
+		WriteBarrier::end_concurrent_marking();
+
+		let recorded: Vec<usize> = WriteBarrier::drain_records()
+			.iter()
+			.map(|record| record.new_value().addr())
+			.collect();
+		assert_eq!(recorded, vec![0x1000, 0x2000], "heap pointers only, in slot order");
 	}
 }

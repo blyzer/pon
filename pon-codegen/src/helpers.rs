@@ -235,8 +235,10 @@ pub struct HelperRefs {
 	pub safepoint_poll:        FuncId,
 	/// `pon_gc_write_barrier(slot, value)`.
 	pub gc_write_barrier:      FuncId,
+	/// `pon_gc_write_barrier_range(slots, count)`.
+	pub gc_write_barrier_range: FuncId,
 	/// `pon_gc_stop_requested() -> bool`.
-	pub gc_stop_requested:     FuncId,
+	pub gc_stop_requested:      FuncId,
 }
 
 /// Phase-B helper family used by the frozen codegen helper hub.
@@ -1288,13 +1290,19 @@ pub fn declare_helpers<M: Module>(module: &mut M) -> ModuleResult<HelperRefs> {
 			&[],
 			Some(ir::types::I32),
 		)?,
-		gc_write_barrier: declare_threading_helper(
+		gc_write_barrier:       declare_threading_helper(
 			module,
 			crate::FT_GC_WRITE_BARRIER,
 			&[module.target_config().pointer_type(), module.target_config().pointer_type()],
 			None,
 		)?,
-		gc_stop_requested: declare_threading_helper(
+		gc_write_barrier_range: declare_threading_helper(
+			module,
+			crate::FT_GC_WRITE_BARRIER_RANGE,
+			&[module.target_config().pointer_type(), module.target_config().pointer_type()],
+			None,
+		)?,
+		gc_stop_requested:      declare_threading_helper(
 			module,
 			crate::FT_GC_STOP_REQUESTED,
 			&[],

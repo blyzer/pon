@@ -25,6 +25,7 @@ pub mod number;
 pub mod object;
 pub mod seq;
 pub mod str_;
+pub(crate) mod surrogate;
 use std::{
 	cell::RefCell,
 	collections::HashMap,
@@ -2249,6 +2250,11 @@ fn perform_runtime_init() -> Result<(), String> {
 			register_builtins(&mut runtime)?;
 			exc::publish_exception_type_roots(exception_types);
 			*slot = Some(runtime);
+			// The heap now has its final address (the slot is a process-lifetime
+			// static); publish it so GC allocation needs no runtime lock.
+			if let Some(runtime) = slot.as_ref() {
+				AUTO_COLLECT_HEAP.store((&runtime.heap as *const Heap).cast_mut(), Ordering::Release);
+			}
 			true
 		}
 	};
@@ -2340,7 +2346,11 @@ unsafe extern "C" fn finalize_unicode(object: *mut u8) {
 	let unicode = unsafe { &mut *object.cast::<PyUnicode>() };
 	if unicode.owns_data && !unicode.data.is_null() {
 		let data = unicode.data.cast_mut();
-		let len = unicode.len;
+		let len = if unicode.has_surrogates {
+			unicode.len * 2
+		} else {
+			unicode.len
+		};
 		unicode.data = ptr::null();
 		unicode.len = 0;
 		unicode.owns_data = false;
@@ -4390,9 +4400,13 @@ fn alloc_unicode(runtime: &Runtime, bytes: &[u8]) -> Result<*mut PyObject, Strin
 		return Err("string constant is not valid UTF-8".to_owned());
 	}
 
-	let owned = bytes.to_vec().into_boxed_slice();
-	let len = owned.len();
-	let data = Box::into_raw(owned).cast::<u8>();
+	Ok(alloc_unicode_storage(runtime, bytes.to_vec(), bytes.len()))
+}
+
+fn alloc_unicode_storage(runtime: &Runtime, bytes: Vec<u8>, len: usize) -> *mut PyObject {
+	let has_surrogates = bytes.len() != len;
+	assert!(!has_surrogates || len.checked_mul(2) == Some(bytes.len()));
+	let data = Box::into_raw(bytes.into_boxed_slice()).cast::<u8>();
 	let object = runtime
 		.heap
 		.alloc(mem::size_of::<PyUnicode>(), TYPE_ID_UNICODE)
@@ -4405,9 +4419,10 @@ fn alloc_unicode(runtime: &Runtime, bytes: &[u8]) -> Result<*mut PyObject, Strin
 			len,
 			data,
 			owns_data: true,
+			has_surrogates,
 		});
 	}
-	Ok(as_object_ptr(object))
+	as_object_ptr(object)
 }
 
 fn alloc_function(
@@ -4802,13 +4817,41 @@ impl Drop for CallOperandsGuard {
 	}
 }
 
+// Both counters grow on allocation. Compare new allocations with the
+// survivors of the last collection, excluding the new allocations themselves.
+fn auto_collection_due(debt: usize, live_bytes: usize) -> bool {
+	debt >= AUTO_COLLECT_MIN_DEBT && debt >= live_bytes.saturating_sub(debt)
+}
+
+/// `PON_GC_STRESS=N`: force a collection on every N-th call dispatch, whether
+/// or not the allocation-debt trigger fired. A value needed by running code
+/// but invisible to the collector (a missing root) is then freed within N
+/// calls and shows up as a wrong value or a crash, instead of waiting for
+/// 64 MiB of garbage. Unset, empty, `0` or unparsable disables it.
+fn gc_stress_tick() -> bool {
+	// Runtime startup keeps values in Rust-owned tables the collector cannot
+	// see; ordinary collections never fire that early, so stress waits for it.
+	if !RUNTIME_READY.load(Ordering::Acquire) {
+		return false;
+	}
+	static PERIOD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+	static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+	let period = *PERIOD.get_or_init(|| {
+		std::env::var("PON_GC_STRESS")
+			.ok()
+			.and_then(|value| value.trim().parse::<usize>().ok())
+			.unwrap_or(0)
+	});
+	period != 0 && CALLS.fetch_add(1, Ordering::Relaxed) % period == period - 1
+}
+
 /// Allocation-pressure automatic collection (CPython's GC-on-allocation
 /// analogue). Runs at the `pon_call` boundary: no runtime or thread-state
 /// locks are held there; in-flight call operands are rooted via
 /// [`ACTIVE_CALL_OPERANDS`] at every level; helper-held buffers register
 /// through [`scoped_roots`]; blocks younger than one collection epoch are
 /// never reclaimed (see pon-gc's age gate). Policy: collect when the debt
-/// since the last collection exceeds max(64 MiB, live bytes) — the classic
+/// since the last collection reaches max(64 MiB, surviving bytes) — the classic
 /// doubling bound.
 fn maybe_auto_collect() {
 	let mut heap = AUTO_COLLECT_HEAP.load(Ordering::Acquire);
@@ -4822,8 +4865,9 @@ fn maybe_auto_collect() {
 	}
 	// SAFETY: the runtime slot (and its heap) lives for the process.
 	let heap = unsafe { &*heap };
+	let stress_due = gc_stress_tick();
 	let debt = heap.allocation_debt();
-	if debt < AUTO_COLLECT_MIN_DEBT || debt < heap.live_bytes() {
+	if !stress_due && !auto_collection_due(debt, heap.live_bytes()) {
 		return;
 	}
 	if AUTO_COLLECT_ACTIVE.swap(true, Ordering::AcqRel) {
@@ -6934,6 +6978,11 @@ fn collect_impl() -> Result<(), String> {
 	for value in crate::native::collections::gc_held_roots() {
 		push_namespace_value_roots(value, &mut roots);
 	}
+	// References held by traced native objects allocated before the GC heap
+	// existed (leaked boxes that `alloc_traced` could not place on it).
+	for value in crate::gcroot::gc_held_roots() {
+		push_namespace_value_roots(value, &mut roots);
+	}
 	// Python handler objects held by the native `_signal` handler table,
 	// mirroring `_contextvars`.
 	for value in crate::native::signal::gc_held_roots() {
@@ -6973,20 +7022,9 @@ fn collect_impl() -> Result<(), String> {
 	for value in crate::capi::gc_held_roots() {
 		push_namespace_value_roots(value, &mut roots);
 	}
-	// Source iterators, callables, and saved values held by leaked-box
-	// itertools iterators, mirroring `_contextvars`.
-	for value in crate::native::itertools::gc_held_roots() {
-		push_namespace_value_roots(value, &mut roots);
-	}
 	// `os.walk` iterators hold the onerror callback and the yielded
 	// top-down dirnames list until the next resume, mirroring `_contextvars`.
 	for value in crate::native::os::gc_held_roots() {
-		push_namespace_value_roots(value, &mut roots);
-	}
-	// Sources and options held by the lazy builtins (`map`/`filter`/`zip`/
-	// `reversed`, legacy seq-iter, binder option carriers), mirroring
-	// `_contextvars`.
-	for value in crate::types::lazy_iter::gc_held_roots() {
 		push_namespace_value_roots(value, &mut roots);
 	}
 	// Unicode receivers borrowed by live `str` iterators, mirroring
@@ -6994,30 +7032,18 @@ fn collect_impl() -> Result<(), String> {
 	for value in str_::gc_held_roots() {
 		push_namespace_value_roots(value, &mut roots);
 	}
-	// Source iterators and callables held by ref-holding native payloads
-	// (`enumerate`, JIT-surface `zip`/`map`/`filter`, sentinel iterators),
-	// mirroring `_contextvars`.
-	for value in crate::native::builtins_mod::gc_held_roots() {
-		push_namespace_value_roots(value, &mut roots);
-	}
-	// Strings/values/interpolations tuples held by leaked-box t-string
-	// templates and interpolation records, mirroring `_contextvars`.
-	for value in format::gc_held_roots() {
-		push_namespace_value_roots(value, &mut roots);
-	}
 	// Audit hooks registered through `sys.addaudithook`, mirroring
 	// `_contextvars`.
 	for value in crate::native::sys::gc_held_roots() {
 		push_namespace_value_roots(value, &mut roots);
 	}
-	// Comparison callables and wrapped keys held by `_functools.cmp_to_key`,
-	// mirroring `_contextvars`.
-	for value in crate::native::stdlib_small::gc_held_roots() {
-		push_namespace_value_roots(value, &mut roots);
-	}
 	extend_tierup_roots(&mut roots);
 
 	let mut roots = LocalRoots { roots };
+	// `PON_GC_STATS`: sample the root registries while the runtime lock is still
+	// held, exactly as the replay above did.
+	// SAFETY: `heap` points into the process-lifetime runtime slot.
+	let stats_sample = crate::gcstats::begin(unsafe { &*heap });
 	drop(slot);
 	// Explicit `gc.collect()` dispatches publish the generated-code caller
 	// SP as the conservative-scan floor: everything below it is dispatch
@@ -7041,6 +7067,8 @@ fn collect_impl() -> Result<(), String> {
 	// is not cleared after initialization; dropping the runtime mutex here lets
 	// object finalizers call back into ABI helpers without deadlocking.
 	unsafe { (&*heap).collect(&mut roots) };
+	// SAFETY: as above; the heap outlives the process.
+	crate::gcstats::finish(unsafe { &*heap }, stats_sample);
 	Ok(())
 }
 
@@ -7055,6 +7083,27 @@ fn collect_impl() -> Result<(), String> {
 pub(crate) fn alloc_gc_object(type_id: TypeId, info: GcTypeInfo) -> Result<*mut u8, String> {
 	let size = info.size;
 	alloc_gc_object_sized(type_id, info, size)
+}
+
+/// Lock-free variant of [`alloc_gc_object`] for descriptors created while the
+/// runtime lock may already be held by this thread (class construction,
+/// builtin registration).  `Heap` synchronizes itself, so once startup has
+/// published the heap this takes no runtime lock: no self-deadlock and no
+/// dependence on what other threads are doing.  Returns `None` only before the
+/// heap is published (runtime startup, where the heap still lives in a local),
+/// and the caller then falls back to a leaked box, which is rooted through the
+/// type namespace that owns it.
+pub(crate) fn try_alloc_gc_object(type_id: TypeId, info: GcTypeInfo) -> Option<*mut u8> {
+	let heap = AUTO_COLLECT_HEAP.load(Ordering::Acquire);
+	if heap.is_null() {
+		return None;
+	}
+	let size = info.size;
+	// SAFETY: the published pointer addresses the heap inside the runtime slot,
+	// which lives for the process.
+	let heap = unsafe { &*heap };
+	heap.register_type(type_id, info);
+	Some(heap.alloc(size, type_id))
 }
 
 /// Variable-size variant of [`alloc_gc_object`] for C-extension instances
@@ -7263,6 +7312,17 @@ pub(super) fn record_new_function_module(function: *mut PyObject) {
 mod tests {
 	use super::*;
 	use crate::{intern::intern, thread_state::test_state_lock};
+
+	#[test]
+	fn automatic_collection_rearms_after_survivors() {
+		let min = AUTO_COLLECT_MIN_DEBT;
+		assert!(!auto_collection_due(min - 1, min - 1));
+		assert!(auto_collection_due(min, min));
+		let survivors = 2 * min;
+		assert!(!auto_collection_due(survivors - 1, 2 * survivors - 1));
+		assert!(auto_collection_due(survivors, 2 * survivors));
+		assert!(auto_collection_due(min, min + 1));
+	}
 
 	unsafe extern "C" fn return_none(_argv: *mut *mut PyObject, _argc: usize) -> *mut PyObject {
 		unsafe { pon_none() }
@@ -7783,6 +7843,9 @@ unsafe extern "C" fn data_type_dunder_str_native(
 		Err(error) => return error,
 	};
 	let receiver = unsafe { type_::payload_subclass_value(receiver) }.unwrap_or(receiver);
+	if surrogate::has(receiver) {
+		return receiver;
+	}
 	let text = crate::native::builtins_mod::str_text(receiver);
 	unsafe { pon_const_str(text.as_ptr(), text.len()) }
 }
@@ -7806,6 +7869,13 @@ unsafe extern "C" fn data_type_dunder_format_native(
 		const MESSAGE: &str = "__format__() argument must be str";
 		return unsafe { exc::pon_raise_type_error(MESSAGE.as_ptr(), MESSAGE.len()) };
 	};
+	if crate::abi::surrogate::has(receiver) {
+		if spec.is_empty() {
+			return receiver;
+		}
+		const MESSAGE: &str = "unsupported format specifier on surrogate string";
+		return unsafe { crate::abi::exc::pon_raise_value_error(MESSAGE.as_ptr(), MESSAGE.len()) };
+	}
 	match str_::format_object_with_spec(receiver, spec) {
 		Ok(text) => unsafe { pon_const_str(text.as_ptr(), text.len()) },
 		Err(message) => unsafe { exc::pon_raise_value_error(message.as_ptr(), message.len()) },

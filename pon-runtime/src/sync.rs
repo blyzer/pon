@@ -399,8 +399,15 @@ const GLOBAL_CRITICAL_SECTION_KEY: usize = 0;
 
 static GLOBAL_CRITICAL_SECTION_LOCK: PonMutex<()> = PonMutex::new(());
 
-static OBJECT_CRITICAL_SECTION_LOCKS: LazyLock<Mutex<HashMap<usize, &'static PonMutex<()>>>> =
-	LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Number of object critical-section locks.  Objects share locks by address
+/// hash instead of owning one each: the lock table is a fixed array, so it
+/// neither grows with the number of objects ever locked nor leaks a mutex per
+/// address.  Two objects that hash to the same stripe simply contend, and
+/// nesting on both is treated as re-entry on that one lock.
+const OBJECT_CRITICAL_SECTION_STRIPES: usize = 4096;
+
+static OBJECT_CRITICAL_SECTION_LOCKS: [PonMutex<()>; OBJECT_CRITICAL_SECTION_STRIPES] =
+	[const { PonMutex::new(()) }; OBJECT_CRITICAL_SECTION_STRIPES];
 
 #[derive(Debug)]
 struct HeldCriticalLock {
@@ -412,7 +419,12 @@ struct HeldCriticalLock {
 #[derive(Debug, Default)]
 struct CriticalSectionFrame {
 	locks:     Vec<HeldCriticalLock>,
-	suspended: Vec<usize>,
+	/// Guards this frame released when it was entered, as `(frame index, key)`,
+	/// sorted by key.  Naming the frame matters: a lock key can be owned by more
+	/// than one frame at once (an inner section that suspended an outer one and
+	/// then took the same key itself), and the guard must go back to the frame
+	/// that held it, not to the outermost frame that owns the key.
+	suspended: Vec<(usize, usize)>,
 }
 
 thread_local! {
@@ -421,7 +433,7 @@ thread_local! {
 
 /// Guard for runtime object critical sections.
 ///
-/// Locks per-object side-table mutexes keyed by object address.  Nested
+/// Locks striped mutexes selected by object address.  Nested
 /// sections that would acquire a new mutex suspend
 /// the current thread's active critical-section guards, acquire the requested
 /// mutexes in deterministic address order, and restore the suspended guards
@@ -460,8 +472,13 @@ impl Drop for CriticalSectionGuard {
 	}
 }
 
+/// Identity of the lock that guards `object`: `1 + stripe`, so it never equals
+/// [`GLOBAL_CRITICAL_SECTION_KEY`].  Callers sort and de-duplicate these keys,
+/// so two objects on one stripe are locked once.
 fn critical_section_key(object: *mut PyObject) -> usize {
-	object as usize
+	// Heap objects are 16-byte aligned; mix the bits so neighbours spread out.
+	let hash = ((object as usize >> 4) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+	1 + ((hash >> 40) as usize % OBJECT_CRITICAL_SECTION_STRIPES)
 }
 
 fn ordered_keys(keys: &[usize]) -> Vec<usize> {
@@ -476,12 +493,7 @@ fn critical_section_lock(key: usize) -> &'static PonMutex<()> {
 		return &GLOBAL_CRITICAL_SECTION_LOCK;
 	}
 
-	let mut table = OBJECT_CRITICAL_SECTION_LOCKS
-		.lock()
-		.expect("object critical-section side table should not be poisoned");
-	*table
-		.entry(key)
-		.or_insert_with(|| Box::leak(Box::new(PonMutex::new(()))))
+	&OBJECT_CRITICAL_SECTION_LOCKS[key - 1]
 }
 
 fn active_lock_keys(stack: &[CriticalSectionFrame]) -> Vec<usize> {
@@ -498,38 +510,36 @@ fn active_lock_keys(stack: &[CriticalSectionFrame]) -> Vec<usize> {
 	keys
 }
 
-fn suspend_active_locks(stack: &mut [CriticalSectionFrame]) -> Vec<usize> {
-	let mut keys = Vec::new();
-	for frame in stack {
+fn suspend_active_locks(stack: &mut [CriticalSectionFrame]) -> Vec<(usize, usize)> {
+	let mut held = Vec::new();
+	for (index, frame) in stack.iter_mut().enumerate() {
 		for lock in &mut frame.locks {
 			if lock.owns && lock.guard.is_some() {
 				lock.guard.take();
-				keys.push(lock.key);
+				held.push((index, lock.key));
 			}
 		}
 	}
-	keys.sort_unstable();
-	keys.dedup();
-	keys
+	// Restore in key order so every thread takes locks in the same order.
+	held.sort_unstable_by_key(|&(index, key)| (key, index));
+	held
 }
 
-fn restore_suspended_locks(stack: &mut [CriticalSectionFrame], keys: Vec<usize>) {
-	for key in keys {
+fn restore_suspended_locks(stack: &mut [CriticalSectionFrame], suspended: Vec<(usize, usize)>) {
+	for (index, key) in suspended {
 		let guard = critical_section_lock(key)
 			.lock()
 			.expect("object critical-section mutex should not be poisoned");
-		let mut guard = Some(guard);
-		for frame in stack.iter_mut() {
-			if let Some(lock) = frame
+		let owner = stack.get_mut(index).and_then(|frame| {
+			frame
 				.locks
 				.iter_mut()
 				.find(|lock| lock.key == key && lock.owns && lock.guard.is_none())
-			{
-				lock.guard = guard.take();
-				break;
-			}
+		});
+		debug_assert!(owner.is_some(), "suspended critical-section lock had no owner");
+		if let Some(owner) = owner {
+			owner.guard = Some(guard);
 		}
-		debug_assert!(guard.is_none(), "suspended critical-section lock had no owner");
 	}
 }
 
@@ -767,6 +777,195 @@ mod tests {
 		unsafe {
 			drop(Box::from_raw(left as *mut u8));
 			drop(Box::from_raw(right as *mut u8));
+		}
+	}
+
+	/// Fake object addresses on a 16-byte grid; the lock table never reads them.
+	fn fake_object(index: usize) -> *mut PyObject {
+		(0x7f00_0000_0000usize + index * 16) as *mut PyObject
+	}
+
+	#[test]
+	fn object_critical_section_keys_stay_inside_the_fixed_stripe_table() {
+		for index in 0..200_000 {
+			let key = critical_section_key(fake_object(index));
+			assert_ne!(key, GLOBAL_CRITICAL_SECTION_KEY);
+			assert!(key <= OBJECT_CRITICAL_SECTION_STRIPES, "key {key} is outside the table");
+		}
+	}
+
+	#[test]
+	fn objects_on_one_stripe_are_locked_once_without_deadlock() {
+		let first = fake_object(0);
+		let first_key = critical_section_key(first);
+		let second = (1..)
+			.map(fake_object)
+			.find(|candidate| critical_section_key(*candidate) == first_key)
+			.expect("a colliding address exists within a few thousand objects");
+		assert_ne!(first, second);
+
+		// One section over both objects takes the shared stripe a single time.
+		let _both = begin_critical_section2(first, second);
+		// Entering either object again is re-entry on a lock this thread holds.
+		let _again = begin_critical_section(second);
+	}
+
+	#[test]
+	fn guard_returns_to_the_frame_that_held_it_when_two_frames_share_a_key() {
+		use std::{sync::mpsc, thread, time::Duration};
+
+		// Outer frame owns stripe S.  A middle frame over {an object on S, another
+		// stripe} suspends it and takes S itself, so two frames now own S.  An inner
+		// frame on a third stripe then suspends the middle frame.  Restoring the
+		// guard to the outermost owner instead of the middle one would leave the
+		// middle frame's own release a no-op and deadlock its restore of S.
+		let outer = fake_object(0);
+		let stripe = critical_section_key(outer);
+		let same_stripe = (1..)
+			.map(fake_object)
+			.find(|candidate| critical_section_key(*candidate) == stripe)
+			.expect("a colliding address exists");
+		let other = (1..)
+			.map(fake_object)
+			.find(|candidate| critical_section_key(*candidate) != stripe)
+			.expect("a different stripe exists");
+		let third = (1..)
+			.map(fake_object)
+			.find(|candidate| {
+				let key = critical_section_key(*candidate);
+				key != stripe && key != critical_section_key(other)
+			})
+			.expect("a third stripe exists");
+
+		// Raw pointers are not `Send`; the lock table never reads these addresses.
+		let [outer, same_stripe, other, third] =
+			[outer, same_stripe, other, third].map(|object| object as usize);
+		let (done, finished) = mpsc::channel();
+		let worker = thread::spawn(move || {
+			let outer_guard = begin_critical_section(outer as *mut PyObject);
+			let middle = begin_critical_section2(same_stripe as *mut PyObject, other as *mut PyObject);
+			let inner = begin_critical_section(third as *mut PyObject);
+			drop(inner);
+			drop(middle);
+			drop(outer_guard);
+			done.send(()).expect("the test is still waiting");
+		});
+		finished
+			.recv_timeout(Duration::from_secs(20))
+			.expect("nested critical sections deadlocked");
+		worker.join().expect("the nesting thread should finish");
+	}
+
+	#[test]
+	fn nested_sections_over_colliding_objects_neither_deadlock_nor_lose_exclusion() {
+		use std::{
+			sync::{Arc, atomic::AtomicUsize, mpsc},
+			thread,
+			time::Duration,
+		};
+
+		const THREADS: usize = 8;
+		const ROUNDS: usize = 1500;
+
+		// A pool where several objects share a stripe, so nesting often meets a key
+		// that another frame of the same thread already owns.
+		let first = fake_object(0);
+		let first_key = critical_section_key(first);
+		let mut pool = vec![first];
+		pool.extend(
+			(1..)
+				.map(fake_object)
+				.filter(|candidate| critical_section_key(*candidate) == first_key)
+				.take(5),
+		);
+		let second = (1..)
+			.map(fake_object)
+			.find(|candidate| critical_section_key(*candidate) != first_key)
+			.expect("a second stripe exists");
+		let second_key = critical_section_key(second);
+		pool.push(second);
+		pool.extend(
+			(1..)
+				.map(fake_object)
+				.filter(|candidate| critical_section_key(*candidate) == second_key)
+				.skip(1)
+				.take(5),
+		);
+		pool.extend(
+			(1..)
+				.map(fake_object)
+				.filter(|candidate| {
+					let key = critical_section_key(*candidate);
+					key != first_key && key != second_key
+				})
+				.take(6),
+		);
+		let pool: Arc<Vec<usize>> =
+			Arc::new(pool.into_iter().map(|object| object as usize).collect());
+		let counters: Arc<Vec<AtomicUsize>> =
+			Arc::new((0..pool.len()).map(|_| AtomicUsize::new(0)).collect());
+
+		let (done, finished) = mpsc::channel();
+		let mut workers = Vec::new();
+		for seed in 0..THREADS {
+			let pool = Arc::clone(&pool);
+			let counters = Arc::clone(&counters);
+			let done = done.clone();
+			workers.push(thread::spawn(move || {
+				let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ ((seed as u64 + 1) << 17);
+				let mut next = move |bound: usize| {
+					state ^= state << 13;
+					state ^= state >> 7;
+					state ^= state << 17;
+					(state % bound as u64) as usize
+				};
+				let mut increments = vec![0usize; pool.len()];
+				for _ in 0..ROUNDS {
+					let mut guards = Vec::new();
+					for _ in 0..1 + next(3) {
+						let (a, b) = (next(pool.len()), next(pool.len()));
+						guards.push(if next(2) == 0 {
+							begin_critical_section(pool[a] as *mut PyObject)
+						} else {
+							begin_critical_section2(pool[a] as *mut PyObject, pool[b] as *mut PyObject)
+						});
+					}
+					// Innermost section on one object: a non-atomic read-modify-write that
+					// loses updates if two threads are ever inside it together.
+					let target = next(pool.len());
+					let inner = begin_critical_section(pool[target] as *mut PyObject);
+					let seen = counters[target].load(Ordering::Relaxed);
+					thread::yield_now();
+					counters[target].store(seen + 1, Ordering::Relaxed);
+					increments[target] += 1;
+					drop(inner);
+					while let Some(guard) = guards.pop() {
+						drop(guard);
+					}
+				}
+				done.send(increments).expect("the test is still waiting");
+			}));
+		}
+		drop(done);
+
+		let mut expected = vec![0usize; pool.len()];
+		for _ in 0..THREADS {
+			let increments = finished
+				.recv_timeout(Duration::from_secs(60))
+				.expect("nested critical sections deadlocked or a worker panicked");
+			for (total, add) in expected.iter_mut().zip(increments) {
+				*total += add;
+			}
+		}
+		for worker in workers {
+			worker.join().expect("a locking thread should finish");
+		}
+		for (index, counter) in counters.iter().enumerate() {
+			assert_eq!(
+				counter.load(Ordering::Relaxed),
+				expected[index],
+				"object {index} lost updates, so two threads were inside its section together"
+			);
 		}
 	}
 }

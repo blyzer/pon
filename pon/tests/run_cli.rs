@@ -35,6 +35,432 @@ fn run_executes_hello_fixture() {
 	assert_eq!(output.stderr.as_slice(), b"");
 }
 
+const LOCAL_SURVIVES_GC: &str = r#"
+import gc, weakref
+
+class O:
+    def __init__(self):
+        self.v = [1, 2, 3]
+
+def collect_twice():
+    junk = [[i] for i in range(3000)]
+    gc.collect()
+    junk = {i: str(i) for i in range(500)}
+    gc.collect()
+
+def unread_local():
+    o = O()
+    p = weakref.proxy(o)
+    r = weakref.ref(o)
+    collect_twice()
+    return p.v, r() is not None
+
+def list_held_only_by_a_local():
+    objs = [O() for _ in range(3)]
+    refs = [weakref.ref(o) for o in objs]
+    collect_twice()
+    return [r() is not None for r in refs]
+
+print(unread_local())
+print(list_held_only_by_a_local())
+"#;
+
+const CLOSURE_SURVIVES_GC: &str = r#"
+import gc
+
+def make():
+    root = []
+    root[:] = [root, root, None, None]
+    def wrapper():
+        nonlocal root
+        return root
+    return wrapper
+
+wrapper = make()
+for _ in range(3):
+    gc.collect()
+# Allocate same-sized lists so a wrongly freed slot would be reused.
+junk = [[i] for i in range(20000)]
+root = wrapper()
+print(len(root), root[0] is root)
+"#;
+
+/// A value reachable only through a closure cell must survive collection
+/// (the cells are boxes outside the GC heap, so the function tracer has to
+/// report their contents). `functools.lru_cache` keeps its queue this way.
+#[test]
+fn run_keeps_closure_cell_values_alive_across_gc() {
+	let fixture_dir = TempDir::new("pon-run-closure-gc");
+	let fixture_path = fixture_dir.path().join("closure_gc.py");
+	fs::write(&fixture_path, CLOSURE_SURVIVES_GC).expect("write closure_gc.py fixture");
+
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(&fixture_path)
+		.output()
+		.expect("run pon binary");
+
+	assert!(
+		output.status.success(),
+		"pon run should exit successfully; status={:?}, stderr={}",
+		output.status.code(),
+		String::from_utf8_lossy(&output.stderr)
+	);
+	assert_eq!(String::from_utf8_lossy(&output.stdout), "4 True\n");
+}
+
+/// A local that nothing reads again must stay alive until its function
+/// returns, as in CPython: a weak reference to it survives collections.
+#[test]
+fn run_keeps_unread_locals_alive_until_return() {
+	let fixture_dir = TempDir::new("pon-run-local-gc");
+	let fixture_path = fixture_dir.path().join("local_gc.py");
+	fs::write(&fixture_path, LOCAL_SURVIVES_GC).expect("write local_gc.py fixture");
+
+	// Collect at every allocation so the result does not depend on when the
+	// collector happens to run; the unfixed build raises `ReferenceError` here.
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.env("PON_GC_STRESS", "1")
+		.env("PON_GC_POISON", "1")
+		.arg("run")
+		.arg(&fixture_path)
+		.output()
+		.expect("run pon binary");
+
+	assert!(
+		output.status.success(),
+		"pon run should exit successfully; status={:?}, stderr={}",
+		output.status.code(),
+		String::from_utf8_lossy(&output.stderr)
+	);
+	assert_eq!(String::from_utf8_lossy(&output.stdout), "([1, 2, 3], True)\n[True, True, True]\n");
+}
+
+/// Iterating a `str` allocates one iterator each time. They are GC objects, so
+/// `PON_GC_STATS` counts them in the heap census and they are reclaimed once
+/// unreferenced.
+const STR_ITERATION_LOOP: &str = r#"import gc
+text = "abc"
+for _ in range(3000):
+    for _ch in text:
+        pass
+gc.collect()
+print("done")
+"#;
+
+fn run_with_gc_stats(prefix: &str, level: Option<&str>) -> std::process::Output {
+	let dir = TempDir::new(prefix);
+	let script = dir.path().join("loop.py");
+	fs::write(&script, STR_ITERATION_LOOP).expect("write gc stats fixture");
+	let mut command = Command::new(env!("CARGO_BIN_EXE_pon"));
+	command.arg("run").arg(&script).env_remove("PON_GC_STATS");
+	if let Some(level) = level {
+		command.env("PON_GC_STATS", level);
+	}
+	command.output().expect("run pon with gc stats")
+}
+
+fn holders_of(report: &str, family: &str) -> Option<usize> {
+	// The last report is the final `gc.collect()`; earlier ones may be
+	// allocation-pressure collections that ran before the loop finished.
+	report
+		.lines()
+		.rev()
+		.find(|line| line.trim_start().starts_with(family) && line.contains("holders"))
+		.and_then(|line| {
+			line
+				.split_whitespace()
+				.skip_while(|word| *word != family)
+				.nth(1)?
+				.parse()
+				.ok()
+		})
+}
+
+#[test]
+fn run_without_gc_stats_prints_no_diagnostics() {
+	let output = run_with_gc_stats("pon-run-gc-stats-off", None);
+	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+	assert_eq!(output.stdout.as_slice(), b"done\n");
+	assert!(!String::from_utf8_lossy(&output.stderr).contains("[pon-gc"));
+}
+
+#[test]
+fn run_reports_str_iterator_holders_with_gc_stats() {
+	let summary = run_with_gc_stats("pon-run-gc-stats-1", Some("1"));
+	assert!(summary.status.success(), "{}", String::from_utf8_lossy(&summary.stderr));
+	let text = String::from_utf8_lossy(&summary.stderr);
+	let line = text
+		.lines()
+		.find(|line| line.starts_with("[pon-gc #"))
+		.unwrap_or_else(|| panic!("no summary line in: {text}"));
+	assert!(line.contains("heap ") && line.contains("root registries "), "{line}");
+	// Level 1 never prints the family table.
+	assert!(!text.contains("heap by type"), "{text}");
+
+	let detail = run_with_gc_stats("pon-run-gc-stats-2", Some("2"));
+	assert!(detail.status.success(), "{}", String::from_utf8_lossy(&detail.stderr));
+	let text = String::from_utf8_lossy(&detail.stderr);
+	assert!(text.contains("heap by type"), "{text}");
+	// `str` iterators are GC allocations now: no leaked holder or registry
+	// entry per iteration, and the census counts them by layout instead.
+	assert!(
+		holders_of(&text, "str_iterator").is_none(),
+		"str iterators should no longer be registered leaked boxes: {text}"
+	);
+	let census = text
+		.lines()
+		.rev()
+		.find(|line| line.trim_start().starts_with("PyStrIter"))
+		.unwrap_or_else(|| panic!("no PyStrIter row in the heap census: {text}"));
+	let objects: usize = census
+		.split_whitespace()
+		.nth(1)
+		.and_then(|count| count.parse().ok())
+		.unwrap_or_else(|| panic!("unreadable census row {census:?}"));
+	assert!(objects >= 3000, "expected the iterators in the census, got {objects}: {text}");
+}
+
+const SHORT_LIVED_NATIVE_OBJECTS: &str = r#"import gc, itertools
+from collections import deque
+for i in range(4000):
+    q = deque([[i], [i + 1]])
+    it = iter(q)
+    next(it)
+    z = zip([i], map(str, [i]))
+    c = itertools.chain([i], [i])
+    a, b = itertools.tee([i])
+    next(a)
+gc.collect()
+gc.collect()
+gc.collect()
+print("done")
+"#;
+
+/// The last report's census section: everything after the final
+/// `[pon-gc #N] heap ...` line, up to the process line that follows it.
+fn last_census(report: &str) -> &str {
+	let start = report.rfind("] heap ").map_or(0, |at| at);
+	&report[start..]
+}
+
+/// Objects counted for one layout in the last report. The census only lists
+/// the top 12 types by bytes, so a layout that is absent has few or no live
+/// objects.
+fn census_objects(report: &str, name: &str) -> usize {
+	last_census(report)
+		.lines()
+		.find(|line| line.split_whitespace().next() == Some(name))
+		.and_then(|line| line.split_whitespace().nth(1)?.parse().ok())
+		.unwrap_or(0)
+}
+
+/// Total heap objects in the last report's summary line.
+fn last_heap_objects(report: &str) -> usize {
+	last_census(report)
+		.split_whitespace()
+		.nth(2)
+		.and_then(|count| count.parse().ok())
+		.unwrap_or_else(|| panic!("no heap object count in: {report}"))
+}
+
+/// Deques and native iterators are GC allocations: thousands of short-lived
+/// ones must not stay in the heap (they used to be immortal leaked boxes that
+/// were pinned, with everything they referenced, for the life of the process).
+#[test]
+fn run_reclaims_short_lived_deques_and_iterators() {
+	let dir = TempDir::new("pon-run-reclaim-native");
+	let script = dir.path().join("reclaim.py");
+	fs::write(&script, SHORT_LIVED_NATIVE_OBJECTS).expect("write reclaim fixture");
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(&script)
+		.env("PON_GC_STATS", "2")
+		.output()
+		.expect("run pon with gc stats");
+	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+	assert_eq!(output.stdout.as_slice(), b"done\n");
+	let text = String::from_utf8_lossy(&output.stderr);
+	for layout in ["deque", "deque_iter", "PyItertoolsChain", "PyItertoolsTee"] {
+		// A stale conservative pointer can keep a handful alive; thousands
+		// would mean they are immortal again.
+		let live = census_objects(&text, layout);
+		assert!(live < 500, "{live} {layout} objects survived three collections: {text}");
+	}
+	// The two finalizing cycles free the 4000 iterations' worth of objects.
+	let heap = last_heap_objects(&text);
+	assert!(heap < 40_000, "{heap} objects left in the heap after three collections: {text}");
+	assert!(
+		holders_of(&text, "itertools").is_none() && holders_of(&text, "lazy_iter").is_none(),
+		"native iterators should not register leaked holders: {text}"
+	);
+}
+
+const FRAME_HELD_CELL_SURVIVES_GC: &str = r#"
+import gc
+
+def f():
+    x = []
+    x[:] = [1, 2, 3, 4]
+    for _ in range(3):
+        gc.collect()
+    # Same-sized lists, so a wrongly freed slot would be reused.
+    junk = [[i] for i in range(20000)]
+    # The inner function does not exist during the collections above: `x` is
+    # held only by the cell the running frame owns.
+    def g():
+        return x
+    return g()
+
+print(f())
+"#;
+
+/// A value reachable only through a cell owned by a running frame must survive
+/// collection (cells are GC allocations, so the stack scan finds them).
+#[test]
+fn run_keeps_frame_held_closure_cell_values_alive_across_gc() {
+	let fixture_dir = TempDir::new("pon-run-frame-cell-gc");
+	let fixture_path = fixture_dir.path().join("frame_cell_gc.py");
+	fs::write(&fixture_path, FRAME_HELD_CELL_SURVIVES_GC).expect("write frame_cell_gc.py fixture");
+
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(&fixture_path)
+		.output()
+		.expect("run pon binary");
+
+	assert!(
+		output.status.success(),
+		"pon run should exit successfully; status={:?}, stderr={}",
+		output.status.code(),
+		String::from_utf8_lossy(&output.stderr)
+	);
+	assert_eq!(String::from_utf8_lossy(&output.stdout), "[1, 2, 3, 4]\n");
+}
+
+/// A temporary bound builtin method (`out.append`), a `property` and the
+/// `classmethod`/`staticmethod` carriers hold GC objects only through their own
+/// fields. They are GC allocations with trace functions, so a collection that
+/// runs while one is a temporary (here inside the argument `work(k)`) must not
+/// sweep what it wraps.
+const DESCRIPTORS_SURVIVE_GC: &str = r#"import gc
+
+def work(n):
+    box = [1, 2, 3, 4]
+
+    def get():
+        return box
+
+    total = 0
+    for i in range(200):
+        total += i * 3 - (i >> 1)
+        if i % 50 == 0:
+            junk = [[j] for j in range(20)]
+            gc.collect()
+    return total, get()
+
+class C:
+    @staticmethod
+    def s(x):
+        return [x, x]
+
+    @classmethod
+    def c(cls, x):
+        return (cls.__name__, x)
+
+    @property
+    def p(self):
+        return [7, 8]
+
+out = []
+for k in range(3):
+    out.append(work(k))
+print(out)
+print(C.s(3), C.c(4), C().p)
+"#;
+
+#[test]
+fn run_keeps_bound_methods_and_descriptors_alive_across_gc() {
+	let fixture_dir = TempDir::new("pon-run-descriptor-gc");
+	let fixture_path = fixture_dir.path().join("descriptor_gc.py");
+	fs::write(&fixture_path, DESCRIPTORS_SURVIVE_GC).expect("write descriptor_gc.py fixture");
+
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(&fixture_path)
+		.output()
+		.expect("run pon binary");
+
+	assert!(
+		output.status.success(),
+		"pon run should exit successfully; status={:?}, stderr={}",
+		output.status.code(),
+		String::from_utf8_lossy(&output.stderr)
+	);
+	assert_eq!(
+		String::from_utf8_lossy(&output.stdout),
+		"[(49800, [1, 2, 3, 4]), (49800, [1, 2, 3, 4]), (49800, [1, 2, 3, 4])]\n[3, 3] ('C', 4) [7, \
+		 8]\n"
+	);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn run_sysconf_accepts_native_names_and_checked_integers() {
+	let fixture_dir = TempDir::new("pon-run-sysconf");
+	let script = fixture_dir.path().join("sysconf.py");
+	fs::write(
+		&script,
+		r#"import os
+for name in ("SC_IOV_MAX", "SC_PAGESIZE", "SC_PAGE_SIZE", "SC_CLK_TCK"):
+    print(os.sysconf(name) == os.sysconf(os.sysconf_names[name]))
+class Selector:
+    def __index__(self):
+        return os.sysconf_names["SC_IOV_MAX"]
+print(os.sysconf("SC_IOV_MAX") == os.sysconf(Selector()))
+print(os.sysconf("SC_PAGE_SIZE") == os.sysconf("SC_PAGESIZE"))
+for key in ("SC_NOT_A_REAL_KEY", None, 2**32, 2**80, -1):
+    try:
+        os.sysconf(key)
+    except Exception as exc:
+        print(type(exc).__name__)
+        if isinstance(exc, OSError):
+            import errno
+            assert exc.errno == errno.EINVAL
+print(os.sysconf("SC_AIO_MAX") == os.sysconf(os.sysconf_names["SC_AIO_MAX"]))
+fd = os.open(".", os.O_RDONLY)
+try:
+    for name in ("PC_NAME_MAX", "PC_PATH_MAX", "PC_PIPE_BUF"):
+        value = os.pathconf(".", name)
+        assert value == os.fpathconf(fd, name)
+        assert value == os.pathconf(fd, os.pathconf_names[name])
+    import sys
+    if sys.platform == "linux":
+        assert os.pathconf_names["PC_NAME_MAX"] == 3
+        assert os.pathconf_names["PC_PATH_MAX"] == 4
+    try:
+        os.fpathconf(fd, "PC_UNKNOWN")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unknown pathconf name accepted")
+finally:
+    os.close(fd)
+"#,
+	)
+	.expect("write sysconf fixture");
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(script)
+		.output()
+		.expect("run sysconf fixture");
+	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+	assert_eq!(
+		output.stdout.as_slice(),
+		b"True\nTrue\nTrue\nTrue\nTrue\nTrue\nValueError\nTypeError\nOverflowError\nOverflowError\nOSError\nTrue\n"
+	);
+}
+
 /// pon's build-time config module (`_sysconfigdata__<platform>_`, the
 /// generated-at-build-time module CPython's `sysconfig._init_posix` imports)
 /// is served by the curated native registry.  This pins the CT test.support
@@ -275,4 +701,121 @@ impl Drop for TempDir {
 	fn drop(&mut self) {
 		let _ = fs::remove_dir_all(&self.path);
 	}
+}
+
+#[cfg(unix)]
+#[test]
+fn surrogateescape_preserves_bytes_and_distinct_filenames() {
+	let dir = TempDir::new("pon-surrogateescape");
+	let script = dir.path().join("check.py");
+	let other = dir.path().join("file-�");
+	fs::write(&other, b"original").unwrap();
+	fs::write(
+		&script,
+		r#"
+import os
+import _codecs
+raw = bytes([97, 195, 169, 255, 128, 237, 178, 128, 226, 130])
+s = raw.decode("utf-8", "surrogateescape")
+all_bytes = bytes(range(256))
+assert all_bytes.decode(errors="surrogateescape").encode(errors="surrogateescape") == all_bytes
+assert os.fsencode(os.fsdecode(all_bytes)) == all_bytes
+assert [ord(c) for c in s] == [97, 233, 56575, 56448, 56557, 56498, 56448, 56546, 56450]
+assert s.encode("utf8", "surrogateescape") == raw
+assert os.fsencode(os.fsdecode(raw)) == raw
+assert _codecs.utf_8_decode(raw, "surrogateescape", False) == (s[:-2], 8)
+assert _codecs.utf_8_encode(s, "surrogateescape") == (raw, 9)
+assert raw.decode("ascii", "surrogateescape").encode("ascii", "surrogateescape") == raw
+assert repr(s[2]) == "'\\udcff'"
+assert s[2] == chr(0xdcff)
+assert len({s[2], s[3], "�"}) == 3
+assert os.fsencode("".join([s[2], s[3]])) == bytes([255, 128])
+assert os.fsencode(s[2:4][::-1]) == bytes([128, 255])
+try:
+    s.encode()
+except UnicodeEncodeError:
+    pass
+else:
+    raise AssertionError("strict encoding accepted a surrogate")
+path = "file-" + s[2]
+f = open(path, "wb", 0)
+assert f.name == path
+f.write(b"exact")
+f.close()
+assert os.stat(path).st_size == 5
+assert path in os.listdir(".")
+assert os.fsencode(path) in os.listdir(b".")
+with open(os.fsencode(path), "rb", 0) as raw_file:
+    assert raw_file.name == os.fsencode(path)
+assert path in [e.name for e in os.scandir(".")]
+assert path in next(os.walk("."))[2]
+assert os.fsencode(path) in next(os.walk(b"."))[2]
+assert os.fsencode(path) in [e.name for e in os.scandir(b".")]
+bad = s[2]
+mixed = " a" + bad + "/� "
+assert mixed.strip() == "a" + bad + "/�"
+assert mixed.split("/") == [" a" + bad, "� "]
+assert mixed.rsplit(bad) == [" a", "/� "]
+assert mixed.splitlines() == [mixed]
+assert mixed.partition("/") == (" a" + bad, "/", "� ")
+assert mixed.replace("�", "z") == " a" + bad + "/z "
+assert mixed.find("�") == 4
+assert mixed.find(bad) == 2
+assert bad.startswith(("�", bad))
+assert not "�".endswith((bad,))
+assert mixed.endswith("� ")
+assert mixed.lstrip().rstrip() == mixed.strip()
+assert mixed.startswith(" a" + bad)
+assert not mixed.startswith(" a�")
+assert mixed.upper().lower() == mixed
+assert f"<{bad}>" == "<" + bad + ">"
+assert "{}".format(bad) == bad
+assert format(bad) == bad
+try:
+    ("literal " + bad).format()
+except ValueError:
+    pass
+else:
+    raise AssertionError("lossy format fallback")
+try:
+    bad.encode("utf-16", "replace")
+except UnicodeEncodeError:
+    pass
+else:
+    raise AssertionError("unsupported stateful codec accepted a surrogate")
+assert "%s" % bad == bad
+with open("out", "w", errors="surrogateescape") as out:
+    out.write(mixed)
+    print(bad, file=out)
+with open("out", "rb") as inp:
+    assert inp.read() == os.fsencode(mixed + bad + "\n")
+with open("out", errors="surrogateescape") as inp:
+    assert inp.readline(3) == mixed[:3]
+    assert inp.read() == mixed[3:] + bad + "\n"
+with open("out", errors="surrogateescape") as inp:
+    assert inp.read() == mixed + bad + "\n"
+try:
+    with open("out", "w") as out:
+        out.write(bad)
+except UnicodeEncodeError:
+    pass
+else:
+    raise AssertionError("strict write accepted surrogate")
+fd = os.open(path, os.O_RDONLY)
+assert os.read(fd, 5) == b"exact"
+os.close(fd)
+os.unlink(path)
+print("ok")
+"#,
+	)
+	.unwrap();
+	let result = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(script)
+		.current_dir(dir.path())
+		.output()
+		.unwrap();
+	assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+	assert_eq!(result.stdout, b"ok\n");
+	assert_eq!(fs::read(other).unwrap(), b"original");
 }

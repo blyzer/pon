@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Status {
 	Pass,
 	Fail,
@@ -21,14 +22,14 @@ impl Status {
 	}
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize)]
 pub struct Record {
 	pub module: String,
 	pub status: Status,
 	pub detail: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize)]
 pub struct Scoreboard {
 	pub suite:           String,
 	pub cpython_tag:     Option<String>,
