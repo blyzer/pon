@@ -693,7 +693,7 @@ unsafe extern "C" fn function_code_richcmp(
 	match op {
 		2 => crate::types::bool_::from_bool(equal),
 		3 => crate::types::bool_::from_bool(!equal),
-		_ => crate::types::bool_::from_bool(false),
+		_ => unsafe { crate::abi::pon_not_implemented() },
 	}
 }
 

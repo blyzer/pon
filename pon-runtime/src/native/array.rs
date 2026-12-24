@@ -803,7 +803,7 @@ fn array_slice_data(array: &PyArrayObject, indices: crate::types::slice_::SliceI
 	}
 	if indices.step == 1 {
 		let start = indices.start as usize * size;
-		let stop = indices.stop as usize * size;
+		let stop = indices.stop.max(indices.start) as usize * size;
 		return array.data[start..stop].to_vec();
 	}
 	let mut out = Vec::with_capacity(indices.len * size);
@@ -854,7 +854,7 @@ fn array_delete_slice(array: &mut PyArrayObject, indices: crate::types::slice_::
 	let size = item_size(array.typecode);
 	if indices.step == 1 {
 		let start = indices.start as usize * size;
-		let stop = indices.stop as usize * size;
+		let stop = indices.stop.max(indices.start) as usize * size;
 		array.data.drain(start..stop);
 		return;
 	}
@@ -880,7 +880,7 @@ fn array_assign_slice(
 	let replacement_len = replacement.len() / size;
 	if indices.step == 1 {
 		let start = indices.start as usize * size;
-		let stop = indices.stop as usize * size;
+		let stop = indices.stop.max(indices.start) as usize * size;
 		array.data.splice(start..stop, replacement);
 		return Ok(());
 	}

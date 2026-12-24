@@ -239,7 +239,7 @@ unsafe extern "C" fn code_richcmp(
 	op: core::ffi::c_int,
 ) -> *mut PyObject {
 	if op != 2 && op != 3 {
-		return ptr::null_mut();
+		return unsafe { crate::abi::pon_not_implemented() };
 	}
 	let equal = if unsafe { is_exact_type(right, code_type()) } {
 		let left = unsafe { &*left.cast::<PyCodeObject>() };

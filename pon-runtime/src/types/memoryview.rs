@@ -106,43 +106,106 @@ unsafe extern "C" fn memoryview_richcmp(
 	op: c_int,
 ) -> *mut PyObject {
 	if op != 2 && op != 3 {
-		return ptr::null_mut();
+		return unsafe { crate::abi::pon_not_implemented() };
 	}
-	let equal = match (unsafe { memoryview_bytes(left) }, unsafe { memoryview_bytes(right) }) {
-		(Some(left), Some(right)) => left == right,
-		_ => false,
+	let equal = match (unsafe { comparable_window(left) }, unsafe { comparable_window(right) }) {
+		(Some(left_view), Some(right_view)) => {
+			// A released view has no contents, so it equals only itself.
+			if left_view.released || right_view.released {
+				left == right
+			} else {
+				views_equal(&left_view, &right_view)
+			}
+		},
+		// The other object does not export a buffer.
+		_ => return unsafe { crate::abi::pon_not_implemented() },
 	};
 	crate::types::bool_::from_bool(if op == 2 { equal } else { !equal })
 }
 
-unsafe fn memoryview_bytes(object: *mut PyObject) -> Option<&'static [u8]> {
-	if object.is_null() {
+/// The window `object` exports, as a stack value that owns nothing.
+unsafe fn comparable_window(object: *mut PyObject) -> Option<PyMemoryView> {
+	if object.is_null() || !crate::tag::is_heap(object) {
 		return None;
 	}
-	let type_name = unsafe { crate::types::dict::type_name(object) }?;
-	match type_name {
-		"memoryview" => {
-			let view = unsafe { &*object.cast::<PyMemoryView>() };
-			if view.released || view.format != b'B' {
-				return None;
-			}
-			if view.len == 0 {
-				return Some(&[]);
-			}
-			// SAFETY: A live byte-format view retains its exporter and `data` covers `len`
-			// bytes.
-			Some(unsafe { core::slice::from_raw_parts(view.data.cast_const(), view.len) })
-		},
-		"bytes" => {
-			// SAFETY: Exact bytes instances use the runtime's `PyBytes` layout.
-			Some(unsafe { (*object.cast::<bytes_::PyBytes>()).as_slice() })
-		},
-		"bytearray" => {
-			// SAFETY: Exact bytearray instances use the runtime's `PyByteArray` layout.
-			Some(unsafe { (&*object.cast::<bytearray_::PyByteArray>()).as_slice() })
-		},
-		_ => None,
+	let window = |data: *const u8, len: usize, format: u8, released: bool| PyMemoryView {
+		ob_base: PyObjectHeader::new(memoryview_type()),
+		base: object,
+		data: data.cast_mut(),
+		len,
+		readonly: true,
+		format,
+		foreign_buffer: ptr::null_mut(),
+		foreign_release: None,
+		released,
+	};
+	if is_memoryview_type(unsafe { (*object).ob_type }) {
+		let view = unsafe { &*object.cast::<PyMemoryView>() };
+		return Some(window(view.data, view.len, view.format, view.released));
 	}
+	let object = unsafe { crate::types::type_::payload_subclass_value(object) }.unwrap_or(object);
+	if !crate::tag::is_heap(object) {
+		return None;
+	}
+	let ty = unsafe { (*object).ob_type };
+	if bytes_::is_bytes_type(ty) {
+		// SAFETY: The type check establishes the `PyBytes` layout.
+		let bytes = unsafe { (*object.cast::<bytes_::PyBytes>()).as_slice() };
+		return Some(window(bytes.as_ptr(), bytes.len(), b'B', false));
+	}
+	if bytearray_::is_bytearray_type(ty) {
+		// SAFETY: The type check establishes the `PyByteArray` layout.
+		let bytes = unsafe { (&*object.cast::<bytearray_::PyByteArray>()).as_slice() };
+		return Some(window(bytes.as_ptr(), bytes.len(), b'B', false));
+	}
+	let array = unsafe { array_::buffer_view(object) }?;
+	Some(window(array.data, array.len, array.format, false))
+}
+
+/// Compares two live windows element by element, as values and not as bytes, so
+/// `array('h', [1])` equals `array('i', [1])` and NaN is never equal.
+fn views_equal(left: &PyMemoryView, right: &PyMemoryView) -> bool {
+	let (Ok(count), Ok(right_count)) = (element_count(left), element_count(right)) else {
+		return false;
+	};
+	if count != right_count {
+		return false;
+	}
+	// SAFETY: Both windows come from live exporters held by the caller.
+	let (left_bytes, right_bytes) = unsafe { (left.as_slice(), right.as_slice()) };
+	if left.format == right.format && !matches!(left.format, b'f' | b'd' | b'w') {
+		return left_bytes == right_bytes;
+	}
+	(0..count).all(|index| {
+		// SAFETY: As above; `index` is in range for both.
+		match unsafe { (element_value(left, index), element_value(right, index)) } {
+			(Ok(left), Ok(right)) => scalars_equal(left, right),
+			_ => false,
+		}
+	})
+}
+
+fn scalars_equal(left: MemoryViewListValue, right: MemoryViewListValue) -> bool {
+	use MemoryViewListValue::{Float, Int, Unsigned};
+	match (left, right) {
+		(Int(left), Int(right)) => left == right,
+		(Unsigned(left), Unsigned(right)) => left == right,
+		(Float(left), Float(right)) => left == right,
+		(Int(signed), Unsigned(unsigned)) | (Unsigned(unsigned), Int(signed)) => {
+			u64::try_from(signed) == Ok(unsigned)
+		},
+		(Int(value), Float(float)) | (Float(float), Int(value)) => {
+			integer_equals_float(i128::from(value), float)
+		},
+		(Unsigned(value), Float(float)) | (Float(float), Unsigned(value)) => {
+			integer_equals_float(i128::from(value), float)
+		},
+	}
+}
+
+/// Exact comparison: converting a 64-bit integer to `f64` could round it.
+fn integer_equals_float(integer: i128, float: f64) -> bool {
+	float.fract() == 0.0 && float.abs() < 2_f64.powi(65) && float as i128 == integer
 }
 
 /// Returns the process-lifetime memoryview type descriptor.

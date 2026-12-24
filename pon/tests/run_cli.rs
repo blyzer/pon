@@ -975,3 +975,126 @@ assert message(os.unlink, 1) == "unlink: path should be string, bytes or os.Path
 "#,
 	);
 }
+
+#[cfg(unix)]
+#[test]
+fn comparisons_follow_cpython_for_slices_views_and_code() {
+	assert_script_passes(
+		"pon-comparisons",
+		r#"
+from array import array
+import operator
+def unordered(a, b):
+    for compare in (operator.lt, operator.le, operator.gt, operator.ge):
+        try:
+            compare(a, b)
+        except TypeError as error:
+            assert "not supported between" in str(error), error
+        else:
+            raise AssertionError((a, b))
+def f(): pass
+unordered(f.__code__, f.__code__)
+unordered(compile("1", "a", "eval"), compile("2", "a", "eval"))
+unordered(memoryview(b"a"), memoryview(b"b"))
+unordered(slice(1), 1)
+assert slice(1, 2) < slice(1, 3) and slice(1, 2) <= slice(1, 2) and slice(2) > slice(1)
+assert not slice(1, 2) < slice(1, 2)
+assert slice(1) == slice(1) != slice(2) and slice(1) != 1
+try:
+    slice(None, 1) < slice(1, 1)
+except TypeError:
+    pass
+else:
+    raise AssertionError("None ordered against int")
+
+for code in "bBhHiIlLqQ":
+    view = memoryview(array(code, [1, 2, 3]))
+    assert view == view and view == array(code, [1, 2, 3]), code
+    assert view != memoryview(array(code, [1, 2, 4])), code
+assert memoryview(array("h", [1, -2])) == memoryview(array("i", [1, -2]))
+assert memoryview(array("h", [1])) == memoryview(array("d", [1.0]))
+assert memoryview(array("Q", [2**64 - 1])) != memoryview(array("q", [-1]))
+assert memoryview(array("q", [2**53 + 1])) != memoryview(array("d", [2.0**53]))
+assert memoryview(array("d", [0.0])) == memoryview(array("d", [-0.0]))
+nan = memoryview(array("d", [float("nan")]))
+assert nan != nan
+assert memoryview(array("h", [1])) != b"\x01\x00"
+assert memoryview(b"ab") == b"ab" == memoryview(bytearray(b"ab")) and memoryview(b"ab") != "ab"
+released, other = memoryview(b"ab"), memoryview(b"ab")
+released.release()
+assert released == released and released != other and released != b"ab"
+"#,
+	);
+}
+
+#[cfg(unix)]
+#[test]
+fn marshal_round_trips_large_values() {
+	assert_script_passes(
+		"pon-marshal-large",
+		r#"
+import marshal
+size = 11_000_000
+data = marshal.dumps(b"x" * size)
+assert len(marshal.loads(data)) == size
+assert len(marshal.loads(marshal.dumps("y" * size))) == size
+big = (1 << 3_000_000) + 12345
+assert marshal.loads(marshal.dumps(big)) == big
+assert marshal.loads(marshal.dumps(-big)) == -big
+for bad in (b"l\xff\xff\xff\x7f", b"s\xff\xff\xff\x7f"):
+    try:
+        marshal.loads(bad)
+    except EOFError:
+        pass
+    else:
+        raise AssertionError(bad)
+"#,
+	);
+}
+
+#[cfg(unix)]
+#[test]
+fn popen_reports_the_exit_status() {
+	assert_script_passes(
+		"pon-popen",
+		r#"
+import os
+assert os.popen("exit 0").close() is None
+assert os.waitstatus_to_exitcode(os.popen("exit 42").close()) == 42
+assert os.popen("kill -9 $$").close() == -9 << 8
+with os.popen("printf 'a\\nb\\r\\n'") as stream:
+    assert not stream.closed
+    assert list(stream) == ["a\n", "b\n"]
+assert stream.closed
+with os.popen("echo hello") as stream:
+    assert stream.readline() == "hello\n"
+try:
+    with os.popen("printf '\\377'") as stream:
+        stream.read()
+except UnicodeDecodeError:
+    pass
+else:
+    raise AssertionError("invalid UTF-8 was replaced")
+"#,
+	);
+}
+
+#[cfg(unix)]
+#[test]
+fn array_slices_may_end_before_they_start() {
+	assert_script_passes(
+		"pon-array-slices",
+		r#"
+from array import array
+def make(): return array("h", range(5))
+assert make()[3:1] == array("h")
+a = make()
+del a[3:1]
+assert a == make()
+a[3:1] = array("h", [9])
+assert a.tolist() == [0, 1, 2, 9, 3, 4]
+a[2:4] = array("h")
+assert a.tolist() == [0, 1, 3, 4]
+"#,
+	);
+}

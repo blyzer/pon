@@ -57,11 +57,14 @@ assumed to expose every platform-specific field or behavior of CPython's
 
 Pon currently implements read modes (`r`, `rt`, and `rb`) by executing
 `/bin/sh -c`, waiting for the child to finish, capturing stdout, and returning
-an in-memory `io.StringIO` or `io.BytesIO`. This is not a live pipe: output is
-buffered until process completion, and the returned stream does not provide
-the normal child-pipe close/status behavior. Write modes are rejected with
-`NotImplementedError`; unbuffered mode is rejected. Do not describe this as
-full CPython `os.popen` compatibility.
+a wrapper around an in-memory `io.StringIO` or `io.BytesIO`. The wrapper's
+`close()` returns `None` on success and otherwise the exit status in `os.wait`
+form, as CPython does. Only stdout is captured; stdin and stderr are
+inherited. This is not a live pipe: output is buffered until process
+completion, and text that is not valid UTF-8 raises from `popen` itself, not
+from a later read. Write modes are rejected with `NotImplementedError`;
+unbuffered mode is rejected. Do not describe this as full CPython `os.popen`
+compatibility.
 
 ## Host and safety boundary
 
