@@ -745,6 +745,15 @@ f.close()
 assert os.stat(path).st_size == 5
 assert path in os.listdir(".")
 assert os.fsencode(path) in os.listdir(b".")
+dir_fd = os.open(".", os.O_RDONLY)
+try:
+    by_fd = os.listdir(dir_fd)
+    assert path in by_fd
+    assert all(type(name) is str for name in by_fd)
+    assert sorted(by_fd) == sorted(os.listdir("."))
+    assert sorted(os.listdir(dir_fd)) == sorted(by_fd)
+finally:
+    os.close(dir_fd)
 with open(os.fsencode(path), "rb", 0) as raw_file:
     assert raw_file.name == os.fsencode(path)
 assert path in [e.name for e in os.scandir(".")]

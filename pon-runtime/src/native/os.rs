@@ -3524,6 +3524,29 @@ unsafe extern "C" fn os_listdir(argv: *mut *mut PyObject, argc: usize) -> *mut P
 	if args.len() > 1 {
 		return crate::abi::return_null_with_error("os.listdir expected at most one argument");
 	}
+	if let Some(path_arg) = args.first().copied()
+		&& unsafe { crate::types::int::to_bigint_including_bool(path_arg) }.is_some()
+	{
+		let fd = match fd_arg(path_arg, "listdir fd") {
+			Ok(fd) => fd,
+			Err(error) => return error,
+		};
+		return match listdir_fd_names(fd) {
+			Ok(names) => {
+				let mut objects = Vec::with_capacity(names.len());
+				for name in names {
+					// A descriptor listing returns str, decoded like os.fsdecode.
+					let object = path_result(&name, false);
+					if object.is_null() {
+						return std::ptr::null_mut();
+					}
+					objects.push(object);
+				}
+				unsafe { crate::abi::seq::pon_build_list(objects.as_mut_ptr(), objects.len()) }
+			},
+			Err(errno) => raise_errno(errno, None),
+		};
+	}
 	let path = if args.first().copied().is_none_or(is_none_value) {
 		b".".to_vec()
 	} else {
