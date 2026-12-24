@@ -10,8 +10,40 @@
 //! str-keyed snapshot shared with `os.environ` (see `os::environ_snapshot`).
 
 use super::install_module;
-use crate::object::PyObject;
+use crate::{intern::intern, object::PyObject};
 
 pub(super) fn make_module() -> Result<*mut PyObject, String> {
-	install_module("posix", super::os::build_attrs("posix")?)
+	let attrs = super::os::build_attrs("posix")?;
+	let module = install_module("posix", attrs.iter().copied())?;
+	register_os_capabilities(&attrs)?;
+	Ok(module)
+}
+
+fn register_os_capabilities(attrs: &[(u32, *mut PyObject)]) -> Result<(), String> {
+	let os = unsafe { crate::import::pon_import_name(intern("os"), std::ptr::null(), 0, 0) };
+	if os.is_null() {
+		if crate::thread_state::pon_err_occurred() {
+			crate::thread_state::pon_err_clear();
+		}
+		return Ok(());
+	}
+	for &(set_name, functions) in super::os::OS_CAPABILITIES {
+		let set = unsafe { crate::abi::pon_get_attr(os, intern(set_name), std::ptr::null_mut()) };
+		if set.is_null() {
+			if crate::thread_state::pon_err_occurred() {
+				crate::thread_state::pon_err_clear();
+			}
+			continue;
+		}
+		for name in functions {
+			let name = intern(name);
+			let Some((_, function)) = attrs.iter().find(|(attribute, _)| *attribute == name) else {
+				return Err(format!("posix.{set_name} references missing function"));
+			};
+			if unsafe { crate::abi::map::pon_set_add(set, *function) }.is_null() {
+				return Err(format!("failed to add posix function to os.{set_name}"));
+			}
+		}
+	}
+	Ok(())
 }

@@ -326,6 +326,10 @@ fn incrementing_value(ranges: &[(u32, u32, u8)], cp: u32) -> Option<i64> {
 	range_search(ranges, cp).map(|(offset, first)| i64::from(first) + i64::from(offset))
 }
 
+pub(crate) fn decimal_digit_value(ch: char) -> Option<u32> {
+	incrementing_value(&DECIMAL_RANGES, ch as u32).and_then(|value| u32::try_from(value).ok())
+}
+
 /// Numeric table value: f64 bits of the run start, +1.0 per codepoint
 /// (fractional values are singleton runs by construction).
 fn numeric_value(cp: u32) -> Option<f64> {

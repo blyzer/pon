@@ -508,28 +508,28 @@ pub fn new_namespace() -> *mut PyClassDict {
 }
 
 /// GC type id for heap instances embedding a builtin data-type payload
-/// (`str`/`int`/`bytes` subclasses); class-instance family next to
+/// (`str`/`int`/`bytes`/`bytearray` subclasses); class-instance family next to
 /// [`TYPE_ID_HEAP_INSTANCE`].
 pub const TYPE_ID_PAYLOAD_SUBCLASS_INSTANCE: TypeId = TypeId(108);
 
 /// Heap-class instance carrying a canonical builtin payload (`str`/`int`/
-/// `bytes` subclasses). Mirrors `PyDictSubclassInstance`: the generic
-/// heap-instance prefix keeps every instance-attribute, slot, and weakref path
-/// working unchanged, while `value` holds the canonical builtin object the
-/// native protocol reads through.
+/// `bytes`/`bytearray` subclasses). Mirrors `PyDictSubclassInstance`: the
+/// generic heap-instance prefix keeps every instance-attribute, slot, and
+/// weakref path working unchanged, while `value` holds the canonical builtin
+/// object the native protocol reads through.
 #[repr(C)]
 #[derive(Debug)]
 pub struct PyPayloadSubclassInstance {
 	/// Generic heap-instance prefix; must remain first.
 	pub base:  PyHeapInstance,
-	/// Canonical builtin payload: heap `str`, exact `bytes`, or a tagged/heap
-	/// `int`.
+	/// Canonical builtin payload: heap `str`, `bytes`, `bytearray`, or a
+	/// tagged/heap `int`.
 	pub value: *mut PyObject,
 }
 
 /// Names of builtin data types whose Python subclasses embed a canonical
 /// payload ([`PyPayloadSubclassInstance`] layout).
-const PAYLOAD_BASE_NAMES: [&str; 3] = ["str", "int", "bytes"];
+const PAYLOAD_BASE_NAMES: [&str; 4] = ["str", "int", "bytes", "bytearray"];
 
 /// Returns whether `ty` is a heap class using the payload-subclass layout.
 #[must_use]
@@ -551,8 +551,8 @@ pub unsafe fn is_payload_subclass_instance(object: *mut PyObject) -> bool {
 		&& unsafe { type_is_payload_subclass((*object).ob_type.cast_mut()) }
 }
 
-/// Embedded canonical payload of a `str`/`int`/`bytes`-subclass instance, when
-/// set.
+/// Embedded canonical payload of a `str`/`int`/`bytes`/`bytearray`-subclass
+/// instance, when set.
 #[must_use]
 pub unsafe fn payload_subclass_value(object: *mut PyObject) -> Option<*mut PyObject> {
 	if unsafe { !is_payload_subclass_instance(object) } {
@@ -563,8 +563,8 @@ pub unsafe fn payload_subclass_value(object: *mut PyObject) -> Option<*mut PyObj
 }
 
 /// Returns whether a class built over `bases` embeds a builtin data-type
-/// payload: some base linearizes over `str`, `int`, or `bytes`.  Mirrors
-/// `dict::class_bases_embed_dict` (non-heap name match).
+/// payload: some base linearizes over `str`, `int`, `bytes`, or `bytearray`.
+/// Mirrors `dict::class_bases_embed_dict` (non-heap name match).
 #[must_use]
 pub unsafe fn class_bases_embed_payload(bases: &[*mut PyType]) -> bool {
 	bases.iter().copied().any(|base| {
@@ -1897,6 +1897,13 @@ unsafe fn construct_class(
 	} else {
 		base_types
 	};
+	if base_types
+		.iter()
+		.any(|base| *base == crate::types::bool_::bool_type())
+	{
+		let message = "type 'bool' is not an acceptable base type";
+		return unsafe { abi::exc::pon_raise_type_error(message.as_ptr(), message.len()) };
+	}
 	let slot_spec = match slot_spec_from_namespace(unsafe { &*namespace }) {
 		Ok(spec) => spec,
 		Err(message) => return raise_object(message),
@@ -2832,11 +2839,10 @@ pub unsafe extern "C" fn type_call(
 			values.push(entry.value);
 		}
 		return unsafe {
-			abi::call_type_with_keywords(
-				cls_obj,
-				&explicit_args,
-				function::KeywordArgs { names: &names, values: &values },
-			)
+			abi::call_type_with_keywords(cls_obj, &explicit_args, function::KeywordArgs {
+				names:  &names,
+				values: &values,
+			})
 		};
 	}
 	let new = unsafe { (*cls).tp_new.unwrap_or(type_new) };

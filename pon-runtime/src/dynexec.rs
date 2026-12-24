@@ -8,6 +8,7 @@
 
 use std::{
 	collections::{HashMap, HashSet},
+	hash::{Hash, Hasher},
 	mem, ptr,
 	sync::{
 		LazyLock, Mutex,
@@ -21,12 +22,12 @@ use crate::{
 	abi::{self, map, pon_const_str, pon_none, return_null_with_error},
 	intern::{intern, resolve},
 	object::{PyObject, PyObjectHeader, PyType, PyUnicode, is_exact_type},
-	types::{dict, int},
+	types::{dict, int, type_},
 };
 
 /// Dynamic code compilation mode accepted by Python's `compile` builtin.
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum DynCodeMode {
 	/// Expression mode used by `eval`.
 	Eval   = 0,
@@ -124,7 +125,10 @@ unsafe impl Send for PyCodeObject {}
 
 fn code_type() -> *mut PyType {
 	static CODE_TYPE: LazyLock<usize> = LazyLock::new(|| {
-		let ty = PyType::new(ptr::null(), "code", mem::size_of::<PyCodeObject>());
+		let mut ty = PyType::new(ptr::null(), "code", mem::size_of::<PyCodeObject>());
+		ty.tp_getattro = Some(code_getattro);
+		ty.tp_hash = Some(code_hash);
+		ty.tp_richcmp = Some(code_richcmp);
 		Box::into_raw(Box::new(ty)) as usize
 	});
 	*CODE_TYPE as *mut PyType
@@ -145,6 +149,116 @@ unsafe fn as_code_object<'a>(object: *mut PyObject) -> Option<&'a PyCodeObject> 
 		return None;
 	}
 	Some(unsafe { &*object.cast::<PyCodeObject>() })
+}
+
+/// Returns the private marshal payload for a source-backed Pon code object.
+pub(crate) fn marshal_code_object_payload(object: *mut PyObject) -> Option<Vec<u8>> {
+	let code = unsafe { as_code_object(object) }?;
+	let mut payload = vec![0];
+	append_marshal_string(&mut payload, &code.source)?;
+	append_marshal_string(&mut payload, &code.filename)?;
+	payload.push(code.mode as u8);
+	Some(payload)
+}
+
+/// Reconstructs a source-backed Pon code object from its private marshal
+/// payload.
+pub(crate) fn unmarshal_code_object_payload(payload: &[u8]) -> Result<*mut PyObject, String> {
+	if payload.first() != Some(&0) {
+		return Err("invalid Pon source-code marshal payload".to_owned());
+	}
+	let mut offset = 1;
+	let source = take_marshal_string(payload, &mut offset)?;
+	let filename = take_marshal_string(payload, &mut offset)?;
+	let mode = match payload.get(offset).copied() {
+		Some(0) => DynCodeMode::Eval,
+		Some(1) => DynCodeMode::Exec,
+		Some(2) => DynCodeMode::Single,
+		_ => return Err("invalid Pon code-object mode".to_owned()),
+	};
+	if offset + 1 != payload.len() {
+		return Err("trailing bytes in Pon source-code marshal payload".to_owned());
+	}
+	Ok(alloc_code_object(source, filename, mode))
+}
+
+fn append_marshal_string(output: &mut Vec<u8>, value: &str) -> Option<()> {
+	let length = u32::try_from(value.len()).ok()?;
+	output.extend_from_slice(&length.to_le_bytes());
+	output.extend_from_slice(value.as_bytes());
+	Some(())
+}
+
+fn take_marshal_string(payload: &[u8], offset: &mut usize) -> Result<String, String> {
+	let length_end = offset
+		.checked_add(4)
+		.ok_or_else(|| "invalid Pon code-object marshal payload".to_owned())?;
+	let length_bytes: [u8; 4] = payload
+		.get(*offset..length_end)
+		.ok_or_else(|| "truncated Pon code-object marshal payload".to_owned())?
+		.try_into()
+		.map_err(|_| "invalid Pon code-object marshal payload".to_owned())?;
+	*offset = length_end;
+	let length = usize::try_from(u32::from_le_bytes(length_bytes))
+		.map_err(|_| "Pon code-object string length is too large".to_owned())?;
+	let end = offset
+		.checked_add(length)
+		.ok_or_else(|| "invalid Pon code-object marshal payload".to_owned())?;
+	let value = payload
+		.get(*offset..end)
+		.ok_or_else(|| "truncated Pon code-object marshal payload".to_owned())?;
+	*offset = end;
+	String::from_utf8(value.to_vec())
+		.map_err(|_| "Pon code-object marshal string is not UTF-8".to_owned())
+}
+
+unsafe extern "C" fn code_getattro(object: *mut PyObject, name: *mut PyObject) -> *mut PyObject {
+	let Some(name) = (unsafe { type_::unicode_text(name) }) else {
+		return return_null_with_error("code attribute name must be str");
+	};
+	let code = unsafe { &*object.cast::<PyCodeObject>() };
+	match name {
+		"__class__" => code_type().cast::<PyObject>(),
+		"co_filename" => unsafe { pon_const_str(code.filename.as_ptr(), code.filename.len()) },
+		"co_name" | "co_qualname" => unsafe { pon_const_str(b"<module>".as_ptr(), 8) },
+		"co_argcount" | "co_posonlyargcount" | "co_kwonlyargcount" | "co_nlocals"
+		| "co_stacksize" | "co_firstlineno" | "co_flags" => unsafe { abi::pon_const_int(0) },
+		"co_consts" | "co_names" | "co_varnames" | "co_freevars" | "co_cellvars" => unsafe {
+			abi::seq::pon_build_tuple(ptr::null_mut(), 0)
+		},
+		"co_code" | "co_linetable" | "co_exceptiontable" => unsafe {
+			abi::str_::pon_const_bytes(ptr::null(), 0)
+		},
+		_ => unsafe { abi::pon_raise_attribute_error(object, intern(name)) },
+	}
+}
+
+unsafe extern "C" fn code_richcmp(
+	left: *mut PyObject,
+	right: *mut PyObject,
+	op: core::ffi::c_int,
+) -> *mut PyObject {
+	if op != 2 && op != 3 {
+		return unsafe { crate::abi::pon_not_implemented() };
+	}
+	let equal = if unsafe { is_exact_type(right, code_type()) } {
+		let left = unsafe { &*left.cast::<PyCodeObject>() };
+		let right = unsafe { &*right.cast::<PyCodeObject>() };
+		left.source == right.source && left.filename == right.filename && left.mode == right.mode
+	} else {
+		false
+	};
+	crate::types::bool_::from_bool(if op == 2 { equal } else { !equal })
+}
+
+unsafe extern "C" fn code_hash(object: *mut PyObject) -> isize {
+	let code = unsafe { &*object.cast::<PyCodeObject>() };
+	let mut hasher = std::collections::hash_map::DefaultHasher::new();
+	code.source.hash(&mut hasher);
+	code.filename.hash(&mut hasher);
+	code.mode.hash(&mut hasher);
+	let hash = hasher.finish() as isize;
+	if hash == -1 { -2 } else { hash }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

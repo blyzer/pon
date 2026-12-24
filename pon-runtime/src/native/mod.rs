@@ -40,6 +40,7 @@ pub(crate) mod imp;
 pub(crate) mod io;
 pub(crate) mod itertools;
 mod lsprof;
+mod marshal;
 pub(crate) mod math;
 mod mmap;
 mod multibyte_codecs;
@@ -85,6 +86,22 @@ mod unicodedata;
 pub(crate) mod weakref;
 mod zlib;
 mod zoneinfo;
+
+pub(crate) fn decimal_digit_value(ch: char) -> Option<u32> {
+	unicodedata::decimal_digit_value(ch)
+}
+
+pub(crate) fn at_fork_default_marker() -> *mut PyObject {
+	os::at_fork_default_marker()
+}
+
+pub(crate) fn raise_errno(errno: i32, path: Option<&str>) -> *mut PyObject {
+	os::raise_errno(errno, path)
+}
+
+pub fn remove_internal_closed_stdin_marker() -> bool {
+	os::remove_internal_closed_stdin_marker()
+}
 
 /// Sorted, insert-only lookup table of curated native modules: Python module
 /// name -> factory that allocates the module object and installs it into the
@@ -168,7 +185,7 @@ pub(crate) static NATIVE_MODULES: &[(&str, fn() -> Result<*mut PyObject, String>
 	("gc", gc::make_module),
 	("grp", grp::make_module),
 	("itertools", itertools::make_module),
-	("marshal", imp::make_marshal_module),
+	("marshal", marshal::make_module),
 	("math", math::make_module),
 	("mmap", mmap::make_module),
 	("os", os::make_module),

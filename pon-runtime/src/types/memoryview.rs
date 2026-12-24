@@ -11,7 +11,7 @@
 //! pretending it is an integer format.
 
 use std::{
-	ffi::c_void,
+	ffi::{c_int, c_void},
 	ptr,
 	sync::LazyLock,
 };
@@ -32,27 +32,27 @@ pub const RELEASED_ERROR: &str = "operation forbidden on released memoryview obj
 #[derive(Debug)]
 pub struct PyMemoryView {
 	/// Common object header; this field must remain first.
-	pub ob_base:  PyObjectHeader,
+	pub ob_base:         PyObjectHeader,
 	/// Borrowed exporter object, kept so repr/tracing seams can retain identity
 	/// later.
-	pub base:     *mut PyObject,
+	pub base:            *mut PyObject,
 	/// Raw byte pointer for the first visible element.
-	pub data:     *mut u8,
+	pub data:            *mut u8,
 	/// Visible byte length.
-	pub len:      usize,
+	pub len:             usize,
 	/// Whether writes through this view are forbidden.
-	pub readonly: bool,
+	pub readonly:        bool,
 	/// Element format code (`B` for byte views, numeric/native PEP-3118 codes
 	/// for array views).  Only codes accepted by [`item_width`] are stored.
-	pub format:   u8,
+	pub format:          u8,
 	/// Optional owned `Py_buffer` copy for foreign exporters.  It is opaque to
 	/// this module; the C-API layer supplies the matching release callback.
-	pub foreign_buffer: *mut c_void,
+	pub foreign_buffer:  *mut c_void,
 	/// Releases `foreign_buffer` exactly once when `release()` is called.
 	pub foreign_release: Option<unsafe extern "C" fn(*mut PyObject, *mut c_void)>,
 	/// Whether `release()` (or `__exit__`) ran; every subsequent buffer
 	/// operation raises `ValueError` with [`RELEASED_ERROR`].
-	pub released: bool,
+	pub released:        bool,
 }
 
 impl PyMemoryView {
@@ -64,7 +64,7 @@ impl PyMemoryView {
 	/// `len` bytes.
 	#[must_use]
 	pub unsafe fn as_slice(&self) -> &[u8] {
-		if self.data.is_null() && self.len != 0 {
+		if self.data.is_null() || self.len == 0 {
 			return &[];
 		}
 		unsafe { core::slice::from_raw_parts(self.data.cast_const(), self.len) }
@@ -80,7 +80,10 @@ impl PyMemoryView {
 		if self.readonly {
 			return Err(READONLY_WRITE_ERROR.to_owned());
 		}
-		if self.data.is_null() && self.len != 0 {
+		if self.len == 0 {
+			return Ok(&mut []);
+		}
+		if self.data.is_null() {
 			return Err("memoryview data pointer is null".to_owned());
 		}
 		Ok(unsafe { core::slice::from_raw_parts_mut(self.data, self.len) })
@@ -94,9 +97,121 @@ impl PyMemoryView {
 }
 
 static MEMORYVIEW_TYPE: LazyLock<usize> = LazyLock::new(|| {
-	let ty = Box::new(PyType::new(ptr::null(), "memoryview", core::mem::size_of::<PyMemoryView>()));
+	let mut ty = PyType::new(ptr::null(), "memoryview", core::mem::size_of::<PyMemoryView>());
+	ty.tp_richcmp = Some(memoryview_richcmp);
+	let ty = Box::new(ty);
 	Box::into_raw(ty) as usize
 });
+
+unsafe extern "C" fn memoryview_richcmp(
+	left: *mut PyObject,
+	right: *mut PyObject,
+	op: c_int,
+) -> *mut PyObject {
+	if op != 2 && op != 3 {
+		return unsafe { crate::abi::pon_not_implemented() };
+	}
+	let equal = match (unsafe { comparable_window(left) }, unsafe { comparable_window(right) }) {
+		(Some(left_view), Some(right_view)) => {
+			// A released view has no contents, so it equals only itself.
+			if left_view.released || right_view.released {
+				left == right
+			} else {
+				views_equal(&left_view, &right_view)
+			}
+		},
+		// The other object does not export a buffer.
+		_ => return unsafe { crate::abi::pon_not_implemented() },
+	};
+	crate::types::bool_::from_bool(if op == 2 { equal } else { !equal })
+}
+
+/// The window `object` exports, as a stack value that owns nothing.
+unsafe fn comparable_window(object: *mut PyObject) -> Option<PyMemoryView> {
+	if object.is_null() || !crate::tag::is_heap(object) {
+		return None;
+	}
+	let window = |data: *const u8, len: usize, format: u8, released: bool| PyMemoryView {
+		ob_base: PyObjectHeader::new(memoryview_type()),
+		base: object,
+		data: data.cast_mut(),
+		len,
+		readonly: true,
+		format,
+		foreign_buffer: ptr::null_mut(),
+		foreign_release: None,
+		released,
+	};
+	if is_memoryview_type(unsafe { (*object).ob_type }) {
+		let view = unsafe { &*object.cast::<PyMemoryView>() };
+		return Some(window(view.data, view.len, view.format, view.released));
+	}
+	let object = unsafe { crate::types::type_::payload_subclass_value(object) }.unwrap_or(object);
+	if !crate::tag::is_heap(object) {
+		return None;
+	}
+	let ty = unsafe { (*object).ob_type };
+	if bytes_::is_bytes_type(ty) {
+		// SAFETY: The type check establishes the `PyBytes` layout.
+		let bytes = unsafe { (*object.cast::<bytes_::PyBytes>()).as_slice() };
+		return Some(window(bytes.as_ptr(), bytes.len(), b'B', false));
+	}
+	if bytearray_::is_bytearray_type(ty) {
+		// SAFETY: The type check establishes the `PyByteArray` layout.
+		let bytes = unsafe { (&*object.cast::<bytearray_::PyByteArray>()).as_slice() };
+		return Some(window(bytes.as_ptr(), bytes.len(), b'B', false));
+	}
+	let array = unsafe { array_::buffer_view(object) }?;
+	Some(window(array.data, array.len, array.format, false))
+}
+
+/// Compares two live windows element by element, as values and not as bytes, so
+/// `array('h', [1])` equals `array('i', [1])` and NaN is never equal.
+fn views_equal(left: &PyMemoryView, right: &PyMemoryView) -> bool {
+	let (Ok(count), Ok(right_count)) = (element_count(left), element_count(right)) else {
+		return false;
+	};
+	// `w` elements cannot be decoded, and CPython calls such views unequal even
+	// when they are empty.
+	if count != right_count || left.format == b'w' || right.format == b'w' {
+		return false;
+	}
+	// SAFETY: Both windows come from live exporters held by the caller.
+	let (left_bytes, right_bytes) = unsafe { (left.as_slice(), right.as_slice()) };
+	if left.format == right.format && !matches!(left.format, b'f' | b'd') {
+		return left_bytes == right_bytes;
+	}
+	(0..count).all(|index| {
+		// SAFETY: As above; `index` is in range for both.
+		match unsafe { (element_value(left, index), element_value(right, index)) } {
+			(Ok(left), Ok(right)) => scalars_equal(left, right),
+			_ => false,
+		}
+	})
+}
+
+fn scalars_equal(left: MemoryViewListValue, right: MemoryViewListValue) -> bool {
+	use MemoryViewListValue::{Float, Int, Unsigned};
+	match (left, right) {
+		(Int(left), Int(right)) => left == right,
+		(Unsigned(left), Unsigned(right)) => left == right,
+		(Float(left), Float(right)) => left == right,
+		(Int(signed), Unsigned(unsigned)) | (Unsigned(unsigned), Int(signed)) => {
+			u64::try_from(signed) == Ok(unsigned)
+		},
+		(Int(value), Float(float)) | (Float(float), Int(value)) => {
+			integer_equals_float(i128::from(value), float)
+		},
+		(Unsigned(value), Float(float)) | (Float(float), Unsigned(value)) => {
+			integer_equals_float(i128::from(value), float)
+		},
+	}
+}
+
+/// Exact comparison: converting a 64-bit integer to `f64` could round it.
+fn integer_equals_float(integer: i128, float: f64) -> bool {
+	float.fract() == 0.0 && float.abs() < 2_f64.powi(65) && float as i128 == integer
+}
 
 /// Returns the process-lifetime memoryview type descriptor.
 #[must_use]
@@ -179,13 +294,7 @@ pub unsafe fn boxed_memoryview_from_object(
 	}
 	if let Some(array) = unsafe { array_::buffer_view(object) } {
 		debug_assert_eq!(array.len % array.itemsize, 0);
-		return Ok(boxed_memoryview_from_raw(
-			object,
-			array.data,
-			array.len,
-			false,
-			array.format,
-		));
+		return Ok(boxed_memoryview_from_raw(object, array.data, array.len, false, array.format));
 	}
 	if is_memoryview_type(ty) {
 		let view = unsafe { &*object.cast::<PyMemoryView>() };
@@ -304,12 +413,10 @@ pub unsafe fn element_value(
 	match view.format {
 		b'b' => Ok(MemoryViewListValue::Int(i64::from(i8::from_ne_bytes([chunk[0]])))),
 		b'B' => Ok(MemoryViewListValue::Unsigned(u64::from(chunk[0]))),
-		b'h' => Ok(MemoryViewListValue::Int(i64::from(i16::from_ne_bytes([
-			chunk[0], chunk[1],
-		])))),
-		b'H' => Ok(MemoryViewListValue::Unsigned(u64::from(u16::from_ne_bytes([
-			chunk[0], chunk[1],
-		])))),
+		b'h' => Ok(MemoryViewListValue::Int(i64::from(i16::from_ne_bytes([chunk[0], chunk[1]])))),
+		b'H' => {
+			Ok(MemoryViewListValue::Unsigned(u64::from(u16::from_ne_bytes([chunk[0], chunk[1]]))))
+		},
 		b'i' => Ok(MemoryViewListValue::Int(i64::from(i32::from_ne_bytes([
 			chunk[0], chunk[1], chunk[2], chunk[3],
 		])))),
@@ -353,4 +460,27 @@ pub unsafe fn tolist(view: &PyMemoryView) -> Result<Vec<MemoryViewListValue>, St
 		values.push(unsafe { element_value(view, index)? });
 	}
 	Ok(values)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn empty_foreign_view_may_have_a_null_pointer() {
+		// A C exporter may report no buffer address for zero bytes.
+		let mut view = PyMemoryView {
+			ob_base:         PyObjectHeader::new(memoryview_type()),
+			base:            ptr::null_mut(),
+			data:            ptr::null_mut(),
+			len:             0,
+			readonly:        false,
+			format:          b'B',
+			foreign_buffer:  ptr::null_mut(),
+			foreign_release: None,
+			released:        false,
+		};
+		assert!(unsafe { view.as_slice() }.is_empty());
+		assert!(unsafe { view.as_mut_slice() }.is_ok_and(|bytes| bytes.is_empty()));
+	}
 }

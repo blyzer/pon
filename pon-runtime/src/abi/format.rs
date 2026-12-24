@@ -299,7 +299,11 @@ pub(crate) fn format_int(value: &BigInt, spec: &str) -> Result<String, String> {
 		return Err(format!("Cannot specify ',' with '{ty}'."));
 	}
 	let negative = value.sign() == Sign::Minus;
-	let mut digits = value.abs().to_str_radix(radix);
+	let mut digits = if radix == 10 {
+		crate::types::int::bigint_to_decimal_string(&value.abs())?
+	} else {
+		value.abs().to_str_radix(radix)
+	};
 	if ty == 'X' {
 		digits.make_ascii_uppercase();
 	}
@@ -1238,7 +1242,7 @@ fn object_to_repr(value: *mut PyObject) -> Result<String, String> {
 		});
 	}
 	if let Some(value) = unsafe { int_type::to_bigint(value) } {
-		return Ok(value.to_string());
+		return int_type::bigint_to_decimal_string(&value);
 	}
 	if let Some(value) = unsafe { float_type::to_f64(value) } {
 		return Ok(float_type::repr_f64(value));
@@ -1460,9 +1464,13 @@ fn render_percent_int(
 	left: bool,
 	width: Option<usize>,
 	precision: Option<usize>,
-) -> String {
+) -> Result<String, String> {
 	let negative = value.sign() == Sign::Minus;
-	let mut digits = value.abs().to_str_radix(radix);
+	let mut digits = if radix == 10 {
+		crate::types::int::bigint_to_decimal_string(&value.abs())?
+	} else {
+		value.abs().to_str_radix(radix)
+	};
 	if upper {
 		digits.make_ascii_uppercase();
 	}
@@ -1496,7 +1504,7 @@ fn render_percent_int(
 		""
 	};
 	let body_len = sign.len() + prefix.len() + digits.len();
-	match width {
+	Ok(match width {
 		Some(width) if width > body_len => {
 			let pad = width - body_len;
 			if left {
@@ -1508,7 +1516,7 @@ fn render_percent_int(
 			}
 		},
 		_ => format!("{sign}{prefix}{digits}"),
-	}
+	})
 }
 
 /// `%d`/`%i`/`%u` operand: bool/int directly, float by truncation (CPython
@@ -1893,15 +1901,19 @@ pub(crate) unsafe fn bytes_percent_format(
 					Ok(value) => value,
 					Err(error) => return raise_percent_operand_error(error),
 				};
-				render_percent_int(&value, 10, false, false, plus, space, zero, left, width, precision)
-					.into_bytes()
+				match render_percent_int(
+					&value, 10, false, false, plus, space, zero, left, width, precision,
+				) {
+					Ok(text) => text.into_bytes(),
+					Err(message) => return raise_percent_value_error(&message),
+				}
 			},
 			b'o' | b'x' | b'X' => {
 				let value = match unsafe { bytes_percent_int_operand(arg, false, ty) } {
 					Ok(value) => value,
 					Err(error) => return raise_percent_operand_error(error),
 				};
-				render_percent_int(
+				match render_percent_int(
 					&value,
 					if ty == b'o' { 8 } else { 16 },
 					ty == b'X',
@@ -1912,8 +1924,10 @@ pub(crate) unsafe fn bytes_percent_format(
 					left,
 					width,
 					precision,
-				)
-				.into_bytes()
+				) {
+					Ok(text) => text.into_bytes(),
+					Err(message) => return raise_percent_value_error(&message),
+				}
 			},
 			b'e' | b'E' | b'f' | b'F' | b'g' | b'G' => {
 				let value = match unsafe { percent_float_operand(arg) } {
@@ -2148,14 +2162,24 @@ pub(crate) unsafe fn percent_format(format: *mut PyObject, args: *mut PyObject) 
 				};
 				pad_percent_text(&text, width, left)
 			},
-			'd' | 'i' | 'u' => match unsafe { percent_int_operand(arg, true, ty) } {
-				Ok(value) => render_percent_int(
+			'd' | 'i' | 'u' => {
+				let value = match unsafe { percent_int_operand(arg, true, ty) } {
+					Ok(value) => value,
+					Err(message) => return raise_percent_type_error(&message),
+				};
+				match render_percent_int(
 					&value, 10, false, false, plus, space, zero, left, width, precision,
-				),
-				Err(message) => return raise_percent_type_error(&message),
+				) {
+					Ok(text) => text,
+					Err(message) => return raise_percent_value_error(&message),
+				}
 			},
-			'o' | 'x' | 'X' => match unsafe { percent_int_operand(arg, false, ty) } {
-				Ok(value) => render_percent_int(
+			'o' | 'x' | 'X' => {
+				let value = match unsafe { percent_int_operand(arg, false, ty) } {
+					Ok(value) => value,
+					Err(message) => return raise_percent_type_error(&message),
+				};
+				match render_percent_int(
 					&value,
 					if ty == 'o' { 8 } else { 16 },
 					ty == 'X',
@@ -2166,8 +2190,10 @@ pub(crate) unsafe fn percent_format(format: *mut PyObject, args: *mut PyObject) 
 					left,
 					width,
 					precision,
-				),
-				Err(message) => return raise_percent_type_error(&message),
+				) {
+					Ok(text) => text,
+					Err(message) => return raise_percent_value_error(&message),
+				}
 			},
 			'e' | 'E' | 'f' | 'F' | 'g' | 'G' => {
 				let value = match unsafe { percent_float_operand(arg) } {

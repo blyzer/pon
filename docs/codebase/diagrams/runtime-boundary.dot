@@ -1,0 +1,29 @@
+digraph runtime_boundary {
+  graph [bgcolor="white", rankdir=LR, fontname="Helvetica", nodesep=0.35, ranksep=0.7,
+    label="pon runtime boundary — generated code, Rust implementation, C compatibility", labelloc=t, fontsize=20];
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11,
+    color="#334155", fillcolor="#f8fafc", margin="0.14,0.08"];
+  edge [fontname="Helvetica", fontsize=9, color="#475569", arrowsize=0.7];
+
+  code [label="Generated Cranelift code\npon_* calls", fillcolor="#dbeafe"];
+  helpers [label="pon-runtime/src/abi.rs\nHELPERS / HelperDecl\nABI symbol + parameter shape", fillcolor="#bfdbfe"];
+  rust [label="pon-runtime/src/abi/*.rs + src/types\nRust runtime implementation", fillcolor="#dcfce7"];
+  object [label="src/object.rs\nPyObject / PyType\nboxed object model", fillcolor="#bbf7d0"];
+  thread [label="src/thread_state.rs + stackmap.rs\nframes / exceptions / roots", fillcolor="#bbf7d0"];
+  gc [label="pon-gc/src/lib.rs + handshake.rs\nHeap / tracing / barriers", fillcolor="#86efac"];
+  capi [label="pon-runtime/src/capi/*.rs\nC-API-compatible behavior", fillcolor="#fef3c7"];
+  headers [label="pon-runtime/include/pon_capi/*.h\nC declarations + inline façade", fillcolor="#fde68a"];
+  pythonh [label="pon-runtime/include/Python.h\nCPython extension include surface", fillcolor="#fcd34d"];
+  embed [label="C / C++ / Zig extension\nor native embedder", fillcolor="#fecaca"];
+  error [label="NULL / -1 + pending\nthread-local error", fillcolor="#fee2e2"];
+
+  code -> helpers -> rust;
+  rust -> object;
+  rust -> thread;
+  rust -> gc;
+  rust -> error;
+  capi -> rust [label="implemented in Rust"];
+  headers -> capi [label="declares / wraps"];
+  pythonh -> headers;
+  embed -> pythonh [label="C ABI"];
+}

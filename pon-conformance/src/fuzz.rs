@@ -58,9 +58,10 @@ pub struct SavedRepro {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FuzzSummary {
-	pub generated:   usize,
-	pub ran:         usize,
-	pub divergences: Vec<SavedRepro>,
+	pub cpython_version: String,
+	pub generated:       usize,
+	pub ran:             usize,
+	pub divergences:     Vec<SavedRepro>,
 }
 
 impl FuzzSummary {
@@ -76,7 +77,8 @@ impl FuzzSummary {
 				.join(",")
 		};
 		format!(
-			"fuzz summary: generated={} ran={} diverged={} repros={repros}",
+			"fuzz summary: cpython={} generated={} ran={} diverged={} repros={repros}",
+			self.cpython_version,
 			self.generated,
 			self.ran,
 			self.divergences.len(),
@@ -149,9 +151,8 @@ pub fn run_fuzz_suite(root: &Path, opts: &FuzzOptions) -> Result<FuzzSummary> {
 	if opts.count == 0 {
 		anyhow::bail!("`--count` must be at least 1");
 	}
-	if !suite::python314_available() {
-		anyhow::bail!("python3.14 reference interpreter is not available");
-	}
+	let cpython_version =
+		suite::python314_version()?.context("python3.14 reference interpreter is not available")?;
 
 	let pon_binary = suite::ensure_pon(root)?;
 	let run_dir = root
@@ -224,7 +225,7 @@ pub fn run_fuzz_suite(root: &Path, opts: &FuzzOptions) -> Result<FuzzSummary> {
 		}
 	}
 
-	Ok(FuzzSummary { generated: opts.count, ran: opts.count, divergences })
+	Ok(FuzzSummary { cpython_version, generated: opts.count, ran: opts.count, divergences })
 }
 
 fn run_case(ctx: &ExecContext, case: &GeneratedCase) -> Result<Option<SavedRepro>> {

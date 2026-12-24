@@ -1,10 +1,11 @@
 //! Dynamic-code hooks linked only into AoT executables that need eval/exec.
 //!
-//! The normal AoT runtime archive deliberately leaves `compile`, `eval`, `exec`,
-//! and `ast.parse` unavailable. Builds whose reachability graph contains an
-//! allowed dynamic-code sink link this crate's static archive instead; the
-//! generated `main` trampoline calls [`pon_aot_install_dynamic_hooks`] before
-//! entering `pon_runtime`'s process entrypoint.
+//! The normal AoT runtime archive deliberately leaves `compile`, `eval`,
+//! `exec`, and `ast.parse` unavailable. Builds whose reachability graph
+//! contains an allowed dynamic-code sink link this crate's static archive
+//! instead; the generated `main` trampoline calls
+//! [`pon_aot_install_dynamic_hooks`] before entering `pon_runtime`'s process
+//! entrypoint.
 
 #[path = "../../pon/src/astconv.rs"]
 mod astconv;
@@ -13,10 +14,9 @@ use pon_jit::JitEngine;
 use pon_runtime::{
 	abi::pon_none,
 	dynexec::{
-		DynCodeMode, DynCompileRequest, DynExecuteRequest, set_ast_parse_hook,
-		set_dynamic_code_hooks,
+		DynCodeMode, DynCompileRequest, DynExecuteRequest, set_ast_parse_hook, set_dynamic_code_hooks,
 	},
-	import::active_module_attr,
+	import::{SourceModuleRequest, active_module_attr, cached_module, set_source_module_loader},
 	intern::intern,
 	object::PyObject,
 };
@@ -25,12 +25,29 @@ use pon_runtime::{
 ///
 /// The function is idempotent: later calls replace the same global hook slots
 /// with the same function pointers. It has a C ABI because the generated AoT
-/// object calls it from its `main` trampoline before `pon_aot_entry` initializes
-/// the runtime.
+/// object calls it from its `main` trampoline before `pon_aot_entry`
+/// initializes the runtime.
 #[unsafe(no_mangle)]
 pub extern "C" fn pon_aot_install_dynamic_hooks() {
+	set_source_module_loader(load_source_module);
 	set_dynamic_code_hooks(validate_dynamic_source, execute_dynamic_source);
 	set_ast_parse_hook(astconv::parse_dynamic_ast);
+}
+
+fn load_source_module(request: SourceModuleRequest<'_>) -> Result<*mut PyObject, String> {
+	let module = pon_ir::lower_source(request.source).map_err(|error| {
+		format!("failed to parse/lower source module '{}': {error}", request.path.display())
+	})?;
+	let mut engine = JitEngine::new();
+	engine.run(&module).map_err(|error| {
+		let where_ = pon_runtime::pending_traceback_lines()
+			.map(|lines| format!(" [{lines}]"))
+			.unwrap_or_default();
+		format!("failed to execute source module '{}': {error}{where_}", request.name)
+	})?;
+	std::mem::forget(engine);
+	cached_module(intern(request.name))
+		.ok_or_else(|| format!("source module '{}' was not cached", request.name))
 }
 
 fn dynexec_source(source: &str, mode: DynCodeMode) -> String {

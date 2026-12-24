@@ -4,7 +4,7 @@
 
 # pon
 
-`pon` is a JIT & AoT native compiler and runtime for Python 3.14, written in Rust. There is no interpreter and no bytecode: every module is parsed with the ruff parser, lowered to one shared IR, and compiled to machine code through Cranelift — either just-in-time inside the process (`pon run`) or ahead-of-time into a standalone native executable (`pon build`). Memory is managed by a Green Tea garbage collector instead of reference counting, and correctness is enforced by a byte-exact differential harness against CPython v3.14.0.
+`pon` is a JIT & AoT native compiler and runtime for Python 3.14, written in Rust. There is no interpreter and no bytecode: every module is parsed with the ruff parser, lowered to one shared IR, and compiled to machine code through Cranelift — either just-in-time inside the process (`pon run`) or ahead-of-time into a standalone native executable (`pon build`). Memory is managed by a Green Tea garbage collector instead of reference counting, and correctness is enforced by a byte-exact differential harness against stable CPython 3.14.x using the vendored v3.14.0 corpus.
 
 The end goal is the bun/v8 of Python: a runtime that passes the CPython test suite, runs a multi-tier JIT well past CPython, ships single-binary executables, and includes batteries (package manager, tooling) out of the box. The project is under heavy active development — see [Status](#status) for what is true today versus where it is going.
 
@@ -59,6 +59,32 @@ pon-gc       (Green Tea garbage collector)
 
 **GC:** the Green Tea collector owns all Python objects. Tier-0 uses conservative stack scanning with a register-flush trampoline at safepoints; the typed tier upgrades to precise Cranelift user stack maps.
 
+For a source-oriented walkthrough, see the [codebase guide](docs/codebase/README.md):
+it maps every workspace crate, records the AST → IR → native-code shape, and
+documents the runtime ABI/GC/package-manager flows with diagrams. The guide
+also explains an important boundary decision: pon is implemented in Rust, while
+its generated-code and embedder-facing surfaces use C-compatible conventions.
+
+The C-extension compatibility surface includes
+[`pon-runtime/include/pon_capi/runtime.h`](pon-runtime/include/pon_capi/runtime.h)
+and its inline implementation. The generated-code helper ABI source of truth
+is the Rust helper table in [`pon-runtime/src/abi.rs`](pon-runtime/src/abi.rs),
+with the public version and layout façade in [`pon-abi/src/lib.rs`](pon-abi/src/lib.rs);
+the C API family tables are the corresponding compatibility surface for native
+extensions.
+
+For the source-rebuild contract, object/type and GC ownership rules, current
+loader behavior, and the limits of CPython ABI compatibility, see the
+[native C-extension contract](docs/contracts/capi.md) and
+[compatibility design](docs/designs/native-extension-compatibility.md). The
+[X2 transfer assessment](docs/designs/x2-transfer-assessment.md) distinguishes
+reusable verification/optimization ideas from architecture that should not be
+ported. The [X2 documentation comparison](docs/designs/x2-documentation-comparison.md)
+records documentation practices adopted for Pon; the current
+[value-representation](docs/contracts/value-representation.md) and
+[JIT-tiering/OSR](docs/contracts/jit-tiering.md) contracts capture the
+implemented runtime boundaries.
+
 ## Workspace
 
 | Crate | Role |
@@ -77,7 +103,7 @@ All dependencies are declared once in the root `Cargo.toml` under `[workspace.de
 
 ## Conformance & testing
 
-The correctness contract is differential: a corpus module passes only if `pon` produces **byte-identical output** to CPython v3.14.0 (`TZ=UTC`, `PYTHONHASHSEED=0`). Passing sets are ratcheted into committed floor files, and CI fails on any regression below the floor.
+The correctness contract is differential: a corpus module passes only if `pon` produces **byte-identical output** to stable CPython 3.14.x (`TZ=UTC`, `PYTHONHASHSEED=0`) against the vendored v3.14.0 corpus. Reports record the actual interpreter patch version separately from the source tag; floors declare the `3.14` runtime line. Passing sets are ratcheted into committed floor files, and CI fails on any regression below the floor.
 
 | Suite | What it measures | Committed floor |
 | --- | --- | --- |
@@ -124,7 +150,7 @@ These pins are settled workspace-wide and enforced by `Cargo.lock` / `rust-toolc
 | Backend | all `cranelift-*` crates `=0.133.1`, lockstep |
 | Bignum | `num-bigint 0.4.6` behind `PyLong` |
 | CLIF flags | `preserve_frame_pointers=true`; `is_pic=false` JIT / `is_pic=true` AoT |
-| Reference | CPython v3.14.0, pinned in `pon-conformance/vendor/cpython-3.14/REVISION` |
+| Reference | CPython stable 3.14.x; vendored sources pinned to v3.14.0 in `pon-conformance/vendor/cpython-3.14/REVISION` |
 
 ## Status
 
@@ -135,6 +161,13 @@ What is verified today (all behind ratcheted, CI-checked floors):
 - The perf substrate is in place: background compilation, OSR, inline caches, type feedback.
 
 What is explicitly **not** done yet — this is the active roadmap, in order:
+
+For the scoped evaluation of X2 transfer ideas and other runtime technology
+candidates, see the [runtime-evolution project plan](docs/ways-of-work/plan/runtime-evolution/project-plan.md)
+and [research disposition](docs/designs/runtime-research-roadmap.md), including
+the [X2 roadmap assessment](docs/designs/x2-roadmap-assessment.md). These
+documents do not replace the priorities below or imply that candidate
+dependencies have been adopted.
 
 1. **CPython test suite** (`cpython-full`): the standing grind; failures are clustered and burned down per wave.
 2. **Stdlib build-out**: `_io`/`os`, `math`/`struct`/`random`, `collections`/`itertools`/`json`, `datetime`, `importlib` parity — each lands as a native module plus a differential corpus module.

@@ -86,9 +86,6 @@ const PYBUF_ND: c_int = 0x0008;
 const PYBUF_STRIDES: c_int = 0x0010 | PYBUF_ND;
 const PYBUF_READ: c_int = 0x100;
 const PYBUF_WRITE: c_int = 0x200;
-const PYBUF_C_CONTIGUOUS: c_int = 0x0020 | PYBUF_STRIDES;
-const PYBUF_F_CONTIGUOUS: c_int = 0x0040 | PYBUF_STRIDES;
-const PYBUF_ANY_CONTIGUOUS: c_int = 0x0080 | PYBUF_STRIDES;
 const PYBUF_FULL_RO: c_int = 0x0100 | PYBUF_STRIDES | PYBUF_FORMAT;
 
 static BUFFER_FORMAT_B: &[u8; 2] = b"B\0";

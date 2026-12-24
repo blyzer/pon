@@ -8,8 +8,8 @@ use std::{
 	str::FromStr,
 };
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use anyhow::{Context, anyhow};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use pep440_rs::{Operator, Version, VersionSpecifiers};
 use pep508_rs::{Requirement, VersionOrUrl};
@@ -107,17 +107,17 @@ struct IndexArgs {
 #[derive(Debug, Args)]
 struct AddArgs {
 	#[arg(value_name = "req", required = true)]
-	requirements: Vec<String>,
+	requirements:   Vec<String>,
 	#[arg(long)]
-	editable:     bool,
+	editable:       bool,
 	#[arg(long)]
-	pre:          bool,
+	pre:            bool,
 	#[arg(long)]
 	allow_unhashed: bool,
 	#[command(flatten)]
-	manifest:     ManifestArgs,
+	manifest:       ManifestArgs,
 	#[command(flatten)]
-	index:        IndexArgs,
+	index:          IndexArgs,
 }
 
 #[derive(Debug, Args)]
@@ -161,9 +161,9 @@ struct InstallArgs {
 #[derive(Debug, Args)]
 struct LockArgs {
 	#[command(flatten)]
-	manifest: ManifestArgs,
+	manifest:       ManifestArgs,
 	#[command(flatten)]
-	index:    IndexArgs,
+	index:          IndexArgs,
 	#[arg(long)]
 	allow_unhashed: bool,
 }
@@ -279,21 +279,24 @@ pub fn run_from_env() -> anyhow::Result<()> {
 
 pub fn run_from_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
 	let argv: Vec<String> = args.into_iter().collect();
-	match argv.get(1).map(String::as_str) {
+	let command_index = python_flags_end(&argv);
+	match argv.get(command_index).map(String::as_str) {
 		None | Some("-h" | "--help" | "help") => {
 			print_root_help();
 			Ok(())
 		},
 		Some("-m") => {
 			let module = argv
-				.get(2)
+				.get(command_index + 1)
 				.context("missing module name for `pon -m <module>`")?;
-			crate::run::run_module_as_main(module, argv[3..].to_vec())
+			crate::run::run_module_as_main(module, argv[command_index + 2..].to_vec())
 		},
 		Some("-c") => {
-			let code = argv.get(2).context("missing code for `pon -c <code>`")?;
+			let code = argv
+				.get(command_index + 1)
+				.context("missing code for `pon -c <code>`")?;
 			let mut inline_argv = vec!["-c".to_owned()];
-			inline_argv.extend(argv[3..].iter().cloned());
+			inline_argv.extend(argv[command_index + 2..].iter().cloned());
 			crate::run::run_inline_source(
 				code,
 				std::iter::empty::<(OsString, OsString)>(),
@@ -306,7 +309,7 @@ pub fn run_from_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<(
 				.read_to_string(&mut code)
 				.context("failed to read program from stdin")?;
 			let mut inline_argv = vec!["-".to_owned()];
-			inline_argv.extend(argv[2..].iter().cloned());
+			inline_argv.extend(argv[command_index + 1..].iter().cloned());
 			crate::run::run_inline_source(
 				&code,
 				std::iter::empty::<(OsString, OsString)>(),
@@ -319,7 +322,7 @@ pub fn run_from_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<(
 				&& Path::new(token).is_file() =>
 		{
 			let mut script_argv = vec![token.to_owned()];
-			script_argv.extend(argv[2..].iter().cloned());
+			script_argv.extend(argv[command_index + 1..].iter().cloned());
 			crate::run::run_file_with_env(
 				token,
 				std::iter::empty::<(OsString, OsString)>(),
@@ -347,6 +350,27 @@ pub fn run_from_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<(
 			}
 		},
 	}
+}
+
+/// Skip CPython-compatible startup flags accepted by common subprocess
+/// launchers. Pon does not currently implement their isolation semantics, but
+/// accepting them lets portable scripts invoke Pon with the same argv shape.
+fn python_flags_end(argv: &[String]) -> usize {
+	let mut index = 1;
+	while let Some(argument) = argv.get(index).map(String::as_str) {
+		match argument {
+			"-I" | "-E" | "-s" | "-S" | "-B" => index += 1,
+			"-X" | "-W" => {
+				if argv.get(index + 1).is_none() {
+					break;
+				}
+				index += 2;
+			},
+			argument if argument.starts_with("-X") || argument.starts_with("-W") => index += 1,
+			_ => break,
+		}
+	}
+	index
 }
 
 fn style(on: bool, code: &'static str) -> &'static str {
@@ -1515,7 +1539,12 @@ fn enrich_lock_wheels(
 			.filter(|file| matches!(file.kind, PackageKind::Pure))
 			.map(|file| crate::lock::LockedWheel::from_project_file(&file))
 			.collect::<Vec<_>>();
-		wheels.sort_by(|left, right| left.name.cmp(&right.name).then_with(|| left.url.cmp(&right.url)));
+		wheels.sort_by(|left, right| {
+			left
+				.name
+				.cmp(&right.name)
+				.then_with(|| left.url.cmp(&right.url))
+		});
 		wheels.dedup_by(|left, right| left.name == right.name && left.url == right.url);
 		if !wheels.is_empty() {
 			package.wheels = wheels;
@@ -1571,10 +1600,7 @@ fn manifest_input_hash(
 			source.rev.as_deref().unwrap_or_default()
 		));
 	}
-	Ok(compute_input_hash_with_entries(
-		manifest.dependencies().iter().map(String::as_str),
-		entries,
-	))
+	Ok(compute_input_hash_with_entries(manifest.dependencies().iter().map(String::as_str), entries))
 }
 
 fn layout_for_manifest(manifest_path: &Path) -> EnvLayout {
@@ -1883,10 +1909,8 @@ fn check_record_integrity(
 		};
 		let path = layout.site_packages.join(&relative);
 		if !path.exists() {
-			violations.push(format!(
-				"package `{}` RECORD entry `{}` is missing",
-				package.name, entry.path
-			));
+			violations
+				.push(format!("package `{}` RECORD entry `{}` is missing", package.name, entry.path));
 			continue;
 		}
 		if let Some(expected_size) = entry.size {
@@ -1903,8 +1927,7 @@ fn check_record_integrity(
 				let actual = record_sha256(&path)?;
 				if expected != actual {
 					violations.push(format!(
-						"package `{}` RECORD entry `{}` hash mismatch: expected sha256={}, got \
-						 sha256={}",
+						"package `{}` RECORD entry `{}` hash mismatch: expected sha256={}, got sha256={}",
 						package.name, entry.path, expected, actual
 					));
 				}
@@ -1932,10 +1955,7 @@ fn installed_record_path(
 fn safe_record_entry_path(path: &str) -> Option<PathBuf> {
 	let candidate = Path::new(path);
 	let is_unsafe = candidate.components().any(|component| {
-		matches!(
-			component,
-			Component::Prefix(_) | Component::RootDir | Component::ParentDir
-		)
+		matches!(component, Component::Prefix(_) | Component::RootDir | Component::ParentDir)
 	});
 	if is_unsafe {
 		None
@@ -2056,7 +2076,7 @@ mod tests {
 	}
 
 	struct EnvGuard {
-		key: &'static str,
+		key:      &'static str,
 		previous: Option<std::ffi::OsString>,
 	}
 
@@ -2297,8 +2317,6 @@ mod tests {
 			.join("sdists")
 			.join("pon-flit-fixture-0.1.0.tar.gz");
 		let raw_path = sdist_path.display().to_string();
-		let _guard = EnvGuard::set("PON_TEST_ALLOW_FIXTURE_BRIDGE", "1");
-
 		run_from_args([
 			"pon".to_owned(),
 			"add".to_owned(),
@@ -2357,7 +2375,6 @@ mod tests {
 		])
 		.expect("remove");
 
-
 		let pyproject = fs::read_to_string(&manifest).expect("pyproject");
 		assert!(!pyproject.contains("\"idna\""));
 		assert!(!root.join(".pon/packages/site-packages/idna").exists());
@@ -2388,24 +2405,17 @@ mod tests {
 		hashes.insert("sha256".to_owned(), expected_hash);
 		let mut package = crate::lock::LockedPackage::pure("idna", "3.10");
 		package.wheels.push(crate::lock::LockedWheel {
-			name:   "idna-3.10-py3-none-any.whl".to_owned(),
-			url:    format!("file://{}", cached_wheel.display()),
+			name: "idna-3.10-py3-none-any.whl".to_owned(),
+			url: format!("file://{}", cached_wheel.display()),
 			hashes,
 		});
-		let lock = LockFile::with_input_hash(
-			vec![package],
-			DEFAULT_REQUIRES_PYTHON,
-			"sha256:tampered-test",
-		);
+		let lock =
+			LockFile::with_input_hash(vec![package], DEFAULT_REQUIRES_PYTHON, "sha256:tampered-test");
 
 		let error = install_locked_packages(&layout, &lock).expect_err("tampered wheel rejected");
 
-		assert!(
-			error.to_string().contains("hash mismatch"),
-			"expected hash mismatch, got {error}"
-		);
+		assert!(error.to_string().contains("hash mismatch"), "expected hash mismatch, got {error}");
 	}
-
 
 	#[test]
 	fn check_record_integrity_reports_record_violations() {
@@ -2422,7 +2432,8 @@ mod tests {
 		fs::write(
 			dist_info.join("RECORD"),
 			format!(
-				"demo/__init__.py,sha256={module_hash},{module_size}\n../escape.py,,\ndemo-1.0.dist-info/RECORD,,\n"
+				"demo/__init__.py,sha256={module_hash},{module_size}\n../escape.py,,\ndemo-1.0.\
+				 dist-info/RECORD,,\n"
 			),
 		)
 		.expect("record");
@@ -2441,8 +2452,16 @@ mod tests {
 		fs::write(&module_path, b"tampered\n").expect("tamper");
 		let violations = check_record_integrity(&layout, &package).expect("record check");
 
-		assert!(violations.iter().any(|violation| violation.contains("hash mismatch")));
-		assert!(violations.iter().any(|violation| violation.contains("size mismatch")));
+		assert!(
+			violations
+				.iter()
+				.any(|violation| violation.contains("hash mismatch"))
+		);
+		assert!(
+			violations
+				.iter()
+				.any(|violation| violation.contains("size mismatch"))
+		);
 		let _ = fs::remove_dir_all(root);
 	}
 	#[test]

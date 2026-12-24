@@ -95,6 +95,9 @@ pub(crate) unsafe fn binary_op_with_flavor(
 	b: *mut PyObject,
 	inplace: bool,
 ) -> *mut PyObject {
+	if let Some(result) = bool_bitwise_result(op, a, b) {
+		return result;
+	}
 	super::catch_object_helper(|| match unsafe { (numeric_value(a), numeric_value(b)) } {
 		(Some(left), Some(right)) => {
 			let result = binary_numeric(op, left, right);
@@ -113,6 +116,9 @@ pub unsafe fn pon_binary_numeric_slot(
 	a: *mut PyObject,
 	b: *mut PyObject,
 ) -> *mut PyObject {
+	if let Some(result) = bool_bitwise_result(op, a, b) {
+		return result;
+	}
 	super::catch_object_helper(|| match unsafe { (numeric_value(a), numeric_value(b)) } {
 		(Some(left), Some(right)) => binary_numeric(op, left, right),
 		// Foreign operand: report NotImplemented so `abstract_op::binary_op`
@@ -121,6 +127,23 @@ pub unsafe fn pon_binary_numeric_slot(
 		// NotImplemented for operands they do not handle).
 		_ => unsafe { super::pon_not_implemented() },
 	})
+}
+
+fn bool_bitwise_result(op: NumberOp, a: *mut PyObject, b: *mut PyObject) -> Option<*mut PyObject> {
+	if !matches!(op, BINARY_AND | BINARY_OR | BINARY_XOR) {
+		return None;
+	}
+	let (Some(left), Some(right)) = (unsafe { bool_::to_bool(a) }, unsafe { bool_::to_bool(b) })
+	else {
+		return None;
+	};
+	let result = match op {
+		BINARY_AND => left & right,
+		BINARY_OR => left | right,
+		BINARY_XOR => left ^ right,
+		_ => unreachable!(),
+	};
+	Some(bool_::from_bool(result))
 }
 
 /// Phase-B helper-table alias for binary numeric dispatch.
@@ -148,9 +171,30 @@ pub unsafe extern "C" fn pon_unary_op(
 	feedback: *mut FeedbackCell,
 ) -> *mut PyObject {
 	unsafe { super::record_feedback_unary(feedback, a) };
-	super::catch_object_helper(|| match unsafe { numeric_value(a) } {
-		Some(value) => unary_numeric(op, value),
-		None => unsafe { unary_fallback(op, a) },
+	super::catch_object_helper(|| {
+		if op == UNARY_INVERT {
+			if let Some(value) = unsafe { bool_::to_bool(a) } {
+				let category = crate::abi::exception_type_object(
+					crate::types::exc::ExceptionKind::DeprecationWarning,
+				)
+				.cast::<PyObject>();
+				if unsafe {
+					crate::capi::warn_ex(
+						category,
+						c"Bitwise inversion '~' on bool is deprecated, use 'not' for logical negation",
+						1,
+					)
+				} < 0
+				{
+					return core::ptr::null_mut();
+				}
+				return int::from_i64(if value { -2 } else { -1 });
+			}
+		}
+		match unsafe { numeric_value(a) } {
+			Some(value) => unary_numeric(op, value),
+			None => unsafe { unary_fallback(op, a) },
+		}
 	})
 }
 

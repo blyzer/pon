@@ -745,6 +745,15 @@ f.close()
 assert os.stat(path).st_size == 5
 assert path in os.listdir(".")
 assert os.fsencode(path) in os.listdir(b".")
+dir_fd = os.open(".", os.O_RDONLY)
+try:
+    by_fd = os.listdir(dir_fd)
+    assert path in by_fd
+    assert all(type(name) is str for name in by_fd)
+    assert sorted(by_fd) == sorted(os.listdir("."))
+    assert sorted(os.listdir(dir_fd)) == sorted(by_fd)
+finally:
+    os.close(dir_fd)
 with open(os.fsencode(path), "rb", 0) as raw_file:
     assert raw_file.name == os.fsencode(path)
 assert path in [e.name for e in os.scandir(".")]
@@ -818,4 +827,323 @@ print("ok")
 	assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
 	assert_eq!(result.stdout, b"ok\n");
 	assert_eq!(fs::read(other).unwrap(), b"original");
+}
+
+/// Runs `source` with pon in a fresh directory and requires a clean exit.
+#[cfg(unix)]
+fn assert_script_passes(tag: &str, source: &str) {
+	let dir = TempDir::new(tag);
+	let script = dir.path().join("check.py");
+	fs::write(&script, source).unwrap();
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(&script)
+		.current_dir(dir.path())
+		.output()
+		.unwrap();
+	assert!(
+		output.status.success(),
+		"status: {:?}\nstdout: {}\nstderr: {}",
+		output.status,
+		String::from_utf8_lossy(&output.stdout),
+		String::from_utf8_lossy(&output.stderr)
+	);
+}
+
+#[cfg(unix)]
+#[test]
+fn function_code_equality_tells_bodies_apart() {
+	assert_script_passes(
+		"pon-code-equality",
+		r#"
+import marshal
+f = lambda x: x + 1
+g = lambda x: x + 2
+assert f.__code__ == f.__code__
+assert hash(f.__code__) == hash(f.__code__)
+assert f.__code__ != g.__code__
+assert len({f.__code__: 1, g.__code__: 2}) == 2
+def make():
+    def inner(): pass
+    return inner
+assert make().__code__ == make().__code__
+assert f.__code__.replace() == f.__code__
+assert f.__code__.replace(co_name="other") != f.__code__
+again = marshal.loads(marshal.dumps(f.__code__))
+assert again == f.__code__ and hash(again) == hash(f.__code__)
+assert again != g.__code__
+assert marshal.dumps(again) == marshal.dumps(f.__code__)
+"#,
+	);
+}
+
+#[cfg(unix)]
+#[test]
+fn advertised_os_capabilities_work() {
+	assert_script_passes(
+		"pon-os-capabilities",
+		r#"
+import os, sys, tempfile
+open("f", "w").close()
+os.symlink("f", "link")
+os.chmod("f", 0o600, follow_symlinks=False)
+assert os.stat("f").st_mode & 0o777 == 0o600
+if sys.platform != "darwin":
+    assert os.chmod not in os.supports_follow_symlinks
+    try:
+        os.chmod("link", 0o644, follow_symlinks=False)
+    except NotImplementedError:
+        pass
+    else:
+        raise AssertionError("chmod changed a symlink")
+assert os.stat("f").st_mode & 0o777 == 0o600
+tempfile._resetperms("f")
+assert os.stat("f").st_mode & 0o777 == 0o700
+assert os.chown in os.supports_fd
+fd = os.open("f", os.O_RDONLY)
+os.chown(fd, -1, -1)
+for extra in ({"dir_fd": fd}, {"follow_symlinks": False}):
+    try:
+        os.chown(fd, -1, -1, **extra)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(extra)
+os.close(fd)
+try:
+    os.chown(fd, -1, -1)
+except OSError:
+    pass
+else:
+    raise AssertionError("chown accepted a closed descriptor")
+"#,
+	);
+}
+
+#[cfg(unix)]
+#[test]
+fn decimal_is_exempt_from_the_int_digit_limit() {
+	assert_script_passes(
+		"pon-decimal-limit",
+		r#"
+from decimal import Decimal
+big = 1 << 20000
+assert len(str(Decimal(big))) == 6021
+assert len(str(Decimal("1" * 5000))) == 5000
+assert Decimal(big) == big
+assert int(Decimal(big)) == big
+for call in (lambda: str(big), lambda: repr(big), lambda: f"{big}", lambda: int("1" * 5000)):
+    try:
+        call()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("the limit must still apply outside decimal")
+"#,
+	);
+}
+
+#[cfg(unix)]
+#[test]
+fn paths_accept_bytes_subclasses_and_name_the_call_in_errors() {
+	assert_script_passes(
+		"pon-path-arguments",
+		r#"
+import os
+class B(bytes): pass
+class P:
+    def __fspath__(self): return b"d"
+os.mkdir(B(b"d"))
+with open(B(b"d/x"), "w") as f:
+    f.write("hi")
+os.symlink("x", "d/l")
+assert os.stat(B(b"d/x")).st_size == 2
+assert sorted(os.listdir(B(b"d"))) == [b"l", b"x"]
+assert sorted(os.listdir(P())) == [b"l", b"x"]
+assert os.readlink(B(b"d/l")) == b"x"
+assert sorted(e.name for e in os.scandir(B(b"d"))) == [b"l", b"x"]
+os.unlink(B(b"d/l"))
+def message(call, *args):
+    try:
+        call(*args)
+    except TypeError as error:
+        return str(error)
+    raise AssertionError(call)
+assert message(os.stat, 1.5) == "stat: path should be string, bytes, os.PathLike or integer, not float"
+assert message(os.listdir, 1.5) == "listdir: path should be string, bytes, os.PathLike, integer or None, not float"
+assert message(os.unlink, 1) == "unlink: path should be string, bytes or os.PathLike, not int"
+"#,
+	);
+}
+
+#[cfg(unix)]
+#[test]
+fn comparisons_follow_cpython_for_slices_views_and_code() {
+	assert_script_passes(
+		"pon-comparisons",
+		r#"
+from array import array
+import operator
+def unordered(a, b):
+    for compare in (operator.lt, operator.le, operator.gt, operator.ge):
+        try:
+            compare(a, b)
+        except TypeError as error:
+            assert "not supported between" in str(error), error
+        else:
+            raise AssertionError((a, b))
+def f(): pass
+unordered(f.__code__, f.__code__)
+unordered(compile("1", "a", "eval"), compile("2", "a", "eval"))
+unordered(memoryview(b"a"), memoryview(b"b"))
+unordered(slice(1), 1)
+assert slice(1, 2) < slice(1, 3) and slice(1, 2) <= slice(1, 2) and slice(2) > slice(1)
+assert not slice(1, 2) < slice(1, 2)
+assert slice(1) == slice(1) != slice(2) and slice(1) != 1
+try:
+    slice(None, 1) < slice(1, 1)
+except TypeError:
+    pass
+else:
+    raise AssertionError("None ordered against int")
+
+for code in "bBhHiIlLqQ":
+    view = memoryview(array(code, [1, 2, 3]))
+    assert view == view and view == array(code, [1, 2, 3]), code
+    assert view != memoryview(array(code, [1, 2, 4])), code
+assert memoryview(array("h", [1, -2])) == memoryview(array("i", [1, -2]))
+assert memoryview(array("h", [1])) == memoryview(array("d", [1.0]))
+assert memoryview(array("Q", [2**64 - 1])) != memoryview(array("q", [-1]))
+assert memoryview(array("q", [2**53 + 1])) != memoryview(array("d", [2.0**53]))
+assert memoryview(array("d", [0.0])) == memoryview(array("d", [-0.0]))
+nan = memoryview(array("d", [float("nan")]))
+assert nan != nan
+assert memoryview(array("h", [1])) != b"\x01\x00"
+assert memoryview(b"ab") == b"ab" == memoryview(bytearray(b"ab")) and memoryview(b"ab") != "ab"
+wide = memoryview(array("w"))
+assert wide != wide and memoryview(b"") == memoryview(array("d"))
+class Verdict:
+    def __init__(self, truth): self.truth = truth
+    def __eq__(self, other): return self
+    def __bool__(self):
+        if self.truth is None: raise KeyError("truth")
+        return self.truth
+assert slice(Verdict(True)) == slice(1) and slice(Verdict(False)) != slice(1)
+try:
+    slice(Verdict(None)) == slice(1)
+except KeyError:
+    pass
+else:
+    raise AssertionError("the error from __bool__ was lost")
+released, other = memoryview(b"ab"), memoryview(b"ab")
+released.release()
+assert released == released and released != other and released != b"ab"
+"#,
+	);
+}
+
+#[cfg(unix)]
+#[test]
+fn marshal_round_trips_large_values() {
+	assert_script_passes(
+		"pon-marshal-large",
+		r#"
+import marshal
+size = 11_000_000
+data = marshal.dumps(b"x" * size)
+assert len(marshal.loads(data)) == size
+assert len(marshal.loads(marshal.dumps("y" * size))) == size
+big = (1 << 3_000_000) + 12345
+assert marshal.loads(marshal.dumps(big)) == big
+assert marshal.loads(marshal.dumps(-big)) == -big
+for bad in (b"l\xff\xff\xff\x7f", b"s\xff\xff\xff\x7f"):
+    try:
+        marshal.loads(bad)
+    except EOFError:
+        pass
+    else:
+        raise AssertionError(bad)
+"#,
+	);
+}
+
+#[cfg(unix)]
+#[test]
+fn popen_reports_the_exit_status() {
+	assert_script_passes(
+		"pon-popen",
+		r#"
+import os
+assert os.popen("exit 0").close() is None
+assert os.waitstatus_to_exitcode(os.popen("exit 42").close()) == 42
+assert os.popen("kill -9 $$").close() == -9 << 8
+with os.popen("printf 'a\\nb\\r\\n'") as stream:
+    assert not stream.closed
+    assert list(stream) == ["a\n", "b\n"]
+assert stream.closed
+with os.popen("echo hello") as stream:
+    assert stream.readline() == "hello\n"
+try:
+    with os.popen("printf '\\377'") as stream:
+        stream.read()
+except UnicodeDecodeError:
+    pass
+else:
+    raise AssertionError("invalid UTF-8 was replaced")
+"#,
+	);
+}
+
+#[cfg(unix)]
+#[test]
+fn slices_may_end_before_they_start() {
+	assert_script_passes(
+		"pon-slices",
+		r#"
+from array import array
+def make(): return array("h", range(5))
+assert make()[3:1] == array("h")
+a = make()
+del a[3:1]
+assert a == make()
+a[3:1] = array("h", [9])
+assert a.tolist() == [0, 1, 2, 9, 3, 4]
+a[2:4] = array("h")
+assert a.tolist() == [0, 1, 3, 4]
+items = [0, 1, 2, 3]
+assert items[3:1] == []
+del items[3:1]
+items[3:1] = [9]
+assert items == [0, 1, 2, 9, 3]
+items[2:0] = []
+assert items == [0, 1, 2, 9, 3]
+def raises(kind, action):
+    try:
+        action()
+    except kind:
+        return True
+    return False
+assert raises(ValueError, lambda: items.__setitem__(slice(None, None, 2), [1]))
+import sys
+assert raises(MemoryError, lambda: [0, 1] * sys.maxsize)
+assert raises(MemoryError, lambda: (0,) * (sys.maxsize // 4))
+assert [] * sys.maxsize == []
+for data, overflow in (
+    ("ab", OverflowError),
+    ("\udc80b", OverflowError),
+    (b"ab", OverflowError),
+    (bytearray(b"ab"), MemoryError),
+):
+    assert raises(overflow, lambda: data * sys.maxsize), data
+    assert raises(MemoryError, lambda: data * (sys.maxsize // 4)), data
+    assert len(data * 1_000_000) == 2_000_000
+    assert not data[:0] * sys.maxsize
+a = make()
+a[::2] = array("h")
+assert a.tolist() == [1, 3]
+data = bytearray(b"abcd")
+data[::2] = b""
+assert data == b"bd"
+"#,
+	);
 }

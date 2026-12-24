@@ -126,7 +126,10 @@ pub(crate) fn tuple_type() -> *mut PyType {
 /// `object` is not one (e.g. the native builtins_mod tuple representation,
 /// which shares the "tuple" type name but not the `PyTuple` layout).
 pub(crate) unsafe fn exact_tuple_slice<'a>(object: *mut PyObject) -> Option<&'a [*mut PyObject]> {
-	if object.is_null() || unsafe { (*object).ob_type } != tuple_type().cast_const() {
+	if object.is_null()
+		|| !crate::tag::is_heap(object)
+		|| unsafe { (*object).ob_type } != tuple_type().cast_const()
+	{
 		return None;
 	}
 	Some(unsafe { (*object.cast::<PyTuple>()).as_slice() })
@@ -136,7 +139,10 @@ pub(crate) unsafe fn exact_tuple_slice<'a>(object: *mut PyObject) -> Option<&'a 
 /// `object` is not one.  Fast consumers use this only when bypassing iteration
 /// cannot skip user-defined subclass hooks.
 pub(crate) unsafe fn exact_list_slice<'a>(object: *mut PyObject) -> Option<&'a [*mut PyObject]> {
-	if object.is_null() || unsafe { (*object).ob_type } != list_type().cast_const() {
+	if object.is_null()
+		|| !crate::tag::is_heap(object)
+		|| unsafe { (*object).ob_type } != list_type().cast_const()
+	{
 		return None;
 	}
 	Some(unsafe { (*object.cast::<PyList>()).as_slice() })
@@ -483,7 +489,11 @@ fn argv_as_slice<'a>(argv: *mut *mut PyObject, n: usize) -> Result<&'a [*mut PyO
 }
 
 fn is_list(object: *mut PyObject) -> bool {
-	unsafe { !object.is_null() && (*object).ob_type == list_type().cast_const() }
+	unsafe {
+		!object.is_null()
+			&& crate::tag::is_heap(object)
+			&& (*object).ob_type == list_type().cast_const()
+	}
 }
 
 /// Resolves the list cell block of either list layout: the exact seq-family
@@ -515,7 +525,11 @@ pub(crate) fn has_list_storage(object: *mut PyObject) -> bool {
 }
 
 fn is_tuple(object: *mut PyObject) -> bool {
-	unsafe { !object.is_null() && (*object).ob_type == tuple_type().cast_const() }
+	unsafe {
+		!object.is_null()
+			&& crate::tag::is_heap(object)
+			&& (*object).ob_type == tuple_type().cast_const()
+	}
 }
 
 /// Resolves the tuple cell block of either tuple layout: the exact
@@ -548,7 +562,11 @@ pub(crate) fn has_tuple_storage(object: *mut PyObject) -> bool {
 }
 
 fn is_range(object: *mut PyObject) -> bool {
-	unsafe { !object.is_null() && (*object).ob_type == range_type().cast_const() }
+	unsafe {
+		!object.is_null()
+			&& crate::tag::is_heap(object)
+			&& (*object).ob_type == range_type().cast_const()
+	}
 }
 
 /// `(len, start, step)` comparison key of an abi seq-family `PyRange`
@@ -575,16 +593,32 @@ unsafe extern "C" fn range_hash_slot(object: *mut PyObject) -> isize {
 }
 
 pub(crate) fn is_slice(object: *mut PyObject) -> bool {
-	unsafe { !object.is_null() && (*object).ob_type == slice_type().cast_const() }
+	unsafe {
+		!object.is_null()
+			&& crate::tag::is_heap(object)
+			&& (*object).ob_type == slice_type().cast_const()
+	}
 }
 
 fn is_seq_iter(object: *mut PyObject) -> bool {
-	unsafe { !object.is_null() && (*object).ob_type == seq_iter_type().cast_const() }
+	unsafe {
+		!object.is_null()
+			&& crate::tag::is_heap(object)
+			&& (*object).ob_type == seq_iter_type().cast_const()
+	}
 }
 
 fn object_type_name(object: *mut PyObject) -> String {
 	if object.is_null() {
 		return "NULL".to_owned();
+	}
+	if !crate::tag::is_heap(object) {
+		return if crate::tag::is_small_int(object) {
+			"int"
+		} else {
+			"object"
+		}
+		.to_owned();
 	}
 	unsafe {
 		let ty = (*object).ob_type;
@@ -626,7 +660,9 @@ fn return_null_with_sequence_error(message: String) -> *mut PyObject {
 		|| message == "sequence index is out of range for this platform"
 	{
 		super::exc::raise_index_error_text(&message)
-	} else if message == "slice step cannot be zero" {
+	} else if message == "slice step cannot be zero"
+		|| message.starts_with("attempt to assign sequence of size ")
+	{
 		raise_typed(ExceptionKind::ValueError, &message)
 	} else if message.starts_with("expected int, got ") {
 		raise_typed(ExceptionKind::TypeError, &message)
@@ -832,6 +868,10 @@ fn object_len_raw(object: *mut PyObject, allow_mapping: bool) -> Result<usize, S
 	if object.is_null() {
 		return Err("sequence is NULL".to_owned());
 	}
+	if !crate::tag::is_heap(object) {
+		let kind = if allow_mapping { "object" } else { "sequence" };
+		return Err(format!("object of type {} is not a {kind}", object_type_name(object)));
+	}
 	unsafe {
 		if let Some(cells) = list_cells_ptr(object) {
 			return Ok((*cells).len);
@@ -936,6 +976,12 @@ fn sequence_item_raw(object: *mut PyObject, index: isize) -> Result<*mut PyObjec
 	}
 	if is_range(object) {
 		return range_item_object(object, index);
+	}
+	if !crate::tag::is_heap(object) {
+		return Err(format!(
+			"object of type {} does not support sequence indexing",
+			object_type_name(object)
+		));
 	}
 	unsafe {
 		let ty = (*object).ob_type;
@@ -1304,7 +1350,7 @@ fn list_assign_slice_raw(
 	drop(current_guard);
 	if indices.step == 1 {
 		let start = indices.start as usize;
-		let stop = indices.stop as usize;
+		let stop = indices.stop.max(indices.start) as usize;
 		current.splice(start..stop, replacement);
 		return replace_list_contents(list, &current);
 	}
@@ -2094,7 +2140,7 @@ unsafe extern "C" fn list_repeat_slot(
 	let items = unsafe { (&*object.cast::<PyList>()).as_slice() };
 	let values = match repeated_values(items, count) {
 		Ok(values) => values,
-		Err(message) => return return_null_with_error(message),
+		Err(message) => return raise_typed(ExceptionKind::MemoryError, &message),
 	};
 	match with_runtime(|runtime| alloc_list_from_slice(runtime, &values)) {
 		Some(Ok(object)) => object,
@@ -2116,7 +2162,7 @@ unsafe extern "C" fn tuple_repeat_slot(
 	};
 	let values = match repeated_values(items, count) {
 		Ok(values) => values,
-		Err(message) => return return_null_with_error(message),
+		Err(message) => return raise_typed(ExceptionKind::MemoryError, &message),
 	};
 	crate::native::builtins_mod::alloc_tuple(values)
 }
@@ -2144,14 +2190,29 @@ fn raise_seq_repeat_error(message: String) -> *mut PyObject {
 	}
 }
 
+/// Builds the repeated items, or fails if they cannot be allocated. The caller
+/// copies the result into the object, so a large result has to fit twice.
 fn repeated_values(items: &[*mut PyObject], count: usize) -> Result<Vec<*mut PyObject>, String> {
 	let total = items
 		.len()
 		.checked_mul(count)
 		.ok_or_else(|| "repeated sequence is too large".to_owned())?;
-	let mut out = Vec::with_capacity(total);
-	for _ in 0..count {
-		out.extend_from_slice(items);
+	let mut out = Vec::new();
+	let mut copied = Vec::<*mut PyObject>::new();
+	out.try_reserve_exact(total)
+		.and_then(|()| {
+			if total > 1 << 17 {
+				copied.try_reserve_exact(total)
+			} else {
+				Ok(())
+			}
+		})
+		.map_err(|_| "repeated sequence is too large".to_owned())?;
+	drop(copied);
+	if !items.is_empty() {
+		for _ in 0..count {
+			out.extend_from_slice(items);
+		}
 	}
 	Ok(out)
 }
@@ -3542,6 +3603,18 @@ mod tests {
 			assert_eq!(long_at(reversed, 0), 4);
 			assert_eq!(long_at(reversed, 3), 1);
 		}
+	}
+
+	#[test]
+	fn sequence_to_vec_rejects_tagged_small_int() {
+		let _guard = test_state_lock();
+		unsafe {
+			assert_eq!(pon_runtime_init(), 0);
+			let integer = crate::tag::tag_small_int(34);
+			assert!(crate::tag::is_small_int(integer));
+			assert!(sequence_to_vec(integer).is_err());
+		}
+		crate::thread_state::pon_err_clear();
 	}
 
 	#[test]

@@ -39,6 +39,22 @@ const MAX_DETAIL_BYTES: usize = 2000;
 /// unit's dotted name; the same bytes run on both sides.
 const DRIVER_TEMPLATE: &str = r#"# pon-conformance cpython-full driver (generated; do not edit).
 import sys
+
+# The oracle runs against its installed interpreter, but the vendored Lib is
+# first on PYTHONPATH. Prime that interpreter's build-time config before
+# re-importing the vendored sysconfig implementation, so its HAVE_* values
+# describe the running CPython binary rather than the vendored build host.
+if sys.implementation.name == "cpython":
+    import os
+
+    _vendor_lib = os.environ["PYTHONPATH"].split(os.pathsep)[-1]
+    if _vendor_lib in sys.path:
+        sys.path.remove(_vendor_lib)
+        import sysconfig as _runtime_sysconfig
+        _runtime_sysconfig.get_config_vars()
+        sys.modules.pop("sysconfig", None)
+        sys.path.insert(0, _vendor_lib)
+
 import unittest
 
 MODULE = "@MODULE@"
@@ -63,7 +79,10 @@ class _Result(unittest.TestResult):
 
     def addSkip(self, test, reason):
         super().addSkip(test, reason)
-        self.outcomes[test.id()] = "skip"
+        if reason == "implementation detail specific to cpython":
+            self.outcomes[test.id()] = "skip-cpython-only"
+        else:
+            self.outcomes[test.id()] = "skip"
 
     def addExpectedFailure(self, test, err):
         super().addExpectedFailure(test, err)
@@ -98,7 +117,8 @@ def main():
 main()
 "#;
 
-const OUTCOME_STRINGS: &[&str] = &["ok", "FAIL", "ERROR", "skip", "xfail", "xpass"];
+const OUTCOME_STRINGS: &[&str] =
+	&["ok", "FAIL", "ERROR", "skip", "skip-cpython-only", "xfail", "xpass"];
 
 /// Sorted per-test outcome vector: test id → outcome string (§5.4).
 type Outcomes = BTreeMap<String, String>;
@@ -163,7 +183,8 @@ pub fn run_full_suite(root: &Path, opts: &FullSuiteOptions) -> Result<Scoreboard
 		selected = shard_units(selected, index, count);
 	}
 
-	let python_available = suite::python314_available();
+	let cpython_version = suite::python314_version()?;
+	let python_available = cpython_version.is_some();
 	let needs_pon = python_available
 		&& selected
 			.iter()
@@ -213,6 +234,7 @@ pub fn run_full_suite(root: &Path, opts: &FullSuiteOptions) -> Result<Scoreboard
 	let _ = fs::remove_dir_all(&ctx.scratch_base);
 
 	let mut scoreboard = Scoreboard::new("cpython-full", Some(suite::cpython_revision(root)));
+	scoreboard.cpython_version = cpython_version;
 	for (unit, slot) in selected.iter().zip(slots) {
 		let outcome = slot
 			.into_inner()
@@ -307,12 +329,19 @@ pub fn merge_shards(root: &Path, dir: &Path) -> Result<Scoreboard> {
 	let units = discover_units(&root.join(suite::CPYTHON_VENDOR_DIR).join("Lib/test"))?;
 	check_ledger_staleness(&ledger::load_ledger(root)?, &units)?;
 	let mut merged = Scoreboard::new("cpython-full", Some(suite::cpython_revision(root)));
-	for entry in fs::read_dir(dir)? {
+	for (index, entry) in fs::read_dir(dir)?.enumerate() {
 		let path = entry?.path();
 		let part: Scoreboard = serde_json::from_reader(fs::File::open(&path)?)
 			.with_context(|| format!("invalid scoreboard {}", path.display()))?;
 		if part.suite != merged.suite || part.cpython_tag != merged.cpython_tag {
 			bail!("unexpected suite or CPython revision in {}", path.display());
+		}
+		// The floor checks the oracle's version, so carry it over; one report
+		// cannot describe shards that ran against different interpreters.
+		if index == 0 {
+			merged.cpython_version = part.cpython_version;
+		} else if part.cpython_version != merged.cpython_version {
+			bail!("CPython runtime version differs between shards in {}", path.display());
 		}
 		merged.records.extend(part.records);
 	}
@@ -839,6 +868,17 @@ pub fn retain_floor_evidence(scoreboard: &mut Scoreboard) {
 }
 
 const ABSENT: &str = "absent";
+const CPYTHON_ONLY_SCOPE_TEST: &str = "test.test_marshal.CodeTestCase.test_same_filename_used";
+const CPYTHON_ONLY_SCOPE_REGRESSION: &str =
+	"pon-conformance/corpus/cpython/marshal_function_code_shell.py";
+
+fn is_documented_cpython_only_skip(id: &str, oracle: &str, pon: &str) -> bool {
+	id == CPYTHON_ONLY_SCOPE_TEST && oracle == "ok" && pon == "skip-cpython-only"
+}
+
+fn is_equivalent_skip_outcome(oracle: &str, pon: &str) -> bool {
+	matches!(oracle, "skip" | "skip-cpython-only") && matches!(pon, "skip" | "skip-cpython-only")
+}
 
 /// Decision-table rows 8–10 given both parsed vectors.
 fn classify_vectors(
@@ -864,12 +904,26 @@ fn classify_vectors(
 			differing.push((id, ABSENT, pon_outcome));
 		}
 	}
+	let cpython_only_skips = differing
+		.iter()
+		.filter(|(id, oracle, pon)| is_documented_cpython_only_skip(id, oracle, pon))
+		.count();
+	differing.retain(|&(id, oracle, pon)| {
+		!is_documented_cpython_only_skip(id, oracle, pon) && !is_equivalent_skip_outcome(oracle, pon)
+	});
 	differing.sort_unstable();
 
 	let vectors_equal = differing.is_empty();
 	// Row 8.
 	if vectors_equal && oracle_exit == pon_exit {
-		let detail = (!oracle.values().any(|outcome| outcome == "ok")).then(|| NO_SUCCESS.to_owned());
+		let detail = if cpython_only_skips > 0 {
+			Some(format!(
+				"{cpython_only_skips} CPython-only test(s) not applicable to Pon; supported \
+				 code-shell marshal behavior is covered by `{CPYTHON_ONLY_SCOPE_REGRESSION}`"
+			))
+		} else {
+			(!oracle.values().any(|outcome| outcome == "ok")).then(|| NO_SUCCESS.to_owned())
+		};
 		return (Status::Pass, detail);
 	}
 
@@ -1029,13 +1083,27 @@ mod tests {
 		for (i, unit) in units.iter().enumerate() {
 			parts[i % 2].push(unit.dotted.clone(), Status::Pass, None);
 		}
+		for part in &mut parts {
+			part.cpython_version = Some("3.14.0".to_owned());
+		}
 		let write = |index: usize, part: &Scoreboard| {
 			fs::write(dir.join(format!("{index}.json")), part.to_json()).unwrap()
 		};
 		write(0, &parts[0]);
 		assert!(merge_shards(&root, &dir).is_err());
 		write(1, &parts[1]);
-		assert_eq!(merge_shards(&root, &dir).unwrap().pass_count(), units.len());
+		let merged = merge_shards(&root, &dir).unwrap();
+		assert_eq!(merged.pass_count(), units.len());
+		// The merged report must satisfy the version check the floor applies.
+		assert_eq!(merged.cpython_version.as_deref(), Some("3.14.0"));
+		let check = crate::ratchet::check_floor(&crate::ratchet::Floor::default_floor(), &merged);
+		assert!(check.is_ok(), "{}", check.message());
+		for version in [Some("3.14.1".to_owned()), None] {
+			let mut other = parts[1].clone();
+			other.cpython_version = version;
+			write(1, &other);
+			assert!(merge_shards(&root, &dir).is_err());
+		}
 		let mut wrong = parts[1].clone();
 		wrong.records[0]
 			.module
@@ -1179,11 +1247,12 @@ mod tests {
 
 	#[test]
 	fn outcome_block_parser_takes_last_block_and_validates() {
-		let good = b"noise\nPONTEST BEGIN test.test_x\nPONTEST ok test.test_x.T.a\nPONTEST FAIL test.test_x.T.b\nPONTEST END 2\ntrailing";
+		let good = b"noise\nPONTEST BEGIN test.test_x\nPONTEST ok test.test_x.T.a\nPONTEST FAIL test.test_x.T.b\nPONTEST skip-cpython-only test.test_x.T.c\nPONTEST END 3\ntrailing";
 		let vector = parse_outcome_block(good, "test.test_x").expect("well-formed");
-		assert_eq!(vector.len(), 2);
+		assert_eq!(vector.len(), 3);
 		assert_eq!(vector["test.test_x.T.a"], "ok");
 		assert_eq!(vector["test.test_x.T.b"], "FAIL");
+		assert_eq!(vector["test.test_x.T.c"], "skip-cpython-only");
 
 		// A test that prints a fake block: only the LAST block is parsed.
 		let doubled = b"PONTEST BEGIN test.test_x\nPONTEST ok fake\nPONTEST END 1\nPONTEST BEGIN test.test_x\nPONTEST END 0\n";
@@ -1290,6 +1359,43 @@ mod tests {
 		let (status, detail) = classify_vectors(&base, 0, &base.clone(), 1, &target, &partial);
 		assert_eq!(status, Status::Fail);
 		assert_eq!(detail.as_deref(), Some("exit mismatch: oracle=0 pon=1"));
+	}
+
+	#[test]
+	fn only_the_pinned_cpython_only_marshal_test_is_scope_limited() {
+		let empty = Ledger::default();
+		let target = unit("test.test_marshal");
+		let id = CPYTHON_ONLY_SCOPE_TEST;
+		let oracle = outcomes(&[(id, "ok")]);
+		let pon = outcomes(&[(id, "skip-cpython-only")]);
+
+		let (status, detail) = classify_vectors(&oracle, 0, &pon, 0, &target, &empty);
+		assert_eq!(status, Status::Pass);
+		assert_eq!(
+			detail.as_deref(),
+			Some(
+				"1 CPython-only test(s) not applicable to Pon; supported code-shell marshal behavior \
+				 is covered by `pon-conformance/corpus/cpython/marshal_function_code_shell.py`"
+			)
+		);
+
+		let ordinary_skip = outcomes(&[(id, "skip")]);
+		assert_eq!(classify_vectors(&oracle, 0, &ordinary_skip, 0, &target, &empty).0, Status::Fail);
+
+		let unrelated_skip =
+			outcomes(&[("test.test_marshal.CodeTestCase.other", "skip-cpython-only")]);
+		assert_eq!(classify_vectors(&oracle, 0, &unrelated_skip, 0, &target, &empty).0, Status::Fail);
+
+		let cpython_skip = outcomes(&[(id, "skip")]);
+		let pon_cpython_only_skip = outcomes(&[(id, "skip-cpython-only")]);
+		assert_eq!(
+			classify_vectors(&cpython_skip, 0, &pon_cpython_only_skip, 0, &target, &empty).0,
+			Status::Pass
+		);
+		assert_eq!(
+			classify_vectors(&pon_cpython_only_skip, 0, &pon_cpython_only_skip, 0, &target, &empty).0,
+			Status::Pass
+		);
 	}
 
 	#[test]

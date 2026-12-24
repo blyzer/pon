@@ -54,6 +54,13 @@ const HEXVERSION: i64 = (VERSION_INFO_MAJOR << 24)
 
 static SWITCH_INTERVAL_BITS: AtomicU64 = AtomicU64::new(0.005f64.to_bits());
 static DLOPEN_FLAGS: AtomicUsize = AtomicUsize::new(2);
+const DEFAULT_INT_MAX_STR_DIGITS: usize = 4300;
+const INT_STR_DIGITS_CHECK_THRESHOLD: i32 = 640;
+static INT_MAX_STR_DIGITS: AtomicUsize = AtomicUsize::new(DEFAULT_INT_MAX_STR_DIGITS);
+
+pub(crate) fn int_max_str_digits() -> usize {
+	INT_MAX_STR_DIGITS.load(Ordering::Relaxed)
+}
 
 /// The CPython structseq repr shared by the `version_info.__repr__` slot and
 /// the `sys.implementation` seed text.
@@ -181,6 +188,8 @@ pub(super) fn make_module() -> Result<*mut PyObject, String> {
 		function_attr("__breakpointhook__", sys_breakpointhook),
 		function_attr("call_tracing", sys_call_tracing),
 		function_attr("getdefaultencoding", sys_getdefaultencoding),
+		function_attr("get_int_max_str_digits", sys_get_int_max_str_digits),
+		function_attr("set_int_max_str_digits", sys_set_int_max_str_digits),
 		function_attr("getdlopenflags", sys_getdlopenflags),
 		function_attr("setdlopenflags", sys_setdlopenflags),
 		function_attr("getswitchinterval", sys_getswitchinterval),
@@ -984,8 +993,8 @@ unsafe extern "C" fn version_info_repr(argv: *mut *mut PyObject, argc: usize) ->
 //   str-conversion guards).  DOCUMENTED DIVERGENCE: the digit fields describe
 //   CPython's bignum limb layout, not pon's (i64 fast path + heap bigint);
 //   in-cohort consumers only use them to SIZE test values (`test_long`'s
-//   `SHIFT`/`BASE`), and pon does not enforce the str-digit guards
-//   (`sys.set_int_max_str_digits` is unserved).
+//   `SHIFT`/`BASE`).  Pon enforces CPython's 4300/640 decimal string limit via
+//   `sys.get_int_max_str_digits`/`sys.set_int_max_str_digits`.
 // - `thread_info`: `name='pthread'` honestly describes pon threads (std::thread
 //   over pthreads on every POSIX pon target); `lock` and `version` mirror the
 //   host oracle — Darwin CPython reports `('mutex+cond', None)`, glibc CPython
@@ -1690,12 +1699,7 @@ pub(super) unsafe extern "C" fn sys_exit(argv: *mut *mut PyObject, argc: usize) 
 	crate::abi::exc::raise_system_exit(code)
 }
 
-/// `sys.intern(string)`.
-///
-/// pon has no canonical-identity string table, so the argument itself is
-/// returned after the CPython str type check: `intern` only promises an
-/// equal string usable as a dict key, and the embedded stdlib (`collections`
-/// namedtuple) never relies on cross-call identity folding.
+/// `sys.intern(string)`: return the process-canonical string object.
 unsafe extern "C" fn sys_intern(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
 	if argc != 1 {
 		return return_null_with_error(format!("intern() takes exactly 1 argument ({argc} given)"));
@@ -1712,7 +1716,7 @@ unsafe extern "C" fn sys_intern(argv: *mut *mut PyObject, argc: usize) -> *mut P
 	if unsafe { !crate::types::int::type_name_is(value, "str") } {
 		return return_null_with_error("intern() argument must be str");
 	}
-	value
+	crate::capi::intern_python_unicode(value)
 }
 
 /// `sys.getfilesystemencoding()`: `'utf-8'`.
@@ -2266,6 +2270,53 @@ unsafe extern "C" fn sys_clear_type_descriptors(
 	unsafe { crate::abi::pon_none() }
 }
 
+unsafe extern "C" fn sys_get_int_max_str_digits(
+	_argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	if argc != 0 {
+		return raise_type_error(&format!(
+			"sys.get_int_max_str_digits() takes no arguments ({argc} given)"
+		));
+	}
+	unsafe { pon_const_int(int_max_str_digits() as i64) }
+}
+
+unsafe extern "C" fn sys_set_int_max_str_digits(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	let args = unsafe { call_args(argv, argc) };
+	if args.is_empty() {
+		return raise_type_error(
+			"set_int_max_str_digits() missing required argument 'maxdigits' (pos 1)",
+		);
+	}
+	if args.len() > 1 {
+		return raise_type_error(&format!(
+			"set_int_max_str_digits() takes at most 1 argument ({argc} given)"
+		));
+	}
+	let value =
+		unsafe { crate::types::int::to_bigint_including_bool(crate::tag::untag_arg(args[0])) };
+	let Some(value) = value else {
+		let name = unsafe { crate::types::dict::type_name(crate::tag::untag_arg(args[0])) }
+			.unwrap_or("object");
+		return raise_type_error(&format!("'{name}' object cannot be interpreted as an integer"));
+	};
+	let Some(value) = value.to_i32() else {
+		return crate::abi::exc::raise_kind_error_text(
+			ExceptionKind::OverflowError,
+			"Python int too large to convert to C int",
+		);
+	};
+	if value != 0 && value < INT_STR_DIGITS_CHECK_THRESHOLD {
+		return raise_value_error("maxdigits must be >= 640 or 0 for unlimited");
+	}
+	INT_MAX_STR_DIGITS.store(value as usize, Ordering::Relaxed);
+	unsafe { crate::abi::pon_none() }
+}
+
 unsafe extern "C" fn sys_getdefaultencoding(
 	_argv: *mut *mut PyObject,
 	argc: usize,
@@ -2367,7 +2418,13 @@ unsafe extern "C" fn sys_is_interned(argv: *mut *mut PyObject, argc: usize) -> *
 	{
 		return raise_type_error("_is_interned() argument must be str");
 	}
-	unsafe { pon_const_bool(0) }
+	unsafe {
+		pon_const_bool(if crate::capi::is_interned_python_unicode(raw) {
+			1
+		} else {
+			0
+		})
+	}
 }
 
 unsafe extern "C" fn sys_is_immortal(_argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
@@ -2440,6 +2497,47 @@ mod tests {
 	fn init_runtime() {
 		assert_eq!(unsafe { crate::abi::pon_runtime_init() }, 0);
 		pon_err_clear();
+	}
+
+	#[test]
+	fn int_max_str_digits_sys_api_validates_and_updates_limit() {
+		let _guard = test_state_lock();
+		init_runtime();
+		struct RestoreLimit(usize);
+		impl Drop for RestoreLimit {
+			fn drop(&mut self) {
+				INT_MAX_STR_DIGITS.store(self.0, Ordering::Relaxed);
+			}
+		}
+		let _restore =
+			RestoreLimit(INT_MAX_STR_DIGITS.swap(DEFAULT_INT_MAX_STR_DIGITS, Ordering::Relaxed));
+
+		let current = unsafe { sys_get_int_max_str_digits(core::ptr::null_mut(), 0) };
+		assert_eq!(
+			unsafe { crate::types::int::to_bigint_including_bool(current) }
+				.and_then(|value| value.to_usize()),
+			Some(DEFAULT_INT_MAX_STR_DIGITS),
+		);
+
+		let too_small = unsafe { crate::abi::pon_const_int(639) };
+		let mut too_small_args = [too_small];
+		assert!(unsafe { sys_set_int_max_str_digits(too_small_args.as_mut_ptr(), 1) }.is_null());
+		assert!(crate::abi::exc::pending_exception_is("ValueError"));
+		pon_err_clear();
+
+		let valid = unsafe { crate::abi::pon_const_int(640) };
+		let mut valid_args = [valid];
+		assert_eq!(unsafe { sys_set_int_max_str_digits(valid_args.as_mut_ptr(), 1) }, unsafe {
+			crate::abi::pon_none()
+		},);
+		assert_eq!(int_max_str_digits(), 640);
+
+		let disabled = unsafe { crate::abi::pon_const_int(0) };
+		let mut disabled_args = [disabled];
+		assert_eq!(unsafe { sys_set_int_max_str_digits(disabled_args.as_mut_ptr(), 1) }, unsafe {
+			crate::abi::pon_none()
+		},);
+		assert_eq!(int_max_str_digits(), 0);
 	}
 
 	#[test]

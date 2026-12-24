@@ -28,9 +28,9 @@ use pon_ir::{
 /// Options that affect AoT reachability policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReachabilityOptions {
-	/// Allow statically-reached entry/source dynamic-code sinks. Best-effort
-	/// runtime-root units may still request the optional runtime/JIT path when
-	/// their stdlib implementation needs `eval`/`exec` internally.
+	/// Select the optional dynamic runtime and allow statically-reached
+	/// entry/source dynamic-code sinks. The runtime path is also needed for
+	/// source modules created or discovered after the build.
 	pub allow_dynamic:    bool,
 	/// Longest prerequisite import chain followed from the entry module.
 	/// Modules discovered past this depth are skipped (and reported) instead
@@ -78,7 +78,8 @@ pub struct CompileUnit {
 pub struct ReachabilityReport {
 	/// Modules in deterministic discovery order. The entry module is first.
 	pub units:                    Vec<CompileUnit>,
-	/// True when `--allow-dynamic` permitted at least one reached dynamic sink.
+	/// True when the build selected the optional runtime/JIT archive, either
+	/// explicitly with `--allow-dynamic` or for a best-effort runtime unit.
 	pub requires_dynamic_runtime: bool,
 	/// Best-effort units discovered but left out of the closure, with reasons.
 	pub skipped:                  Vec<SkippedUnit>,
@@ -148,15 +149,27 @@ pub trait StaticImportResolver {
 		importer: &Path,
 		import: &StaticImport,
 	) -> Result<ImportResolution, ReachabilityError>;
+
+	/// Resolve an import from a module already classified as a best-effort
+	/// runtime-root unit. Implementations without a separate runtime search
+	/// path retain their ordinary resolution behavior.
+	fn resolve_runtime(
+		&self,
+		importer: &Path,
+		import: &StaticImport,
+	) -> Result<ImportResolution, ReachabilityError> {
+		self.resolve(importer, import)
+	}
 }
 
 /// Filesystem resolver for sibling modules and explicit search roots.
 ///
 /// Resolution mirrors the runtime import order: names the runtime serves
 /// ahead of source roots (curated native modules, C-accelerated refusals)
-/// never resolve to a file, strict roots (the importing module's directory,
+/// never resolve to a file, strict roots (the importing script's directory,
 /// then explicit roots) produce hard compile units, and runtime import roots
-/// produce best-effort units.
+/// produce best-effort units. Imports from the latter resolve only against
+/// configured roots, not against the imported package's directory.
 #[derive(Clone, Debug, Default)]
 pub struct PathImportResolver {
 	search_roots:  Vec<PathBuf>,
@@ -179,6 +192,10 @@ impl PathImportResolver {
 	/// like sibling modules.
 	#[must_use]
 	pub fn with_runtime_import_order(runtime_roots: Vec<PathBuf>, shadow: fn(&str) -> bool) -> Self {
+		let runtime_roots = runtime_roots
+			.into_iter()
+			.map(|root| fs::canonicalize(&root).unwrap_or(root))
+			.collect();
 		Self { search_roots: Vec::new(), runtime_roots, shadow: Some(shadow) }
 	}
 
@@ -208,6 +225,25 @@ impl StaticImportResolver for PathImportResolver {
 		importer: &Path,
 		import: &StaticImport,
 	) -> Result<ImportResolution, ReachabilityError> {
+		self.resolve_from(importer, import, false)
+	}
+
+	fn resolve_runtime(
+		&self,
+		importer: &Path,
+		import: &StaticImport,
+	) -> Result<ImportResolution, ReachabilityError> {
+		self.resolve_from(importer, import, true)
+	}
+}
+
+impl PathImportResolver {
+	fn resolve_from(
+		&self,
+		importer: &Path,
+		import: &StaticImport,
+		runtime_module: bool,
+	) -> Result<ImportResolution, ReachabilityError> {
 		if import.module.is_empty() {
 			return Ok(ImportResolution::Dynamic("empty import target".to_owned()));
 		}
@@ -219,9 +255,11 @@ impl StaticImportResolver for PathImportResolver {
 			)));
 		}
 
-		for root in self.candidate_roots(importer) {
-			if let Some(path) = resolve_module_under_root(&root, &import.module) {
-				return Ok(ImportResolution::Static(path));
+		if !runtime_module {
+			for root in self.candidate_roots(importer) {
+				if let Some(path) = resolve_module_under_root(&root, &import.module) {
+					return Ok(ImportResolution::Static(path));
+				}
 			}
 		}
 
@@ -262,7 +300,7 @@ pub fn module_closure_with_options(
 	let mut assigned = BTreeMap::new();
 	let mut units = Vec::new();
 	let mut skipped = Vec::new();
-	let mut requires_dynamic_runtime = false;
+	let mut requires_dynamic_runtime = options.allow_dynamic;
 
 	while let Some(pending) = worklist.pop_front() {
 		let path = canonicalize_existing(&pending.path)?;
@@ -352,6 +390,9 @@ pub fn module_closure_with_options(
 				None => ImportResolution::Unsupported(
 					"relative import outside a package is resolved (and refused) at runtime".to_owned(),
 				),
+				Some(_) if import.level == 0 && pending.best_effort => {
+					import_resolver.resolve_runtime(&path, &import)?
+				},
 				Some(_) if import.level == 0 => import_resolver.resolve(&path, &import)?,
 				Some(absolute) => package_root
 					.as_deref()
@@ -788,6 +829,45 @@ mod tests {
 	}
 
 	#[test]
+	fn absolute_import_from_runtime_package_uses_runtime_root() {
+		let root = temp_root("absolute-import-package-root");
+		let stdlib = root.join("stdlib");
+		let package = stdlib.join("importlib");
+		fs::create_dir_all(&package).expect("runtime package should be creatable");
+		let app = root.join("app.py");
+		let package_init = package.join("__init__.py");
+		let bootstrap = package.join("_bootstrap.py");
+		let package_abc = package.join("abc.py");
+		let package_internal = package.join("_abc.py");
+		let top_level_abc = stdlib.join("abc.py");
+		fs::write(&app, "import importlib\n").expect("app should be writable");
+		fs::write(&package_init, "from . import _abc\nfrom . import abc\n")
+			.expect("package init should be writable");
+		fs::write(&bootstrap, "value = 1\n").expect("bootstrap should be writable");
+		fs::write(&package_internal, "from . import _bootstrap\nimport abc\n")
+			.expect("package module should be writable");
+		fs::write(&package_abc, "value = 2\n").expect("package abc should be writable");
+		fs::write(&top_level_abc, "value = 3\n").expect("top-level abc should be writable");
+
+		let resolver = PathImportResolver::with_runtime_import_order(vec![stdlib.clone()], |_| false);
+		let units = module_closure(&app, &resolver).expect("runtime package imports should close");
+		let expected_top_level_abc =
+			canonicalize_existing(&top_level_abc).expect("top-level abc should exist");
+		let expected_package_abc =
+			canonicalize_existing(&package_abc).expect("package abc should exist");
+		let path_for = |name: &str| {
+			units
+				.iter()
+				.find(|unit| unit.module_name == name)
+				.map(|unit| unit.path.as_path())
+		};
+		assert_eq!(path_for("abc"), Some(expected_top_level_abc.as_path()));
+		assert_eq!(path_for("importlib.abc"), Some(expected_package_abc.as_path()));
+
+		let _ = fs::remove_dir_all(root);
+	}
+
+	#[test]
 	fn rejects_dynamic_sink_by_default_and_allows_with_option() {
 		let root = temp_root("dynamic");
 		fs::create_dir_all(&root).expect("temp root should be creatable");
@@ -806,6 +886,26 @@ mod tests {
 		assert!(report.requires_dynamic_runtime);
 		assert_eq!(report.units.len(), 1);
 		assert_eq!(report.units[0].dynamic_sinks.len(), 1);
+
+		let _ = fs::remove_dir_all(root);
+	}
+
+	#[test]
+	fn allow_dynamic_selects_dynamic_runtime_without_static_sink() {
+		let root = temp_root("dynamic-runtime-without-sink");
+		fs::create_dir_all(&root).expect("temp root should be creatable");
+		let app = root.join("app.py");
+		fs::write(&app, "print('runtime-created imports')\n").expect("app should be writable");
+
+		let report =
+			module_closure_with_options(&app, &PathImportResolver::default(), &ReachabilityOptions {
+				allow_dynamic: true,
+				..ReachabilityOptions::default()
+			})
+			.expect("allow_dynamic should build without a static dynamic-code sink");
+
+		assert!(report.requires_dynamic_runtime);
+		assert!(report.units[0].dynamic_sinks.is_empty());
 
 		let _ = fs::remove_dir_all(root);
 	}

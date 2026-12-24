@@ -14,9 +14,10 @@ pub const FULL_FLOOR_FILE: &str = "conformance-full-floor.json";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Floor {
-	pub cpython_tag:     String,
-	pub passing_modules: Vec<String>,
-	pub min_pass_count:  usize,
+	pub cpython_tag:          String,
+	pub cpython_runtime_line: String,
+	pub passing_modules:      Vec<String>,
+	pub min_pass_count:       usize,
 }
 
 impl Floor {
@@ -37,9 +38,10 @@ impl Floor {
 
 	pub fn default_floor() -> Self {
 		Self {
-			cpython_tag:     CPYTHON_TAG.to_owned(),
-			passing_modules: Vec::new(),
-			min_pass_count:  0,
+			cpython_tag:          CPYTHON_TAG.to_owned(),
+			cpython_runtime_line: crate::suite::CPYTHON_RUNTIME_LINE.to_owned(),
+			passing_modules:      Vec::new(),
+			min_pass_count:       0,
 		}
 	}
 
@@ -51,6 +53,10 @@ impl Floor {
 		let mut json = String::new();
 		json.push_str("{\n");
 		json.push_str(&format!("  \"cpython_tag\": \"{}\",\n", escape_json(&self.cpython_tag)));
+		json.push_str(&format!(
+			"  \"cpython_runtime_line\": \"{}\",\n",
+			escape_json(&self.cpython_runtime_line)
+		));
 		json.push_str("  \"passing_modules\": [");
 		if !modules.is_empty() {
 			json.push('\n');
@@ -71,11 +77,16 @@ pub struct FloorCheck {
 	pub regressed_modules: Vec<String>,
 	pub pass_count:        usize,
 	pub min_pass_count:    usize,
+	pub source_mismatch:   Option<String>,
+	pub runtime_mismatch:  Option<String>,
 }
 
 impl FloorCheck {
 	pub fn is_ok(&self) -> bool {
-		self.regressed_modules.is_empty() && self.pass_count >= self.min_pass_count
+		self.regressed_modules.is_empty()
+			&& self.pass_count >= self.min_pass_count
+			&& self.source_mismatch.is_none()
+			&& self.runtime_mismatch.is_none()
 	}
 
 	pub fn message(&self) -> String {
@@ -88,6 +99,12 @@ impl FloorCheck {
 		}
 		if self.pass_count < self.min_pass_count {
 			parts.push(format!("pass count {} below floor {}", self.pass_count, self.min_pass_count));
+		}
+		if let Some(mismatch) = &self.source_mismatch {
+			parts.push(mismatch.clone());
+		}
+		if let Some(mismatch) = &self.runtime_mismatch {
+			parts.push(mismatch.clone());
 		}
 		if parts.is_empty() {
 			"conformance floor satisfied".to_owned()
@@ -104,11 +121,39 @@ pub fn check_floor(floor: &Floor, scoreboard: &Scoreboard) -> FloorCheck {
 		.filter(|module| scoreboard.status_for_module(module) != Some(Status::Pass))
 		.cloned()
 		.collect::<Vec<_>>();
+	let source_mismatch = match scoreboard.cpython_tag.as_deref() {
+		Some(tag) if tag == floor.cpython_tag => None,
+		Some(tag) => Some(format!(
+			"floor expects vendored CPython source {}, report used {tag}",
+			floor.cpython_tag
+		)),
+		None => Some(format!(
+			"floor expects vendored CPython source {}, but report has no source tag",
+			floor.cpython_tag
+		)),
+	};
+	let runtime_mismatch = match scoreboard.cpython_version.as_deref() {
+		Some(version)
+			if cpython_runtime_line(version) == Some(floor.cpython_runtime_line.as_str()) =>
+		{
+			None
+		},
+		Some(version) => Some(format!(
+			"floor expects CPython {}.x runtime, report used {version}",
+			floor.cpython_runtime_line
+		)),
+		None => Some(format!(
+			"floor expects CPython {}.x runtime, but report has no runtime version",
+			floor.cpython_runtime_line
+		)),
+	};
 
 	FloorCheck {
 		regressed_modules,
 		pass_count: scoreboard.pass_count(),
 		min_pass_count: floor.min_pass_count,
+		source_mismatch,
+		runtime_mismatch,
 	}
 }
 
@@ -128,9 +173,15 @@ pub fn write_floor_from_scoreboard_at(
 	cpython_tag: &str,
 	scoreboard: &Scoreboard,
 ) -> Result<()> {
+	let cpython_runtime_line = scoreboard
+		.cpython_version
+		.as_deref()
+		.and_then(cpython_runtime_line)
+		.context("cannot update conformance floor without a validated CPython oracle version")?;
 	let passing_modules = scoreboard.passing_modules();
 	let floor = Floor {
 		cpython_tag: cpython_tag.to_owned(),
+		cpython_runtime_line: cpython_runtime_line.to_owned(),
 		min_pass_count: passing_modules.len(),
 		passing_modules,
 	};
@@ -181,9 +232,15 @@ pub fn diff_floor(floor: &Floor, scoreboard: &Scoreboard) -> String {
 
 fn parse_floor(text: &str) -> Result<Floor> {
 	let cpython_tag = parse_string_field(text, "cpython_tag")?;
+	let cpython_runtime_line = parse_string_field(text, "cpython_runtime_line")?;
 	let passing_modules = parse_string_array_field(text, "passing_modules")?;
 	let min_pass_count = parse_usize_field(text, "min_pass_count")?;
-	Ok(Floor { cpython_tag, passing_modules, min_pass_count })
+	Ok(Floor { cpython_tag, cpython_runtime_line, passing_modules, min_pass_count })
+}
+
+fn cpython_runtime_line(version: &str) -> Option<&str> {
+	let (line, patch) = version.rsplit_once('.')?;
+	patch.parse::<u32>().ok().map(|_| line)
 }
 
 fn parse_string_field(text: &str, key: &str) -> Result<String> {
@@ -337,11 +394,16 @@ mod tests {
 	#[test]
 	fn synthetic_floor_regression_catches_module_and_count_drops() {
 		let floor = Floor {
-			cpython_tag:     "v3.14.0".to_owned(),
-			passing_modules: vec!["Lib/test/test_a.py".to_owned(), "Lib/test/test_b.py".to_owned()],
-			min_pass_count:  2,
+			cpython_tag:          "v3.14.0".to_owned(),
+			cpython_runtime_line: "3.14".to_owned(),
+			passing_modules:      vec![
+				"Lib/test/test_a.py".to_owned(),
+				"Lib/test/test_b.py".to_owned(),
+			],
+			min_pass_count:       2,
 		};
 		let mut scoreboard = Scoreboard::new("cpython", Some("v3.14.0".to_owned()));
+		scoreboard.cpython_version = Some("3.14.8".to_owned());
 		scoreboard.push("Lib/test/test_a.py", Status::Pass, None);
 		scoreboard.push(
 			"Lib/test/test_b.py",
@@ -360,11 +422,13 @@ mod tests {
 	#[test]
 	fn diff_floor_reports_regressed_then_progressed_sorted() {
 		let floor = Floor {
-			cpython_tag:     "v3.14.0".to_owned(),
-			passing_modules: vec!["test.test_b".to_owned(), "test.test_a".to_owned()],
-			min_pass_count:  2,
+			cpython_tag:          "v3.14.0".to_owned(),
+			cpython_runtime_line: "3.14".to_owned(),
+			passing_modules:      vec!["test.test_b".to_owned(), "test.test_a".to_owned()],
+			min_pass_count:       2,
 		};
 		let mut scoreboard = Scoreboard::new("cpython-full", Some("v3.14.0".to_owned()));
+		scoreboard.cpython_version = Some("3.14.8".to_owned());
 		scoreboard.push("test.test_a", Status::Pass, None);
 		scoreboard.push("test.test_d", Status::Pass, None);
 		scoreboard.push("test.test_c", Status::Pass, None);
@@ -377,5 +441,41 @@ mod tests {
 			"floor-diff cpython-full: 1 regressed, 2 progressed\nfloor-diff regressed \
 			 test.test_b\nfloor-diff progressed test.test_c\nfloor-diff progressed test.test_d\n"
 		);
+	}
+
+	#[test]
+	fn floor_accepts_patch_release_but_requires_matching_source_and_runtime_line() {
+		let floor = Floor {
+			cpython_tag:          "v3.14.0".to_owned(),
+			cpython_runtime_line: "3.14".to_owned(),
+			passing_modules:      vec!["test.test_a".to_owned()],
+			min_pass_count:       1,
+		};
+		let mut scoreboard = Scoreboard::new("cpython", Some("v3.14.0".to_owned()));
+		scoreboard.cpython_version = Some("3.14.8".to_owned());
+		scoreboard.push("test.test_a", Status::Pass, None);
+
+		assert!(check_floor(&floor, &scoreboard).is_ok());
+
+		scoreboard.cpython_tag = Some("v3.14.1".to_owned());
+		scoreboard.cpython_version = Some("3.15.0".to_owned());
+		let report = check_floor(&floor, &scoreboard);
+		assert!(!report.is_ok());
+		assert!(
+			report
+				.message()
+				.contains("expects vendored CPython source v3.14.0")
+		);
+		assert!(report.message().contains("expects CPython 3.14.x runtime"));
+	}
+
+	#[test]
+	fn checked_in_floors_declare_vendored_source_and_runtime_line() {
+		let root = crate::suite::workspace_root();
+		for file in [FLOOR_FILE, "aot-parity-floor.json", FULL_FLOOR_FILE] {
+			let floor = Floor::read_or_default_at(&root, file).unwrap();
+			assert_eq!(floor.cpython_tag, CPYTHON_TAG, "{file}");
+			assert_eq!(floor.cpython_runtime_line, "3.14", "{file}");
+		}
 	}
 }

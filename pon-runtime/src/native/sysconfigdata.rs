@@ -117,6 +117,25 @@ fn build_time_vars() -> Vec<(&'static str, VarValue)> {
 		// Extensions compiled for Pon's source C-API shim use a dedicated
 		// suffix so they never masquerade as CPython ABI wheels.
 		("EXT_SUFFIX", Str(PON_EXT_SUFFIX)),
+		// POSIX capabilities exported by `posix._have_functions`; keep both
+		// metadata surfaces synchronized with the syscalls in native/os.rs.
+		("HAVE_FACCESSAT", Int(1)),
+		("HAVE_FCHMODAT", Int(1)),
+		("HAVE_FCHOWNAT", Int(1)),
+		("HAVE_FDOPENDIR", Int(1)),
+		("HAVE_FSTATAT", Int(1)),
+		("HAVE_FUTIMENS", Int(1)),
+		("HAVE_LINKAT", Int(1)),
+		("HAVE_MKDIRAT", Int(1)),
+		("HAVE_MKFIFOAT", Int(1)),
+		("HAVE_MKNODAT", Int(1)),
+		("HAVE_OPENAT", Int(1)),
+		("HAVE_PWRITEV", Int(1)),
+		("HAVE_READLINKAT", Int(1)),
+		("HAVE_RENAMEAT", Int(1)),
+		("HAVE_SYMLINKAT", Int(1)),
+		("HAVE_UNLINKAT", Int(1)),
+		("HAVE_UTIMENSAT", Int(1)),
 		("INCLUDEPY", Str(PON_INCLUDEPY)),
 		(
 			"LDSHARED",

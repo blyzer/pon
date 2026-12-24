@@ -594,9 +594,8 @@ fn run_python_bench_gate(
 	sync_tierup: bool,
 ) -> Result<()> {
 	let scripts = bench_scripts(root, requested_modules)?;
-	if !suite::python314_available() {
-		bail!("python3.14 reference interpreter is not available")
-	}
+	let cpython_version =
+		suite::python314_version()?.context("python3.14 reference interpreter is not available")?;
 	let runner_binary = ensure_bench_runner(root, BenchRunnerProfile::Release)?;
 	let mut failures = Vec::new();
 	let pon_config = if sync_tierup {
@@ -611,8 +610,8 @@ fn run_python_bench_gate(
 	};
 
 	println!(
-		"Python comparison bench: {} kernel(s), pon {tierup_mode} vs python3.14",
-		scripts.len()
+		"Python comparison bench: {} kernel(s), pon {tierup_mode} vs CPython {cpython_version}",
+		scripts.len(),
 	);
 
 	for script in scripts {

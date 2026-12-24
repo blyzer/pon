@@ -74,6 +74,9 @@ pub fn concat(left: &[u8], right: &[u8]) -> Vec<u8> {
 /// Repeats Python bytes, treating negative counts as zero.
 #[must_use]
 pub fn repeat(bytes: &[u8], count: isize) -> Vec<u8> {
+	if bytes.is_empty() {
+		return Vec::new();
+	}
 	let count = usize::try_from(count).unwrap_or(0);
 	let mut out = Vec::with_capacity(bytes.len().saturating_mul(count));
 	for _ in 0..count {

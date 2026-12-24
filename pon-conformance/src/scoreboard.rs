@@ -31,14 +31,15 @@ pub struct Record {
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize)]
 pub struct Scoreboard {
-	pub suite:       String,
-	pub cpython_tag: Option<String>,
-	pub records:     Vec<Record>,
+	pub suite:           String,
+	pub cpython_tag:     Option<String>,
+	pub cpython_version: Option<String>,
+	pub records:         Vec<Record>,
 }
 
 impl Scoreboard {
 	pub fn new(suite: impl Into<String>, cpython_tag: Option<String>) -> Self {
-		Self { suite: suite.into(), cpython_tag, records: Vec::new() }
+		Self { suite: suite.into(), cpython_tag, cpython_version: None, records: Vec::new() }
 	}
 
 	pub fn push(&mut self, module: impl Into<String>, status: Status, detail: Option<String>) {
@@ -90,6 +91,10 @@ impl Scoreboard {
 			.expect("write to String cannot fail");
 		if let Some(tag) = &self.cpython_tag {
 			write!(json, ",\n  \"cpython_tag\": \"{}\"", escape_json(tag))
+				.expect("write to String cannot fail");
+		}
+		if let Some(version) = &self.cpython_version {
+			write!(json, ",\n  \"cpython_version\": \"{}\"", escape_json(version))
 				.expect("write to String cannot fail");
 		}
 		json.push_str(",\n  \"summary\": {\n");
@@ -157,6 +162,7 @@ mod tests {
 	#[test]
 	fn scoreboard_serializes_statuses_and_escapes_details() {
 		let mut scoreboard = Scoreboard::new("cpython", Some("v3.14.0".to_owned()));
+		scoreboard.cpython_version = Some("3.14.8".to_owned());
 		scoreboard.push("Lib/test/test_pass.py", Status::Pass, None);
 		scoreboard.push(
 			"Lib/test/test_quote\".py",
@@ -173,6 +179,7 @@ mod tests {
 
 		assert!(json.contains("\"suite\": \"cpython\""));
 		assert!(json.contains("\"cpython_tag\": \"v3.14.0\""));
+		assert!(json.contains("\"cpython_version\": \"3.14.8\""));
 		assert!(json.contains("\"pass\": 1"));
 		assert!(json.contains("\"excluded\": 1"));
 		assert!(json.contains("\"unsupported\": 1"));

@@ -719,7 +719,7 @@ unsafe fn call_truth_hook(
 }
 
 /// Extracts a non-negative length from a `__len__` result for truth testing.
-unsafe fn is_true_len_value(result: *mut PyObject) -> i64 {
+pub(crate) unsafe fn is_true_len_value(result: *mut PyObject) -> i64 {
 	let Some(value) =
 		(unsafe { crate::types::int::to_bigint_including_bool(crate::tag::untag_arg(result)) })
 	else {

@@ -105,6 +105,51 @@ enum UnicodeDataCache {
 	Ucs4(Box<[u32]>),
 }
 
+/// Returns the canonical interned object for a Python string, pinning the first
+/// object for process lifetime so GC cannot invalidate the shared table.
+pub(crate) fn intern_python_unicode(object: *mut PyObject) -> *mut PyObject {
+	let Some(text) = (unsafe { crate::types::type_::unicode_text(object) }) else {
+		return ptr::null_mut();
+	};
+	let mut interned = INTERNED_UNICODE
+		.lock()
+		.unwrap_or_else(|poison| poison.into_inner());
+	if let Some(&canonical) = interned.get(text) {
+		return canonical as *mut PyObject;
+	}
+	super::pin_object(object);
+	interned.insert(text.to_owned(), object as usize);
+	object
+}
+
+/// Returns whether `object` is currently the canonical object for its text.
+pub(crate) fn is_interned_python_unicode(object: *mut PyObject) -> bool {
+	let Some(text) = (unsafe { crate::types::type_::unicode_text(object) }) else {
+		return false;
+	};
+	INTERNED_UNICODE
+		.lock()
+		.unwrap_or_else(|poison| poison.into_inner())
+		.get(text)
+		.is_some_and(|&canonical| canonical == object as usize)
+}
+
+/// Returns a canonical interned string, creating and pinning it when absent.
+pub(crate) fn intern_marshal_unicode(text: &str) -> *mut PyObject {
+	if let Some(&canonical) = INTERNED_UNICODE
+		.lock()
+		.unwrap_or_else(|poison| poison.into_inner())
+		.get(text)
+	{
+		return canonical as *mut PyObject;
+	}
+	let object = unsafe { abi::pon_const_str(text.as_ptr(), text.len()) };
+	if object.is_null() {
+		return object;
+	}
+	intern_python_unicode(object)
+}
+
 impl UnicodeDataCache {
 	fn as_ptr(&self) -> *const c_void {
 		match self {

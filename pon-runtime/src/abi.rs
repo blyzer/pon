@@ -5046,7 +5046,9 @@ unsafe fn call_code_pointer(
 		let Some(mut filled) =
 			function::fill_positional_defaults(function.cast::<PyObject>(), positional, arity)
 		else {
-			return return_null_with_error(format!("function expected {arity} arguments, got {argc}"));
+			return return_null_with_type_error(format!(
+				"function expected {arity} arguments, got {argc}"
+			));
 		};
 		if code.is_null() {
 			return return_null_with_error("function code pointer is null");
@@ -6588,7 +6590,9 @@ pub fn format_object_for_print(value: *mut PyObject) -> Result<String, String> {
 				}));
 			}
 			if is_exact_type(value, runtime.long_type) {
-				return Some(Ok((*value.cast::<PyLong>()).value.to_string()));
+				let integer = crate::types::int::to_bigint(value)
+					.expect("exact long objects must expose their integer value");
+				return Some(crate::types::int::bigint_to_decimal_string(&integer));
 			}
 			if is_exact_type(value, runtime.unicode_type) {
 				let unicode = &*value.cast::<PyUnicode>();
@@ -7183,6 +7187,12 @@ fn current_global_module_context() -> Option<(u32, *mut PyObject)> {
 	current_defining_module_context().or_else(crate::import::active_module_context)
 }
 
+pub(crate) fn current_module_filename() -> Option<String> {
+	let (_, module) = current_global_module_context()?;
+	let filename = crate::import::module_object_attr(module, crate::intern::intern("__file__"))?;
+	unsafe { crate::types::type_::unicode_text(filename) }.map(str::to_owned)
+}
+
 fn module_context_registry_key(module_name: u32, module_object: *mut PyObject) -> u32 {
 	if module_object.is_null() {
 		module_name
@@ -7514,6 +7524,69 @@ mod tests {
 	}
 
 	#[test]
+	fn bool_new_returns_singletons_and_int_new_rejects_bool() {
+		let _guard = test_state_lock();
+		unsafe {
+			assert_eq!(pon_runtime_init(), 0);
+			let bool_type = crate::types::bool_::bool_type().cast::<PyObject>();
+			let bool_new = pon_get_attr(bool_type, intern("__new__"), ptr::null_mut());
+			assert!(!bool_new.is_null());
+
+			let one = pon_const_int(1);
+			let mut bool_args = [bool_type, one];
+			assert_eq!(
+				pon_call(bool_new, bool_args.as_mut_ptr(), bool_args.len()),
+				crate::types::bool_::from_bool(true),
+			);
+
+			let int_type = runtime_long_type().cast::<PyObject>();
+			let int_new = pon_get_attr(int_type, intern("__new__"), ptr::null_mut());
+			assert!(!int_new.is_null());
+			let mut int_args = [bool_type, one];
+			assert!(pon_call(int_new, int_args.as_mut_ptr(), int_args.len()).is_null());
+			assert!(exc::pending_exception_is("TypeError"));
+			pon_err_clear();
+		}
+	}
+
+	#[test]
+	fn bool_bitwise_operations_preserve_bool_for_bool_operands() {
+		let _guard = test_state_lock();
+		unsafe {
+			assert_eq!(pon_runtime_init(), 0);
+			let true_value = crate::types::bool_::from_bool(true);
+			let false_value = crate::types::bool_::from_bool(false);
+			assert_eq!(
+				number::pon_binary_op(
+					crate::abstract_op::BINARY_AND,
+					true_value,
+					true_value,
+					ptr::null_mut(),
+				),
+				true_value,
+			);
+			assert_eq!(
+				number::pon_binary_op(
+					crate::abstract_op::BINARY_OR,
+					false_value,
+					true_value,
+					ptr::null_mut(),
+				),
+				true_value,
+			);
+			assert_eq!(
+				number::pon_binary_op(
+					crate::abstract_op::BINARY_XOR,
+					true_value,
+					true_value,
+					ptr::null_mut(),
+				),
+				false_value,
+			);
+		}
+	}
+
+	#[test]
 	fn load_global_scopes_to_defining_module_over_flat_pool() {
 		let _guard = test_state_lock();
 		unsafe {
@@ -7651,6 +7724,10 @@ unsafe fn data_type_dunder_new_common(
 		return unsafe { exc::pon_raise_type_error(message.as_ptr(), message.len()) };
 	}
 	let cls_ty = cls.cast::<PyType>();
+	if owner == "int" && cls_ty == crate::types::bool_::bool_type() {
+		const MESSAGE: &str = "int.__new__(bool) is not safe, use bool.__new__()";
+		return unsafe { exc::pon_raise_type_error(MESSAGE.as_ptr(), MESSAGE.len()) };
+	}
 	let is_owner_subtype = unsafe { crate::mro::mro_entries(cls_ty) }
 		.iter()
 		.any(|entry| {
@@ -7700,6 +7777,15 @@ unsafe extern "C" fn int_dunder_new_native(argv: *mut *mut PyObject, argc: usize
 	}
 }
 
+unsafe extern "C" fn bool_dunder_new_native(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	unsafe {
+		data_type_dunder_new_common("bool", crate::native::builtins_mod::builtin_bool, argv, argc)
+	}
+}
+
 unsafe extern "C" fn str_dunder_new_native(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
 	unsafe {
 		data_type_dunder_new_common("str", crate::native::builtins_mod::builtin_str, argv, argc)
@@ -7715,6 +7801,20 @@ unsafe extern "C" fn bytes_dunder_new_native(
 	}
 }
 
+unsafe extern "C" fn bytearray_dunder_new_native(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	unsafe {
+		data_type_dunder_new_common(
+			"bytearray",
+			crate::native::builtins_mod::builtin_bytearray,
+			argv,
+			argc,
+		)
+	}
+}
+
 /// `<data type>.__repr__(self)` — repr of the receiver's canonical value
 /// (payload-subclass receivers read through their payload).
 unsafe extern "C" fn data_type_dunder_repr_native(
@@ -7726,7 +7826,10 @@ unsafe extern "C" fn data_type_dunder_repr_native(
 		Err(error) => return error,
 	};
 	let receiver = unsafe { type_::payload_subclass_value(receiver) }.unwrap_or(receiver);
-	let text = crate::native::builtins_mod::repr_text(receiver);
+	let text = match crate::native::builtins_mod::repr_text_no_dispatch(receiver) {
+		Ok(text) => text,
+		Err(()) => return ptr::null_mut(),
+	};
 	unsafe { pon_const_str(text.as_ptr(), text.len()) }
 }
 
@@ -7787,10 +7890,34 @@ fn install_data_type_dunders(runtime: &mut Runtime) {
 	let long_type = runtime.long_type;
 	let unicode_type = runtime.unicode_type;
 	let bytes_type = bytes_::bytes_type();
-	let entries: [(*mut PyType, *const u8, bool); 3] = [
+	let bool_type = bool_::bool_type();
+	let bool_new_name = crate::intern::intern("__new__");
+	if let Ok(function) = alloc_function(
+		runtime,
+		bool_dunder_new_native as *const u8,
+		crate::builtins::variadic_arity(),
+		bool_new_name,
+	) {
+		crate::types::function::mark_native_function(function);
+		let descriptor =
+			unsafe { classmethod::new_staticmethod(staticmethod_builtin_type(), function) };
+		if !descriptor.is_null() {
+			unsafe {
+				let mut dict = (*bool_type).tp_dict.cast::<type_::PyClassDict>();
+				if dict.is_null() {
+					dict = type_::new_namespace();
+					(*bool_type).tp_dict = dict.cast::<PyObject>();
+				}
+				(&mut *dict).set(bool_new_name, descriptor.cast::<PyObject>());
+				crate::sync::register_namespaced_type(bool_type);
+			}
+		}
+	}
+	let entries: [(*mut PyType, *const u8, bool); 4] = [
 		(long_type, int_dunder_new_native as *const u8, false),
 		(unicode_type, str_dunder_new_native as *const u8, true),
 		(bytes_type, bytes_dunder_new_native as *const u8, false),
+		(bytearray_::bytearray_type(), bytearray_dunder_new_native as *const u8, false),
 	];
 	for (ty, new_entry, with_str) in entries {
 		if ty.is_null() {

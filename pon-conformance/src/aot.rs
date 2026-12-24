@@ -160,6 +160,10 @@ impl AotParityReport {
 			write!(json, ",\n  \"cpython_tag\": \"{}\"", escape_json(tag))
 				.expect("write to String cannot fail");
 		}
+		if let Some(version) = &self.scoreboard.cpython_version {
+			write!(json, ",\n  \"cpython_version\": \"{}\"", escape_json(version))
+				.expect("write to String cannot fail");
+		}
 		json.push_str(",\n  \"results_file\": \"");
 		json.push_str(AOT_PARITY_RESULTS_FILE);
 		json.push_str("\",\n  \"summary\": {\n");
@@ -238,7 +242,7 @@ pub fn run_aot_suite(root: &Path, requested_modules: &[PathBuf]) -> Result<Score
 		return Ok(scoreboard);
 	}
 
-	if !suite::python314_available() {
+	let Some(cpython_version) = suite::python314_version()? else {
 		for (label, _) in modules {
 			scoreboard.push(
 				label,
@@ -247,9 +251,11 @@ pub fn run_aot_suite(root: &Path, requested_modules: &[PathBuf]) -> Result<Score
 			);
 		}
 		return Ok(scoreboard);
-	}
+	};
+	scoreboard.cpython_version = Some(cpython_version);
 
 	let pon_binary = suite::ensure_pon(root)?;
+	ensure_aot_runtime_archive(root)?;
 	let run_dir = aot_run_dir(root)?;
 	let timeout = aot_timeout();
 
@@ -284,7 +290,7 @@ pub fn run_aot_suite(root: &Path, requested_modules: &[PathBuf]) -> Result<Score
 
 		let exe =
 			run_dir.join(format!("{}-{}{}", index, safe_exe_stem(&label), env::consts::EXE_SUFFIX));
-		let build = match run_build(root, &pon_binary, &script, &exe, timeout)
+		let build = match run_build(root, &pon_binary, &script, &exe, timeout, false)
 			.with_context(|| format!("failed to spawn pon build for `{}`", script.display()))?
 		{
 			AotRun::Completed(build) => build,
@@ -353,12 +359,13 @@ pub fn run_aot_suite(root: &Path, requested_modules: &[PathBuf]) -> Result<Score
 
 pub fn check_floor(scoreboard: &Scoreboard) -> ratchet::FloorCheck {
 	let floor = ratchet::Floor {
-		cpython_tag:     suite::CPYTHON_TAG.to_owned(),
-		passing_modules: AOT_FLOOR_MODULES
+		cpython_tag:          suite::CPYTHON_TAG.to_owned(),
+		cpython_runtime_line: suite::CPYTHON_RUNTIME_LINE.to_owned(),
+		passing_modules:      AOT_FLOOR_MODULES
 			.iter()
 			.map(|module| (*module).to_owned())
 			.collect(),
-		min_pass_count:  AOT_MIN_PASS_COUNT,
+		min_pass_count:       AOT_MIN_PASS_COUNT,
 	};
 	ratchet::check_floor(&floor, scoreboard)
 }
@@ -371,9 +378,12 @@ pub fn run_aot_parity_suite(root: &Path, requested_modules: &[PathBuf]) -> Resul
 		return Ok(report);
 	}
 
+	let cpython_version = suite::python314_version()?;
+	report.scoreboard.cpython_version = cpython_version.clone();
+	let python_available = cpython_version.is_some();
 	let pon_binary = suite::ensure_pon(root)?;
+	ensure_aot_runtime_archive(root)?;
 	let run_dir = aot_run_dir(root)?;
-	let python_available = suite::python314_available();
 	let timeout = aot_timeout();
 
 	for (index, (label, script)) in modules.into_iter().enumerate() {
@@ -387,7 +397,7 @@ pub fn run_aot_parity_suite(root: &Path, requested_modules: &[PathBuf]) -> Resul
 			python_available,
 			timeout,
 		);
-		report.push(record);
+		report.push(sanitize_aot_record(root, record));
 	}
 
 	Ok(report)
@@ -397,6 +407,14 @@ pub fn write_aot_parity_results(root: &Path, report: &AotParityReport) -> Result
 	let path = root.join(AOT_PARITY_RESULTS_FILE);
 	fs::write(&path, report.to_json())
 		.with_context(|| format!("failed to write `{}`", path.display()))
+}
+
+fn sanitize_aot_record(root: &Path, mut record: AotParityRecord) -> AotParityRecord {
+	let root = root.to_string_lossy();
+	if let Some(detail) = record.detail.as_mut() {
+		*detail = detail.replace(root.as_ref(), "<repo>");
+	}
+	record
 }
 
 fn aot_parity_modules(
@@ -454,7 +472,7 @@ fn classify_aot_parity_module(
 
 	let exe =
 		run_dir.join(format!("{}-{}{}", index, safe_exe_stem(&label), env::consts::EXE_SUFFIX));
-	let build = match run_build(root, pon_binary, &script, &exe, timeout) {
+	let build = match run_build(root, pon_binary, &script, &exe, timeout, false) {
 		Ok(AotRun::Completed(build)) => build,
 		Ok(AotRun::TimedOut) => {
 			return AotParityRecord::new(
@@ -512,21 +530,63 @@ fn classify_aot_parity_module(
 	};
 
 	if is_runtime_panic(&aot) {
+		let detail = diff_report(&label, "AoT executable", &aot, "python3.14", &reference);
 		return AotParityRecord::new(
 			label.clone(),
 			AotParityStatus::Error,
-			Some(diff_report(&label, "AoT executable", &aot, "python3.14", &reference)),
+			Some(append_reachability_warnings(&detail, &build.stderr, &aot.stderr)),
 		);
+	}
+	if let Some(detail) = dynamic_loader_refusal(&aot) {
+		return AotParityRecord::new(label, AotParityStatus::Refused, Some(detail));
 	}
 
 	if aot == reference {
 		AotParityRecord::new(label, AotParityStatus::Pass, None)
 	} else {
+		let detail = diff_report(&label, "AoT executable", &aot, "python3.14", &reference);
 		AotParityRecord::new(
 			label.clone(),
 			AotParityStatus::Fail,
-			Some(diff_report(&label, "AoT executable", &aot, "python3.14", &reference)),
+			Some(append_reachability_warnings(&detail, &build.stderr, &aot.stderr)),
 		)
+	}
+}
+
+fn dynamic_loader_refusal(result: &RunResult) -> Option<String> {
+	let stderr = String::from_utf8_lossy(&result.stderr);
+	(result.exit != 0 && stderr.contains("requires the host JIT loader")).then(|| {
+		"default static AoT does not include the dynamic source-module loader; rebuild with \
+		 --allow-dynamic to embed it"
+			.to_owned()
+	})
+}
+
+fn append_reachability_warnings(
+	detail: &str,
+	build_stderr: &[u8],
+	runtime_stderr: &[u8],
+) -> String {
+	let missing_modules = String::from_utf8_lossy(runtime_stderr)
+		.split("module '")
+		.skip(1)
+		.filter_map(|part| part.split_once('\'').map(|(name, _)| name.to_owned()))
+		.collect::<Vec<_>>();
+	let build_stderr = String::from_utf8_lossy(build_stderr);
+	let warnings = build_stderr
+		.lines()
+		.filter(|line| line.contains("warning: not embedding runtime-root module"))
+		.filter(|line| {
+			missing_modules
+				.iter()
+				.any(|name| line.contains(&format!("`{name}`")))
+		})
+		.map(str::trim)
+		.collect::<Vec<_>>();
+	if warnings.is_empty() {
+		detail.to_owned()
+	} else {
+		format!("{detail}\n  build reachability warnings:\n    {}", warnings.join("\n    "))
 	}
 }
 
@@ -590,6 +650,39 @@ fn aot_run_dir(root: &Path) -> Result<PathBuf> {
 	Ok(dir)
 }
 
+fn ensure_aot_runtime_archive(root: &Path) -> Result<()> {
+	let output = Command::new("cargo")
+		.args(["build", "--quiet", "-p", "pon-runtime"])
+		.current_dir(root)
+		.output()
+		.context("failed to spawn cargo build for AoT runtime archives")?;
+	if !output.status.success() {
+		anyhow::bail!(
+			"failed to build AoT runtime archives\nstdout={:?}\nstderr={:?}",
+			String::from_utf8_lossy(&output.stdout),
+			String::from_utf8_lossy(&output.stderr),
+		);
+	}
+	Ok(())
+}
+
+#[cfg(test)]
+fn ensure_dynamic_aot_runtime_archive(root: &Path) -> Result<()> {
+	let output = Command::new("cargo")
+		.args(["build", "--quiet", "-p", "pon-aot-dynamic"])
+		.current_dir(root)
+		.output()
+		.context("failed to spawn cargo build for dynamic AoT runtime archive")?;
+	if !output.status.success() {
+		anyhow::bail!(
+			"failed to build dynamic AoT runtime archive\nstdout={:?}\nstderr={:?}",
+			String::from_utf8_lossy(&output.stdout),
+			String::from_utf8_lossy(&output.stderr),
+		);
+	}
+	Ok(())
+}
+
 /// Outcome of a wall-clock-bounded aot-suite subprocess (`run_bounded`).
 enum AotRun {
 	Completed(RunResult),
@@ -634,24 +727,35 @@ fn run_build(
 	script: &Path,
 	exe: &Path,
 	timeout: Duration,
+	allow_dynamic: bool,
 ) -> Result<AotRun> {
-	run_bounded(
-		Command::new(pon_binary)
-			.arg("build")
-			.arg(script)
-			.arg("-o")
-			.arg(exe)
-			.current_dir(root),
-		timeout,
-	)
+	let mut command = Command::new(pon_binary);
+	command.arg("build").arg(script);
+	if allow_dynamic {
+		command.arg("--allow-dynamic");
+	}
+	command.arg("-o").arg(exe).current_dir(root);
+	run_bounded(&mut command, timeout)
 }
 
 fn run_executable_without_pon(root: &Path, exe: &Path, timeout: Duration) -> Result<AotRun> {
+	run_executable_with_ponpath(root, exe, None, timeout)
+}
+
+fn run_executable_with_ponpath(
+	root: &Path,
+	exe: &Path,
+	ponpath: Option<&Path>,
+	timeout: Duration,
+) -> Result<AotRun> {
 	let mut command = Command::new(exe);
 	command
 		.env_clear()
 		.env("PATH", "/usr/bin:/bin")
 		.current_dir(root);
+	if let Some(ponpath) = ponpath {
+		command.env("PONPATH", ponpath);
+	}
 	if let Some(home) = env::var_os("HOME") {
 		command.env("HOME", home);
 	}
@@ -754,8 +858,9 @@ print(add(2, 3))
 			.path()
 			.join(format!("hello_no_class{}", std::env::consts::EXE_SUFFIX));
 		let pon_binary = suite::ensure_pon(&root).expect("build pon for AoT regression");
+		ensure_aot_runtime_archive(&root).expect("build AoT runtime archive");
 
-		let build = match run_build(&root, &pon_binary, &script, &exe, aot_timeout())
+		let build = match run_build(&root, &pon_binary, &script, &exe, aot_timeout(), false)
 			.expect("spawn pon build")
 		{
 			AotRun::Completed(build) => build,
@@ -792,6 +897,83 @@ print(add(2, 3))
 	}
 
 	#[test]
+	fn dynamic_aot_loads_source_modules_created_at_runtime() {
+		let root = suite::workspace_root();
+		let fixture_dir = TempDir::new("pon-conformance-aot-dynamic-import");
+		let script = root.join("pon-conformance/corpus/cpython/relative_import_function_scope.py");
+		let exe = fixture_dir
+			.path()
+			.join(format!("relative_import_function_scope{}", std::env::consts::EXE_SUFFIX));
+		let pon_binary = suite::ensure_pon(&root).expect("build pon for dynamic AoT regression");
+		ensure_dynamic_aot_runtime_archive(&root).expect("build dynamic AoT runtime archive");
+
+		let build = match run_build(&root, &pon_binary, &script, &exe, aot_timeout(), true)
+			.expect("spawn dynamic pon build")
+		{
+			AotRun::Completed(build) => build,
+			AotRun::TimedOut => panic!("dynamic pon build timed out"),
+		};
+		assert_eq!(
+			build.exit,
+			0,
+			"dynamic AoT build failed: stdout={} stderr={}",
+			String::from_utf8_lossy(&build.stdout),
+			String::from_utf8_lossy(&build.stderr)
+		);
+
+		let aot = match run_executable_without_pon(&root, &exe, aot_timeout())
+			.expect("run dynamic AoT executable")
+		{
+			AotRun::Completed(aot) => aot,
+			AotRun::TimedOut => panic!("dynamic AoT executable timed out"),
+		};
+		let cpython = suite::run_python314(&root, &script).expect("run CPython reference");
+		assert_eq!(aot.exit, cpython.exit, "dynamic AoT exit differs from CPython");
+		assert_eq!(aot.stdout, cpython.stdout, "dynamic AoT stdout differs from CPython");
+		assert_eq!(aot.stderr, cpython.stderr, "dynamic AoT stderr differs from CPython");
+	}
+
+	#[test]
+	fn dynamic_aot_executes_dynamic_code_refused_by_default() {
+		let root = suite::workspace_root();
+		let fixture_dir = TempDir::new("pon-conformance-aot-dynamic-code");
+		let pon_binary = suite::ensure_pon(&root).expect("build pon for dynamic AoT cases");
+		ensure_dynamic_aot_runtime_archive(&root).expect("build dynamic AoT runtime archive");
+		let import_root = root.join("pon-conformance/corpus/cpython");
+
+		for name in ["dynexec", "exec_into_module_dict", "kwargs_recordless"] {
+			let script = import_root.join(format!("{name}.py"));
+			let exe = fixture_dir
+				.path()
+				.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+			let build = match run_build(&root, &pon_binary, &script, &exe, aot_timeout(), true)
+				.expect("spawn dynamic pon build")
+			{
+				AotRun::Completed(build) => build,
+				AotRun::TimedOut => panic!("dynamic pon build timed out for {name}"),
+			};
+			assert_eq!(
+				build.exit,
+				0,
+				"dynamic AoT build failed for {name}: stdout={} stderr={}",
+				String::from_utf8_lossy(&build.stdout),
+				String::from_utf8_lossy(&build.stderr)
+			);
+
+			let aot = match run_executable_with_ponpath(&root, &exe, Some(&import_root), aot_timeout())
+				.expect("run dynamic AoT executable")
+			{
+				AotRun::Completed(aot) => aot,
+				AotRun::TimedOut => panic!("dynamic AoT executable timed out for {name}"),
+			};
+			let cpython = suite::run_python314(&root, &script).expect("run CPython reference");
+			assert_eq!(aot.exit, cpython.exit, "dynamic AoT exit differs for {name}");
+			assert_eq!(aot.stdout, cpython.stdout, "dynamic AoT stdout differs for {name}");
+			assert_eq!(aot.stderr, cpython.stderr, "dynamic AoT stderr differs for {name}");
+		}
+	}
+
+	#[test]
 	fn run_bounded_kills_hung_subprocess_at_deadline() {
 		let mut command = Command::new("/bin/sleep");
 		command.arg("30");
@@ -819,6 +1001,30 @@ print(add(2, 3))
 		assert_eq!(timeout_from(Some(" 90 ")), Duration::from_secs(90));
 		assert_eq!(timeout_from(Some("0")), Duration::from_secs(AOT_DEFAULT_TIMEOUT_SECS));
 		assert_eq!(timeout_from(Some("junk")), Duration::from_secs(AOT_DEFAULT_TIMEOUT_SECS));
+	}
+
+	#[test]
+	fn aot_report_details_are_portable_and_keep_relevant_reachability_warnings() {
+		let root = Path::new("/workspace/pon");
+		let record = AotParityRecord::new(
+			"corpus/example.py".to_owned(),
+			AotParityStatus::Fail,
+			Some("warning at /workspace/pon/pon-conformance/corpus/example.py".to_owned()),
+		);
+		let record = sanitize_aot_record(root, record);
+		assert_eq!(
+			record.detail.as_deref(),
+			Some("warning at <repo>/pon-conformance/corpus/example.py")
+		);
+
+		let detail = append_reachability_warnings(
+			"AoT executable failed importing inspect",
+			b"pon: warning: not embedding runtime-root module `inspect` (unsupported)\n\
+			  pon: warning: not embedding runtime-root module `importlib` (unsupported)\n",
+			b"ImportError: embedded module 'inspect' returned NULL\n",
+		);
+		assert!(detail.contains("not embedding runtime-root module `inspect`"));
+		assert!(!detail.contains("runtime-root module `importlib`"));
 	}
 
 	struct TempDir {
@@ -853,5 +1059,23 @@ print(add(2, 3))
 		fn drop(&mut self) {
 			let _ = std::fs::remove_dir_all(&self.path);
 		}
+	}
+
+	#[test]
+	fn runtime_source_loader_requirement_is_classified_as_refusal() {
+		let refused = RunResult {
+			stdout: Vec::new(),
+			stderr: b"ImportError: pure-Python module 'pkg.mod' requires the host JIT loader\n"
+				.to_vec(),
+			exit:   1,
+		};
+		assert!(dynamic_loader_refusal(&refused).is_some());
+
+		let unrelated =
+			RunResult { stderr: b"ImportError: No module named 'pkg'\n".to_vec(), ..refused.clone() };
+		assert!(dynamic_loader_refusal(&unrelated).is_none());
+
+		let successful = RunResult { exit: 0, ..refused };
+		assert!(dynamic_loader_refusal(&successful).is_none());
 	}
 }

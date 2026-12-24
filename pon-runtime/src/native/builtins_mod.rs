@@ -1192,7 +1192,7 @@ pub unsafe extern "C" fn builtin_len(argv: *mut *mut PyObject, argc: usize) -> *
 	};
 	match length(args[0]) {
 		Ok(value) => unsafe { abi::pon_const_int(value) },
-		Err(message) => fail(message),
+		Err(message) => fail_preserving(message),
 	}
 }
 
@@ -1416,7 +1416,7 @@ pub unsafe extern "C" fn builtin_format(argv: *mut *mut PyObject, argc: usize) -
 	}
 	match abi::str_::format_object_with_spec(args[0], &spec) {
 		Ok(text) => alloc_str(&text),
-		Err(message) => fail(message),
+		Err(message) => fail_preserving(message),
 	}
 }
 
@@ -1839,7 +1839,10 @@ pub unsafe extern "C" fn builtin_bool(argv: *mut *mut PyObject, argc: usize) -> 
 			Ok(value) => unsafe { abi::number::pon_const_bool(i32::from(value)) },
 			Err(message) => fail_preserving(message),
 		},
-		_ => fail(format!("bool() expected at most 1 argument, got {}", args.len())),
+		_ => abi::exc::raise_kind_error_text(
+			crate::types::exc::ExceptionKind::TypeError,
+			&format!("bool() expected at most 1 argument, got {}", args.len()),
+		),
 	}
 }
 
@@ -2426,7 +2429,7 @@ pub(crate) fn repr_text_no_dispatch(object: *mut PyObject) -> Result<String, ()>
 		});
 	}
 	if let Some(value) = unsafe { crate::types::int::to_bigint(object) } {
-		return Ok(value.to_string());
+		return crate::types::int::bigint_to_decimal_string(&value).map_err(|_| ());
 	}
 	if let Some(value) = object_to_i64(object) {
 		return Ok(value.to_string());
@@ -3134,11 +3137,9 @@ fn length(object: *mut PyObject) -> Result<i64, String> {
 				if result.is_null() {
 					return Err("__len__ call failed".to_owned());
 				}
-				let Some(len) = object_to_i64(result) else {
-					return Err("__len__ must return an int".to_owned());
-				};
-				if len < 0 {
-					return Err("__len__ returned a negative value".to_owned());
+				let len = crate::abstract_op::is_true_len_value(result);
+				if crate::thread_state::pon_err_occurred() {
+					return Err("__len__ result validation failed".to_owned());
 				}
 				return Ok(len);
 			}

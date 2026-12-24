@@ -1,7 +1,7 @@
 //! Native `_io` module seed plus the `open()` file-object backing store.
 
 use std::{
-	collections::HashMap,
+	collections::{HashMap, HashSet},
 	fs::{File, OpenOptions},
 	io::{Read, Seek, SeekFrom, Write},
 	ptr,
@@ -381,12 +381,47 @@ static BYTES_IO_TYPE: LazyLock<usize> = LazyLock::new(|| {
 			unsafe {
 				(*namespace).set(intern("__module__"), module);
 				(*namespace).set(intern("__doc__"), doc_object);
+				let new = bytesio_dunder_new_function();
+				if !new.is_null() {
+					(*namespace).set(intern("__new__"), new);
+				}
+				let init = abi::pon_make_function(
+					bytesio_init_entry as *const u8,
+					VARIADIC_ARITY,
+					intern("__init__"),
+				);
+				if !init.is_null() {
+					crate::types::function::mark_native_method_descriptor(init);
+					(*namespace).set(intern("__init__"), init);
+				}
+				let readinto = abi::pon_make_function(
+					bytesio_readinto_method as *const u8,
+					VARIADIC_ARITY,
+					intern("readinto"),
+				);
+				if !readinto.is_null() {
+					crate::types::function::mark_native_method_descriptor(readinto);
+					(*namespace).set(intern("readinto"), readinto);
+				}
 			}
 			ty.tp_dict = namespace.cast::<PyObject>();
+			crate::sync::register_namespaced_type(&*ty);
 		}
 	}
 	Box::into_raw(ty) as usize
 });
+
+static BYTES_IO_INSTANCES: LazyLock<std::sync::Mutex<HashSet<usize>>> =
+	LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+
+/// Identifies native BytesIO allocations whose payload does not have the
+/// generic `PyHeapInstance` prefix, including instances of Python subclasses.
+pub(crate) fn is_bytesio_instance(object: *mut PyObject) -> bool {
+	BYTES_IO_INSTANCES
+		.lock()
+		.unwrap_or_else(|poison| poison.into_inner())
+		.contains(&(object as usize))
+}
 
 fn bytesio_type() -> *mut PyType {
 	*BYTES_IO_TYPE as *mut PyType
@@ -403,8 +438,11 @@ unsafe fn as_bytesio<'a>(object: *mut PyObject) -> Option<&'a mut PyBytesIO> {
 	if ty.is_null() {
 		return None;
 	}
-	// SAFETY: NULL was rejected above; the type check gates the downcast.
-	(unsafe { (*object).ob_type } == ty).then(|| unsafe { &mut *object.cast::<PyBytesIO>() })
+	// SAFETY: The object must carry the BytesIO base payload at offset zero;
+	// Pon's builtin-layout subclass path preserves that prefix for subclasses.
+	let actual = unsafe { (*object).ob_type };
+	(actual == ty || unsafe { crate::mro::is_subtype(actual.cast_mut(), ty.cast_mut()) })
+		.then(|| unsafe { &mut *object.cast::<PyBytesIO>() })
 }
 
 /// Registers one freshly-derived live view with its exporter (called from the
@@ -645,9 +683,89 @@ fn bio_optional_size(object: Option<*mut PyObject>) -> Result<Option<i64>, BioEr
 	})
 }
 
-/// `tp_new` for `_io.BytesIO(initial_bytes=b"")`.
+fn bytesio_dunder_new_function() -> *mut PyObject {
+	let names = [intern("cls"), intern("initial_bytes")];
+	let params = abi::ParamSpec {
+		names:                 names.as_ptr(),
+		total_param_count:     2,
+		positional_only_count: 1,
+		positional_count:      1,
+		keyword_only_count:    0,
+		varargs_name:          0,
+		varkw_name:            0,
+	};
+	let code = abi::CodeInfo {
+		entry:         bytesio_dunder_new_entry as *const u8,
+		params:        &params,
+		name_interned: intern("__new__"),
+		n_locals:      2,
+		n_feedback:    0,
+		flags:         0,
+	};
+	let mut defaults = [unsafe { abi::str_::pon_const_bytes(ptr::null(), 0) }];
+	let function = unsafe {
+		abi::call::pon_make_function_full(
+			&code,
+			defaults.as_mut_ptr(),
+			defaults.len(),
+			ptr::null(),
+			ptr::null_mut(),
+			0,
+			ptr::null(),
+			ptr::null_mut(),
+			0,
+		)
+	};
+	if !function.is_null() {
+		crate::types::function::mark_native_function(function);
+	}
+	function
+}
+
+unsafe extern "C" fn bytesio_dunder_new_entry(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	let args = match unsafe { argv_slice(argv, argc) } {
+		Ok(args) if args.len() == 2 => args,
+		Ok(args) => {
+			return raise_type_error(&format!("__new__() takes 2 arguments ({} given)", args.len()));
+		},
+		Err(message) => return raise_type_error(&message),
+	};
+	if !unsafe { type_::is_type_object(args[0]) } {
+		return raise_type_error("BytesIO.__new__(X): X is not a type object");
+	}
+	let cls = args[0].cast::<PyType>();
+	let initial = crate::tag::untag_arg(args[1]);
+	let data = if is_none(initial) {
+		Vec::new()
+	} else {
+		match bytes_like_bytes(initial) {
+			Ok(data) => data,
+			Err(error) => return raise_bio(error),
+		}
+	};
+	allocate_bytesio(cls, data)
+}
+
+fn allocate_bytesio(cls: *mut PyType, data: Vec<u8>) -> *mut PyObject {
+	let object = Box::into_raw(Box::new(PyBytesIO {
+		ob_base: PyObjectHeader::new(cls),
+		buffer:  Some(data),
+		pos:     0,
+		exports: 0,
+	}))
+	.cast::<PyObject>();
+	BYTES_IO_INSTANCES
+		.lock()
+		.unwrap_or_else(|poison| poison.into_inner())
+		.insert(object as usize);
+	object
+}
+
 unsafe extern "C" fn bytesio_new(
-	_cls: *mut PyType,
+	cls: *mut PyType,
 	args: *mut PyObject,
 	kwargs: *mut PyObject,
 ) -> *mut PyObject {
@@ -695,13 +813,13 @@ unsafe extern "C" fn bytesio_new(
 			Err(error) => return raise_bio(error),
 		},
 	};
-	Box::into_raw(Box::new(PyBytesIO {
-		ob_base: PyObjectHeader::new(bytesio_type()),
-		buffer:  Some(data),
-		pos:     0,
-		exports: 0,
-	}))
-	.cast::<PyObject>()
+	allocate_bytesio(cls, data)
+}
+
+unsafe extern "C" fn bytesio_init_entry(_argv: *mut *mut PyObject, _argc: usize) -> *mut PyObject {
+	// `tp_new` validates and copies the initial buffer; initialization has no
+	// additional state to apply.
+	unsafe { abi::pon_none() }
 }
 
 unsafe extern "C" fn bytesio_getattro(object: *mut PyObject, name: *mut PyObject) -> *mut PyObject {
@@ -4304,6 +4422,7 @@ unsafe extern "C" fn open_code_entry(argv: *mut *mut PyObject, argc: usize) -> *
 		Err(OpenError::Type(message)) => raise_type_error(&message),
 		Err(OpenError::Value(message)) => raise_value_error(&message),
 		Err(OpenError::Io(message)) => raise_io_error(&message),
+		Err(OpenError::Errno(errno, path)) => crate::native::raise_errno(errno, Some(&path)),
 		Err(OpenError::Pending) => ptr::null_mut(),
 	}
 }
@@ -4350,6 +4469,7 @@ pub(super) unsafe extern "C" fn builtin_open(
 		Err(OpenError::Type(message)) => raise_type_error(&message),
 		Err(OpenError::Value(message)) => raise_value_error(&message),
 		Err(OpenError::Io(message)) => raise_io_error(&message),
+		Err(OpenError::Errno(errno, path)) => crate::native::raise_errno(errno, Some(&path)),
 		Err(OpenError::Pending) => ptr::null_mut(),
 	}
 }
@@ -4400,12 +4520,12 @@ fn fspath_coerce(obj: *mut PyObject) -> Result<Option<std::path::PathBuf>, OpenE
 	}
 	let ty = unsafe { (*raw).ob_type.cast_mut() };
 	if unsafe { type_::unicode_text(raw) }.is_none()
-		&& !bytes_::is_bytes_type(ty)
+		&& !super::os::bytes_path(raw)
 		&& unsafe { crate::descr::lookup_in_type(ty, crate::intern::intern("__fspath__")) }.is_null()
 	{
 		return Ok(None);
 	}
-	let bytes = super::os::path_bytes(raw).map_err(|_| OpenError::Pending)?;
+	let bytes = super::os::path_bytes(raw, "open").map_err(|_| OpenError::Pending)?;
 	if bytes.contains(&0) {
 		return Err(OpenError::Value("embedded null byte".to_owned()));
 	}
@@ -4702,16 +4822,8 @@ fn open_host_file(path: &std::path::Path, mode: &OpenMode) -> Result<File, OpenE
 	if let Err(message) = guard.leave() {
 		return Err(OpenError::Io(format!("OSError: {message}")));
 	}
-	opened.map_err(|error| {
-		let path = path.display();
-		if error.kind() == std::io::ErrorKind::AlreadyExists {
-			OpenError::Io(format!("FileExistsError: [Errno 17] File exists: '{path}'"))
-		} else if error.kind() == std::io::ErrorKind::NotFound {
-			OpenError::Io(format!("FileNotFoundError: [Errno 2] No such file or directory: '{path}'"))
-		} else {
-			OpenError::Io(format!("OSError: {error}"))
-		}
-	})
+	opened
+		.map_err(|error| OpenError::Errno(error.raw_os_error().unwrap_or(libc::EIO), path.to_string_lossy().into_owned()))
 }
 
 fn alloc_file(
@@ -6152,6 +6264,7 @@ enum OpenError {
 	Type(String),
 	Value(String),
 	Io(String),
+	Errno(i32, String),
 	Pending,
 }
 
