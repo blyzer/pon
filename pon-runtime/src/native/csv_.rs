@@ -514,7 +514,7 @@ fn dialects_dict() -> *mut PyObject {
 		if object.is_null() {
 			return object;
 		}
-		*slot = object as usize;
+		*slot = crate::gcroot::pin_static(object) as usize;
 	}
 	*slot as *mut PyObject
 }

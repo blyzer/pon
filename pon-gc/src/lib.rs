@@ -523,6 +523,8 @@ pub struct Heap {
 	bytes_since_collect: AtomicUsize,
 	/// Estimated live bytes: alloc adds, sweep subtracts reclaimed blocks.
 	live_bytes:          AtomicUsize,
+	/// Bytes the last collection reached from its roots.
+	reachable_bytes:     AtomicUsize,
 }
 
 impl Heap {
@@ -533,6 +535,7 @@ impl Heap {
 			state:               Mutex::new(HeapState::new()),
 			bytes_since_collect: AtomicUsize::new(0),
 			live_bytes:          AtomicUsize::new(0),
+			reachable_bytes:     AtomicUsize::new(0),
 		}
 	}
 
@@ -568,6 +571,19 @@ impl Heap {
 	#[must_use]
 	pub fn live_bytes(&self) -> usize {
 		self.live_bytes.load(Ordering::Relaxed)
+	}
+
+	/// Bytes the last collection reached from its roots (lock-free), zero
+	/// before the first one.
+	///
+	/// Unlike the survivors of the sweep, this leaves out garbage that only
+	/// outlived the cycle because it was allocated since the previous one or
+	/// was waiting for its finalizer. An automatic trigger must scale with
+	/// this number: scaling with the survivors makes garbage postpone its own
+	/// collection, and the heap then grows without bound.
+	#[must_use]
+	pub fn reachable_bytes(&self) -> usize {
+		self.reachable_bytes.load(Ordering::Relaxed)
 	}
 
 	/// A point-in-time census of the heap, grouped by registered type.
@@ -688,6 +704,10 @@ impl Heap {
 		}
 
 		drain_marks(&mut state);
+		// Measured before the finalizer wave below marks dead objects too.
+		self
+			.reachable_bytes
+			.store(state.marked_bytes(), Ordering::Relaxed);
 
 		// Finalization-deferred-free: an unreached allocation whose type
 		// carries a not-yet-run finalizer is resurrected for THIS cycle as a
@@ -1186,6 +1206,26 @@ impl HeapState {
 			});
 		}
 		pending
+	}
+
+	/// Block bytes of every object marked so far in this cycle.
+	fn marked_bytes(&self) -> usize {
+		let small: usize = self
+			.spans
+			.iter()
+			.flatten()
+			.map(|span| {
+				let marked: u32 = span.mark_bits.iter().map(|word| word.count_ones()).sum();
+				marked as usize * span.elem_size as usize
+			})
+			.sum();
+		let large: usize = self
+			.large
+			.iter()
+			.filter(|large| large.color.is_reached())
+			.map(|large| large.size)
+			.sum();
+		small + large
 	}
 
 	fn set_finalized(&mut self, location: ObjectLocation) {
@@ -2023,6 +2063,28 @@ mod tests {
 		assert_eq!(heap.lock_state().live_object_count(), 8192);
 		heap.collect(&mut Roots(Vec::new()));
 		assert_eq!(heap.lock_state().live_object_count(), 0);
+	}
+
+	#[test]
+	fn reachable_bytes_leave_out_young_and_finalizer_pending_garbage() {
+		unsafe extern "C" fn finalize(_object: *mut u8) {}
+
+		let heap = Heap::new();
+		heap.register_type(TYPE_ID, type_info(16, Some(finalize)));
+		assert_eq!(heap.reachable_bytes(), 0);
+		let kept = heap.alloc(16, TYPE_ID);
+		let kept_large = heap.alloc(1 << 20, TYPE_ID);
+		for _ in 0..1000 {
+			let _ = heap.alloc(16, TYPE_ID);
+		}
+		let expected = 16 + large_layout(1 << 20).size();
+		// The garbage survives the first cycle because it is young and the
+		// second because its finalizer runs, but it is never reachable.
+		for survivors in [1002, 1002, 2] {
+			heap.collect(&mut Roots(vec![kept, kept_large]));
+			assert_eq!(heap.lock_state().live_object_count(), survivors);
+			assert_eq!(heap.reachable_bytes(), expected);
+		}
 	}
 
 	#[test]

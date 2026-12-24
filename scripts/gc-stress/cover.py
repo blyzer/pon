@@ -374,6 +374,31 @@ def c_unread_local_with_weakref():
         return [x().v for x in refs]
     return (unread(), many())
 
+def c_cached_functions():
+    results = []
+    for _ in range(6):
+        churn()
+        results.append(int.from_bytes(bytes([1, 2])))
+        results.append(bool.from_bytes(b"\x01"))
+    return results
+
+def c_ranges():
+    it = iter(range(2, 40, 7))
+    big = iter(range(2**70, 2**70 + 3))
+    kept = [range(i, i + 3) for i in range(5)]
+    first = (next(it), next(big) - 2**70)
+    churn()
+    total = 0
+    for i in range(3):
+        for j in range(2**65, 2**65 + 2):
+            churn()
+            total += i + j - 2**65
+    part = range(100)[10:20:3]
+    churn()
+    rev = reversed(range(4))
+    churn()
+    return (first, list(it), [b - 2**70 for b in big], [list(r) for r in kept], total, list(part), part, list(rev))
+
 CASES = [n for n in dir() if n.startswith("c_")]
 if len(sys.argv) > 1:
     CASES = [c for c in CASES if c == sys.argv[1]]

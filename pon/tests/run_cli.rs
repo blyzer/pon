@@ -264,6 +264,79 @@ fn last_heap_objects(report: &str) -> usize {
 		.unwrap_or_else(|| panic!("no heap object count in: {report}"))
 }
 
+/// Functions cached in Rust statics are referenced by nothing the collector
+/// can see. `int.from_bytes` used to be freed a few collections in, after
+/// which calling it crashed or ran whatever reused its memory.
+const CACHED_FUNCTIONS: &str = r#"import gc, sys
+
+for _ in range(6):
+    junk = [(lambda: i) for i in range(2000)]
+    gc.collect()
+    assert int.from_bytes(bytes([1, 2])) == 258
+    assert bool.from_bytes(b"\x01") is True
+    assert sys._jit.is_enabled() in (True, False)
+print("ok")
+"#;
+
+#[test]
+fn run_keeps_functions_cached_in_statics_alive_across_gc() {
+	let dir = TempDir::new("pon-run-cached-functions");
+	let script = dir.path().join("cached.py");
+	fs::write(&script, CACHED_FUNCTIONS).expect("write cached-function fixture");
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(&script)
+		.env("PON_GC_POISON", "1")
+		.output()
+		.expect("run pon cached functions");
+	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+	assert_eq!(output.stdout.as_slice(), b"ok\n");
+}
+
+/// Every `for i in range(n)` creates a range and an iterator. They used to be
+/// immortal leaked boxes, invisible to the heap census, so this watches the
+/// process itself: once warm, more loops must not cost more memory.
+#[cfg(target_os = "linux")]
+const RANGE_LOOPS: &str = r#"import gc
+
+def resident_kib():
+    with open("/proc/self/status") as status:
+        for line in status:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+
+def loops():
+    total = 0
+    for _ in range(10000):
+        for i in range(3):
+            total += i
+    for _ in range(4):
+        gc.collect()
+    return total
+
+assert [loops() for _ in range(4)] == [30000] * 4
+before = resident_kib()
+assert [loops() for _ in range(6)] == [30000] * 6
+print(resident_kib() - before)
+"#;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_reclaims_ranges_and_their_iterators() {
+	let dir = TempDir::new("pon-run-reclaim-ranges");
+	let script = dir.path().join("ranges.py");
+	fs::write(&script, RANGE_LOOPS).expect("write range fixture");
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(&script)
+		.output()
+		.expect("run pon range loops");
+	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+	let stdout = String::from_utf8_lossy(&output.stdout);
+	let growth: i64 = stdout.trim().parse().expect("growth in KiB");
+	assert!(growth < 10 * 1024, "60,000 rounds of range loops kept {growth} KiB");
+}
+
 /// Deques and native iterators are GC allocations: thousands of short-lived
 /// ones must not stay in the heap (they used to be immortal leaked boxes that
 /// were pinned, with everything they referenced, for the life of the process).

@@ -100,7 +100,7 @@ fn list_singleton(slot: &Mutex<usize>) -> Result<*mut PyObject, String> {
 		if list.is_null() {
 			return Err("failed to allocate gc list".to_owned());
 		}
-		*slot = list as usize;
+		*slot = crate::gcroot::pin_static(list) as usize;
 	}
 	Ok(*slot as *mut PyObject)
 }
