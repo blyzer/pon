@@ -230,6 +230,14 @@ pub unsafe extern "C" fn builtin_format(argv: *mut *mut PyObject, argc: usize) -
 		return ptr::null_mut();
 	}
 	let spec = unsafe { object_to_string(spec_object) }.unwrap_or_default();
+	if abi::surrogate::has(args[0])
+		&& unsafe { crate::object::is_exact_type(args[0], abi::runtime_unicode_type()) }
+	{
+		if spec.is_empty() {
+			return args[0];
+		}
+		return raise_value_error("unsupported format specifier on surrogate string");
+	}
 
 	// A `__format__` resolving to object's default carrier is "no user
 	// override": the carrier rejects every non-empty spec, while the native
@@ -267,6 +275,11 @@ pub unsafe extern "C" fn builtin_chr(argv: *mut *mut PyObject, argc: usize) -> *
 	let Some(code) = value.to_u32() else {
 		return raise_value_error("chr() arg not in range(0x110000)");
 	};
+	if (0xdc80..=0xdcff).contains(&code) {
+		let mut raw = Vec::new();
+		crate::abi::surrogate::push_byte(&mut raw, code as u8);
+		return crate::abi::surrogate::alloc(raw);
+	}
 	let Some(ch) = char::from_u32(code) else {
 		return raise_value_error("chr() arg not in range(0x110000)");
 	};
@@ -298,6 +311,13 @@ pub unsafe extern "C" fn builtin_ord(argv: *mut *mut PyObject, argc: usize) -> *
 					));
 				}
 				return int::from_i64(i64::from(bytes[0]));
+			}
+		}
+	}
+	if let Some(raw) = crate::abi::surrogate::raw(args[0]) {
+		if raw.len() == 3 {
+			if let Some(byte) = crate::abi::surrogate::escaped_byte(&raw) {
+				return int::from_i64(0xdc00 + i64::from(byte));
 			}
 		}
 	}

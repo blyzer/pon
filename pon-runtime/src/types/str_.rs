@@ -605,6 +605,10 @@ pub fn repr_string_list(items: &[String]) -> String {
 /// CPython-shaped `repr(str)` for representative ASCII and Unicode text.
 #[must_use]
 pub fn repr(text: &str) -> String {
+	repr_with_bytes(text, None)
+}
+
+pub(crate) fn repr_with_bytes(text: &str, raw: Option<&[u8]>) -> String {
 	let contains_single = text.contains('\'');
 	let contains_double = text.contains('"');
 	let quote = if contains_single && !contains_double {
@@ -614,7 +618,12 @@ pub fn repr(text: &str) -> String {
 	};
 	let mut out = String::with_capacity(text.len() + 2);
 	out.push(quote);
-	for ch in text.chars() {
+	for (offset, ch) in text.char_indices() {
+		if let Some(byte) = raw.and_then(|data| crate::abi::surrogate::escaped_byte(&data[offset..]))
+		{
+			out.push_str(&format!("\\udc{byte:02x}"));
+			continue;
+		}
 		match ch {
 			'\\' => out.push_str("\\\\"),
 			'\'' if quote == '\'' => out.push_str("\\'"),

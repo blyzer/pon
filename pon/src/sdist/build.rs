@@ -114,11 +114,8 @@ impl<I: PackageIndex + ?Sized> SdistBuilder for Pep517Builder<'_, I> {
 			.build_backend
 			.as_deref()
 			.unwrap_or(DEFAULT_BUILD_BACKEND);
-		let can_use_fixture_bridge = can_use_flit_fixture_bridge(
-			request,
-			build_backend,
-			fixture_bridge_enabled(),
-		);
+		let can_use_fixture_bridge =
+			can_use_flit_fixture_bridge(request, build_backend, fixture_bridge_enabled());
 		if can_use_fixture_bridge {
 			let wheel_path = materialize_flit_fixture_wheel(
 				&source_root,
@@ -186,15 +183,26 @@ fn can_use_flit_fixture_bridge(
 		&& request.version == "0.1.0"
 }
 
+/// Name of the process-wide opt-in for the flit fixture bridge.
+const FIXTURE_BRIDGE_ENV: &str = "PON_TEST_ALLOW_FIXTURE_BRIDGE";
+
 fn fixture_bridge_enabled() -> bool {
+	// Unit tests build the fixture in parallel; reading a shared environment
+	// variable there raced with tests that set and removed it, so they take
+	// the bridge unconditionally. Every other build reads the opt-in.
 	#[cfg(test)]
 	{
 		true
 	}
 	#[cfg(not(test))]
 	{
-		std::env::var_os("PON_TEST_ALLOW_FIXTURE_BRIDGE").is_some()
+		fixture_bridge_from_env(std::env::var_os(FIXTURE_BRIDGE_ENV).as_deref())
 	}
+}
+
+/// The opt-in is the variable's presence, whatever its value.
+fn fixture_bridge_from_env(value: Option<&std::ffi::OsStr>) -> bool {
+	value.is_some()
 }
 
 fn build_system_or_default(pyproject: &PyProject) -> BuildSystem {
@@ -903,5 +911,22 @@ mod tests {
 		let wrong_name = BuildRequest { normalized_name: "other", ..request };
 		assert!(!can_use_flit_fixture_bridge(&wrong_name, "flit_core.buildapi", true));
 		let _ = fs::remove_dir_all(root);
+	}
+
+	#[test]
+	fn fixture_bridge_opt_in_is_the_variable_being_present() {
+		// Pure function over a value, so no test touches the process
+		// environment and the parallel sdist tests stay independent.
+		assert!(!fixture_bridge_from_env(None));
+		assert!(fixture_bridge_from_env(Some(std::ffi::OsStr::new("1"))));
+		assert!(fixture_bridge_from_env(Some(std::ffi::OsStr::new(""))));
+		assert_eq!(FIXTURE_BRIDGE_ENV, "PON_TEST_ALLOW_FIXTURE_BRIDGE");
+	}
+
+	#[test]
+	fn unit_tests_take_the_fixture_bridge_without_the_environment() {
+		// The race fix: under `cfg(test)` the decision never reads the
+		// environment, so another test removing the variable cannot flip it.
+		assert!(fixture_bridge_enabled());
 	}
 }

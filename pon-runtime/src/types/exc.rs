@@ -45,6 +45,12 @@ pub struct PyBaseException {
 	pub suppress_context: bool,
 }
 
+// Keep the public pon_capi/err.h exception layout in sync.
+const _: () = assert!(
+	core::mem::offset_of!(PyBaseException, suppress_context)
+		== size_of::<PyObjectHeader>() + 9 * size_of::<usize>()
+);
+
 impl PyBaseException {
 	/// Builds an exception object payload for `ty`.
 	#[must_use]

@@ -21,6 +21,7 @@ use super::{
 };
 use crate::{
 	abi::{self, CodeInfo, ParamSpec, pon_get_iter, pon_iter_next},
+	gcroot::HeldRoots,
 	intern::intern,
 	object::{PyObject, PyObjectHeader, PyType},
 	thread_state::{pon_err_clear, pon_err_occurred},
@@ -332,19 +333,33 @@ fn alloc_dialect(config: DialectConfig) -> *mut PyObject {
 		.cast::<PyObject>()
 }
 
+impl HeldRoots for CsvWriter {
+	unsafe fn held_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
+		push(self.file);
+	}
+}
+
+impl HeldRoots for CsvReader {
+	unsafe fn held_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
+		push(self.iter);
+	}
+}
+
 fn alloc_writer(file: *mut PyObject, dialect: DialectConfig) -> *mut PyObject {
-	Box::into_raw(Box::new(CsvWriter { ob_base: PyObjectHeader::new(writer_type()), file, dialect }))
-		.cast::<PyObject>()
+	crate::gcroot::alloc_traced(CsvWriter {
+		ob_base: PyObjectHeader::new(writer_type()),
+		file,
+		dialect,
+	})
 }
 
 fn alloc_reader(iter: *mut PyObject, dialect: DialectConfig) -> *mut PyObject {
-	Box::into_raw(Box::new(CsvReader {
+	crate::gcroot::alloc_traced(CsvReader {
 		ob_base: PyObjectHeader::new(reader_type()),
 		iter,
 		dialect,
 		line_num: 0,
-	}))
-	.cast::<PyObject>()
+	})
 }
 
 unsafe fn as_dialect<'a>(object: *mut PyObject) -> Option<&'a CsvDialect> {

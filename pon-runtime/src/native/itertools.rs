@@ -26,7 +26,7 @@ use super::{builtins_mod::VARIADIC_ARITY, install_module};
 use crate::{
 	abi::{self, pon_call, pon_get_iter, pon_iter_next},
 	abstract_op::{self, BINARY_ADD, RICH_EQ},
-	gcroot::{HeldRoots, RootRegistry},
+	gcroot::HeldRoots,
 	intern::intern,
 	object::{PyObject, PyObjectHeader, PyType, UnaryFunc},
 	thread_state::{pon_err_clear, thread_state_lock},
@@ -363,20 +363,11 @@ unsafe extern "C" fn iterator_iter_method(argv: *mut *mut PyObject, argc: usize)
 	unsafe { *argv }
 }
 
-/// Every itertools iterator allocation, for GC root reporting: the leaked
-/// boxes hold source iterators, callables, and saved values that live on the
-/// GC heap and are invisible to marking (`crate::gcroot`).  Objects are
-/// immortal, so the registry only grows.
-static REGISTRY: RootRegistry = RootRegistry::new();
-
-/// References held by live itertools iterators.  Consumed by
-/// `crate::abi::collect` while the runtime lock is held.
-pub(crate) fn gc_held_roots() -> Vec<*mut PyObject> {
-	REGISTRY.held_roots()
-}
-
-fn alloc_object<T: HeldRoots>(value: T) -> *mut PyObject {
-	REGISTRY.register::<T>(Box::into_raw(Box::new(value)).cast::<PyObject>())
+/// Allocates an itertools iterator on the GC heap: its source iterators,
+/// callables and saved values are traced, and an unreferenced iterator is
+/// reclaimed (`crate::gcroot::alloc_traced`).
+fn alloc_object<T: HeldRoots + 'static>(value: T) -> *mut PyObject {
+	crate::gcroot::alloc_traced(value)
 }
 
 // GC-held references per iterator layout.  Exhausted iterators null their
@@ -538,6 +529,20 @@ impl HeldRoots for PyItertoolsGrouper {
 		push(self.tgtkey);
 	}
 }
+impl Drop for PyItertoolsTee {
+	fn drop(&mut self) {
+		// SAFETY: `shared` stays allocated until its last owner drops, and the
+		// collector finalizes dead clones one at a time.
+		let shared = unsafe { &mut *self.shared };
+		shared.positions[self.slot] = TEE_CLOSED;
+		shared.owners -= 1;
+		if shared.owners == 0 {
+			// SAFETY: No clone remains; the box came from `Box::into_raw`.
+			drop(unsafe { Box::from_raw(self.shared) });
+		}
+	}
+}
+
 impl HeldRoots for PyItertoolsTee {
 	unsafe fn held_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
 		// SAFETY: `shared` is a leaked box owned jointly by the sibling
@@ -1995,8 +2000,15 @@ struct TeeShared {
 	exhausted: bool,
 	buffer:    VecDeque<*mut PyObject>,
 	base:      usize,
+	/// Per-clone read position; a collected clone's slot is [`TEE_CLOSED`] so
+	/// it no longer holds back the shared buffer.
 	positions: Vec<usize>,
+	/// Clones still alive; the last one to be collected frees this box.
+	owners:    usize,
 }
+
+/// Position marker for a clone that has been collected.
+const TEE_CLOSED: usize = usize::MAX;
 
 #[repr(C)]
 struct PyItertoolsTee {
@@ -2061,6 +2073,7 @@ unsafe extern "C" fn itertools_tee(argv: *mut *mut PyObject, argc: usize) -> *mu
 		buffer: VecDeque::new(),
 		base: 0,
 		positions: vec![0; n],
+		owners: n,
 	}));
 	let mut clones = Vec::with_capacity(n);
 	for slot in 0..n {
@@ -2105,6 +2118,7 @@ unsafe extern "C" fn tee_next(object: *mut PyObject) -> *mut PyObject {
 		.positions
 		.iter()
 		.copied()
+		.filter(|&position| position != TEE_CLOSED)
 		.min()
 		.unwrap_or(shared.base);
 	while shared.base < slowest {

@@ -27,6 +27,9 @@ pub const FT_SAFEPOINT_POLL: &str = "pon_safepoint_poll";
 /// Generated-code write-barrier helper.
 pub const FT_GC_WRITE_BARRIER: &str = "pon_gc_write_barrier";
 
+/// Generated-code write-barrier helper for a run of consecutive slots.
+pub const FT_GC_WRITE_BARRIER_RANGE: &str = "pon_gc_write_barrier_range";
+
 /// Generated-code stop-request query helper.
 pub const FT_GC_STOP_REQUESTED: &str = "pon_gc_stop_requested";
 
@@ -278,17 +281,13 @@ mod tests {
 		let baseline = compiled_entry_clif(&ir_module, false);
 		let optimized = compiled_entry_clif(&ir_module, true);
 
-		let payload_offset = crate::optimizing::pylong_value_offset_i32(
-			jit_module().target_config().pointer_type().bytes() as usize,
-		)
-		.expect("PyLong payload offset fits CLIF offset");
 		assert!(
-			!baseline.contains(&format!("+{payload_offset}")),
+			!baseline.contains("sshr.i64"),
 			"baseline entry should stay on the boxed lowering path:\n{baseline}"
 		);
 		assert!(
-			optimized.contains(&format!("+{payload_offset}")),
-			"optimized entry should unbox the PyLong payload in the typed fast path:\n{optimized}"
+			optimized.contains("sshr.i64"),
+			"optimized entry should untag the integer in the typed fast path:\n{optimized}"
 		);
 		assert!(
 			optimized.contains("brif"),

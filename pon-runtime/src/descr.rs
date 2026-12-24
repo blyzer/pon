@@ -2304,10 +2304,11 @@ mod tests {
 		let ptr = &raw mut STR_TYPE;
 		unsafe { (*ptr).ob_base.ob_type = ptr };
 		Box::into_raw(Box::new(PyUnicode {
-			ob_base:   crate::object::PyObjectHeader::new(ptr),
-			len:       text.len(),
-			data:      text.as_ptr(),
-			owns_data: false,
+			ob_base:        crate::object::PyObjectHeader::new(ptr),
+			len:            text.len(),
+			data:           text.as_ptr(),
+			owns_data:      false,
+			has_surrogates: false,
 		}))
 		.cast::<PyObject>()
 	}

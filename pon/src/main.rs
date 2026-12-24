@@ -7,6 +7,10 @@ use std::{
 
 use pon::run::{SystemExitRequested, UncaughtExceptionReported};
 
+#[cfg(feature = "alloc-stats")]
+#[global_allocator]
+static ALLOC: pon_runtime::allocstats::CountingAlloc = pon_runtime::allocstats::CountingAlloc;
+
 fn main() -> ExitCode {
 	match pon::cli::run_from_env() {
 		Ok(()) => ExitCode::SUCCESS,

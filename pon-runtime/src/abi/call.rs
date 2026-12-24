@@ -403,7 +403,10 @@ pub unsafe extern "C" fn pon_make_cell(value: *mut PyObject) -> *mut PyObject {
 		if value.is_null() {
 			return return_null_with_error("cannot create closure cell from NULL");
 		}
-		cell::new_cell(value).cast::<PyObject>()
+		match cell::alloc_cell(value) {
+			Ok(cell) => cell.cast::<PyObject>(),
+			Err(message) => return_null_with_error(message),
+		}
 	})
 }
 

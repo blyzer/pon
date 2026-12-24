@@ -21,6 +21,9 @@ pub(crate) fn lower_load_local(
 	exception_exit: ir::Block,
 ) -> Result<ir::Value, CodegenError> {
 	let value = load_local(builder, state, slot)?;
+	if state.bound_params.get(slot as usize).copied().unwrap_or(false) {
+		return Ok(value);
+	}
 	Ok(call_pyobject_helper(builder, helpers.load_local, &[value], ptr_ty, exception_exit))
 }
 

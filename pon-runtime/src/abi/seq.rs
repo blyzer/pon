@@ -1950,6 +1950,9 @@ fn py_hash(object: *mut PyObject) -> Result<isize, String> {
 			// CPython seed-0 value parity, shared with the dict/set paths
 			// (`crate::pyhash`): keeps tuple hashes containing str lanes
 			// bit-identical to CPython.
+			if unicode.has_surrogates {
+				return Ok(crate::pyhash::unicode_hash(text, unicode.canonical_bytes()) as isize);
+			}
 			return Ok(crate::pyhash::str_hash(text) as isize);
 		}
 		if is_exact_type(object, runtime.none_type) {

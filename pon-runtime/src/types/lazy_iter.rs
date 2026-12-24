@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 
 use crate::{
 	abi,
-	gcroot::{HeldRoots, RootRegistry},
+	gcroot::HeldRoots,
 	object::{PyObject, PyObjectHeader, PyType},
 	thread_state::{pon_err_clear, thread_state_lock},
 };
@@ -138,21 +138,12 @@ fn plain_type(name: &'static str, size: usize) -> *mut PyType {
 	Box::into_raw(Box::new(PyType::new(ptr::null(), name, size)))
 }
 
-/// Every lazy-iterator / options-carrier allocation, for GC root reporting:
-/// the leaked boxes hold source iterators, callables, and option values that
-/// live on the GC heap and are invisible to marking (`crate::gcroot`).
-/// Objects are immortal, so the registry only grows.  `PyZipStrictMarker`
-/// holds no references and is never registered.
-static REGISTRY: RootRegistry = RootRegistry::new();
-
-/// References held by live lazy iterators and option carriers.  Consumed by
-/// `crate::abi::collect` while the runtime lock is held.
-pub(crate) fn gc_held_roots() -> Vec<*mut PyObject> {
-	REGISTRY.held_roots()
-}
-
-fn alloc<T: HeldRoots>(value: T) -> *mut PyObject {
-	REGISTRY.register::<T>(Box::into_raw(Box::new(value)).cast::<PyObject>())
+/// Allocates a lazy iterator or options carrier on the GC heap: its sources,
+/// callables and option values are traced, and an unreferenced one is
+/// reclaimed (`crate::gcroot::alloc_traced`).  `PyZipStrictMarker` holds no
+/// references and stays a leaked box.
+fn alloc<T: HeldRoots + 'static>(value: T) -> *mut PyObject {
+	crate::gcroot::alloc_traced(value)
 }
 
 impl HeldRoots for PyMap {
