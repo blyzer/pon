@@ -44,44 +44,47 @@ pub fn install_slice_slots(ty: &mut PyType) {
 	ty.tp_richcmp = Some(slice_richcmp);
 }
 
+/// Compares slices as `(start, stop, step)` tuples, like CPython.
 unsafe extern "C" fn slice_richcmp(
 	left: *mut PyObject,
 	right: *mut PyObject,
 	op: c_int,
 ) -> *mut PyObject {
+	use crate::abstract_op::{RICH_EQ, RICH_GE, RICH_LE, RICH_NE, rich_compare};
 	let left_type = unsafe { (*left).ob_type };
-	let left = unsafe { &*left.cast::<PySlice>() };
-	let is_slice = unsafe { is_exact_type(right, left_type) };
-	let equal = if is_slice {
-		let right = unsafe { &*right.cast::<PySlice>() };
-		let mut equal = true;
-		for (left, right) in
-			[left.start, left.stop, left.step]
-				.into_iter()
-				.zip([right.start, right.stop, right.step])
-		{
-			if left == right {
-				continue;
-			}
-			let result =
-				unsafe { crate::abstract_op::rich_compare(crate::abstract_op::RICH_EQ, left, right) };
-			if result.is_null() {
-				return ptr::null_mut();
-			}
-			if !unsafe { crate::types::bool_::to_bool(result) }.unwrap_or(false) {
-				equal = false;
-				break;
-			}
-		}
-		equal
-	} else {
-		false
-	};
-	match op {
-		2 => crate::types::bool_::from_bool(equal),
-		3 => crate::types::bool_::from_bool(!equal),
-		_ => ptr::null_mut(),
+	if !unsafe { is_exact_type(right, left_type) } {
+		return unsafe { crate::abi::pon_not_implemented() };
 	}
+	let Ok(op) = u8::try_from(op) else {
+		return unsafe { crate::abi::pon_not_implemented() };
+	};
+	let left = unsafe { &*left.cast::<PySlice>() };
+	let right = unsafe { &*right.cast::<PySlice>() };
+	for (left, right) in
+		[left.start, left.stop, left.step]
+			.into_iter()
+			.zip([right.start, right.stop, right.step])
+	{
+		if left == right {
+			continue;
+		}
+		let equal = unsafe { rich_compare(RICH_EQ, left, right) };
+		if equal.is_null() {
+			return ptr::null_mut();
+		}
+		match unsafe { crate::abi::pon_is_true(equal) } {
+			0 => {},
+			1 => continue,
+			_ => return ptr::null_mut(),
+		}
+		// The first unequal pair decides the result.
+		return match op {
+			RICH_EQ => crate::types::bool_::from_bool(false),
+			RICH_NE => crate::types::bool_::from_bool(true),
+			_ => unsafe { rich_compare(op, left, right) },
+		};
+	}
+	crate::types::bool_::from_bool(matches!(op, RICH_EQ | RICH_LE | RICH_GE))
 }
 
 unsafe extern "C" fn slice_getattro(object: *mut PyObject, name: *mut PyObject) -> *mut PyObject {

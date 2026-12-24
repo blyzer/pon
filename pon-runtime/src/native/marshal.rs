@@ -11,7 +11,7 @@ use std::{
 };
 
 use num_bigint::{BigInt, Sign};
-use num_traits::{Signed, ToPrimitive, Zero};
+use num_traits::ToPrimitive;
 
 use super::install_module;
 use crate::{
@@ -294,12 +294,10 @@ impl Decoder {
 
 	fn length(&mut self) -> Result<usize, DecodeError> {
 		let count = self.i32()?;
-		let count = usize::try_from(count)
-			.map_err(|_| DecodeError::Invalid("negative marshal object length".to_owned()))?;
-		if count > MAX_CONTAINER_ITEMS {
-			return Err(DecodeError::Invalid("marshal object is too large".to_owned()));
-		}
-		Ok(count)
+		// Only containers have an item limit. Text and bytes may be as long as
+		// `dumps` can write, and `ensure` reads them without trusting the length.
+		usize::try_from(count)
+			.map_err(|_| DecodeError::Invalid("negative marshal object length".to_owned()))
 	}
 
 	fn string(&mut self, count: usize) -> Result<Vec<u8>, DecodeError> {
@@ -482,22 +480,35 @@ impl Decoder {
 			.ok_or_else(|| DecodeError::Invalid("invalid marshal long integer".to_owned()))?;
 		let count = usize::try_from(count)
 			.map_err(|_| DecodeError::Invalid("invalid marshal long integer".to_owned()))?;
-		if count > MAX_CONTAINER_ITEMS {
-			return Err(DecodeError::Invalid("marshal integer is too large".to_owned()));
-		}
-		let mut value = BigInt::zero();
-		let mut last_digit = 0u16;
-		for index in 0..count {
-			let digit = u16::from_le_bytes(self.take(2)?.try_into().map_err(|_| DecodeError::Eof)?);
+		// Repack the 15-bit digits into 32-bit words in one pass.
+		let digits = self.take(
+			count
+				.checked_mul(2)
+				.ok_or_else(|| DecodeError::Invalid("marshal data size overflow".to_owned()))?,
+		)?;
+		let mut words = Vec::with_capacity(count / 2 + 1);
+		let mut pending = 0_u64;
+		let mut pending_bits = 0;
+		let mut last_digit = 0;
+		for pair in digits.chunks_exact(2) {
+			let digit = u16::from_le_bytes([pair[0], pair[1]]);
 			if digit > 0x7fff {
 				return Err(DecodeError::Invalid("invalid marshal long digit".to_owned()));
 			}
 			last_digit = digit;
-			value += BigInt::from(digit) << (index * 15);
+			pending |= u64::from(digit) << pending_bits;
+			pending_bits += 15;
+			if pending_bits >= 32 {
+				words.push(pending as u32);
+				pending >>= 32;
+				pending_bits -= 32;
+			}
 		}
+		words.push(pending as u32);
 		if count != 0 && last_digit == 0 {
 			return Err(DecodeError::Invalid("non-normalized marshal long integer".to_owned()));
 		}
+		let mut value = BigInt::from(num_bigint::BigUint::new(words));
 		if signed_count < 0 {
 			value = -value;
 		}
@@ -1050,8 +1061,7 @@ fn encode_int(value: &BigInt, output: &mut Vec<u8>) -> Result<(), String> {
 		return Ok(());
 	}
 	output.push(b'l');
-	let absolute = value.abs();
-	let count = usize::try_from((absolute.bits() + 14) / 15)
+	let count = usize::try_from(value.bits().div_ceil(15))
 		.map_err(|_| "integer too large to marshal".to_owned())?;
 	let count = i32::try_from(count).map_err(|_| "integer too large to marshal".to_owned())?;
 	let signed_count = if value.sign() == Sign::Minus {
@@ -1060,11 +1070,22 @@ fn encode_int(value: &BigInt, output: &mut Vec<u8>) -> Result<(), String> {
 		count
 	};
 	output.extend_from_slice(&signed_count.to_le_bytes());
-	for index in 0..count as usize {
-		let digit = ((&absolute >> (index * 15)) & BigInt::from(0x7fff_u16))
-			.to_u16()
-			.ok_or_else(|| "integer digit out of range".to_owned())?;
-		output.extend_from_slice(&digit.to_le_bytes());
+	// Repack the 32-bit words into 15-bit digits in one pass.
+	let mut remaining = count as usize;
+	let mut pending = 0_u64;
+	let mut pending_bits = 0;
+	for word in value.iter_u32_digits() {
+		pending |= u64::from(word) << pending_bits;
+		pending_bits += 32;
+		while pending_bits >= 15 && remaining > 0 {
+			output.extend_from_slice(&((pending & 0x7fff) as u16).to_le_bytes());
+			pending >>= 15;
+			pending_bits -= 15;
+			remaining -= 1;
+		}
+	}
+	if remaining > 0 {
+		output.extend_from_slice(&((pending & 0x7fff) as u16).to_le_bytes());
 	}
 	Ok(())
 }
@@ -1854,5 +1875,21 @@ mod tests {
 		let data = b"[\x80\x96\x98\x00".repeat(MAX_DEPTH - 1);
 		let mut decoder = Decoder::from_bytes(&data, true);
 		assert!(matches!(decoder.value(0), Err(DecodeError::Eof)));
+	}
+
+	#[test]
+	fn integers_round_trip_across_digit_boundaries() {
+		for bits in [31, 32, 44, 45, 46, 59, 60, 61, 63, 64, 95, 96, 480, 481, 9001] {
+			let power: BigInt = BigInt::from(1) << bits;
+			for value in [power.clone(), power - 1_i32] {
+				for value in [value.clone(), -value] {
+					let encoded = encode(&MarshalValue::Int(value.clone()), 5).expect("encode");
+					let mut decoder = Decoder::from_bytes(&encoded, true);
+					assert!(
+						matches!(decoder.value(0), Ok(MarshalValue::Int(decoded)) if decoded == value)
+					);
+				}
+			}
+		}
 	}
 }

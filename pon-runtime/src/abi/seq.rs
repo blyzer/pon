@@ -660,7 +660,9 @@ fn return_null_with_sequence_error(message: String) -> *mut PyObject {
 		|| message == "sequence index is out of range for this platform"
 	{
 		super::exc::raise_index_error_text(&message)
-	} else if message == "slice step cannot be zero" {
+	} else if message == "slice step cannot be zero"
+		|| message.starts_with("attempt to assign sequence of size ")
+	{
 		raise_typed(ExceptionKind::ValueError, &message)
 	} else if message.starts_with("expected int, got ") {
 		raise_typed(ExceptionKind::TypeError, &message)
@@ -1348,7 +1350,7 @@ fn list_assign_slice_raw(
 	drop(current_guard);
 	if indices.step == 1 {
 		let start = indices.start as usize;
-		let stop = indices.stop as usize;
+		let stop = indices.stop.max(indices.start) as usize;
 		current.splice(start..stop, replacement);
 		return replace_list_contents(list, &current);
 	}
@@ -2138,7 +2140,7 @@ unsafe extern "C" fn list_repeat_slot(
 	let items = unsafe { (&*object.cast::<PyList>()).as_slice() };
 	let values = match repeated_values(items, count) {
 		Ok(values) => values,
-		Err(message) => return return_null_with_error(message),
+		Err(message) => return raise_typed(ExceptionKind::MemoryError, &message),
 	};
 	match with_runtime(|runtime| alloc_list_from_slice(runtime, &values)) {
 		Some(Ok(object)) => object,
@@ -2160,7 +2162,7 @@ unsafe extern "C" fn tuple_repeat_slot(
 	};
 	let values = match repeated_values(items, count) {
 		Ok(values) => values,
-		Err(message) => return return_null_with_error(message),
+		Err(message) => return raise_typed(ExceptionKind::MemoryError, &message),
 	};
 	crate::native::builtins_mod::alloc_tuple(values)
 }
@@ -2188,14 +2190,29 @@ fn raise_seq_repeat_error(message: String) -> *mut PyObject {
 	}
 }
 
+/// Builds the repeated items, or fails if they cannot be allocated. The caller
+/// copies the result into the object, so a large result has to fit twice.
 fn repeated_values(items: &[*mut PyObject], count: usize) -> Result<Vec<*mut PyObject>, String> {
 	let total = items
 		.len()
 		.checked_mul(count)
 		.ok_or_else(|| "repeated sequence is too large".to_owned())?;
-	let mut out = Vec::with_capacity(total);
-	for _ in 0..count {
-		out.extend_from_slice(items);
+	let mut out = Vec::new();
+	let mut copied = Vec::<*mut PyObject>::new();
+	out.try_reserve_exact(total)
+		.and_then(|()| {
+			if total > 1 << 17 {
+				copied.try_reserve_exact(total)
+			} else {
+				Ok(())
+			}
+		})
+		.map_err(|_| "repeated sequence is too large".to_owned())?;
+	drop(copied);
+	if !items.is_empty() {
+		for _ in 0..count {
+			out.extend_from_slice(items);
+		}
 	}
 	Ok(out)
 }

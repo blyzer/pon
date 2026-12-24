@@ -936,9 +936,11 @@ unsafe extern "C" fn os_urandom(argv: *mut *mut PyObject, argc: usize) -> *mut P
 	unsafe { crate::abi::str_::pon_const_bytes(bytes.as_ptr(), bytes.len()) }
 }
 
-/// Read-mode `os.popen`: execute through the platform shell and expose captured
-/// text or bytes as an in-memory stream. Write modes require a live child pipe
-/// object and are deliberately rejected rather than simulated incorrectly.
+/// Read-mode `os.popen`: runs the command through the platform shell and
+/// returns its captured output as an in-memory stream whose `close()` reports
+/// the exit status. Only stdout is captured; stdin and stderr are inherited.
+/// Write modes require a live child pipe object and are deliberately rejected
+/// rather than simulated incorrectly.
 unsafe extern "C" fn os_popen(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
 	let args = unsafe { call_args(argv, argc) };
 	if !(1..=3).contains(&args.len()) {
@@ -977,6 +979,8 @@ unsafe extern "C" fn os_popen(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 	let output = match std::process::Command::new("/bin/sh")
 		.arg("-c")
 		.arg(command)
+		.stdin(std::process::Stdio::inherit())
+		.stderr(std::process::Stdio::inherit())
 		.output()
 	{
 		Ok(output) => output,
@@ -995,16 +999,145 @@ unsafe extern "C" fn os_popen(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 	let contents = if binary {
 		unsafe { crate::abi::str_::pon_const_bytes(output.stdout.as_ptr(), output.stdout.len()) }
 	} else {
-		let contents = String::from_utf8_lossy(&output.stdout);
-		unsafe { pon_const_str(contents.as_ptr(), contents.len()) }
+		// Text mode decodes strictly and translates newlines, like CPython.
+		let mut text = Vec::with_capacity(output.stdout.len());
+		let mut bytes = output.stdout.iter().copied().peekable();
+		while let Some(byte) = bytes.next() {
+			if byte == b'\r' {
+				bytes.next_if_eq(&b'\n');
+				text.push(b'\n');
+			} else {
+				text.push(byte);
+			}
+		}
+		super::codecs::decode_object(&text, "utf-8", "strict")
 	};
 	if contents.is_null() {
 		return std::ptr::null_mut();
 	}
 	let mut constructor_args = [contents];
-	unsafe {
+	let stream = unsafe {
 		crate::abi::pon_call(stream_class, constructor_args.as_mut_ptr(), constructor_args.len())
+	};
+	if stream.is_null() {
+		return stream;
 	}
+	use std::os::unix::process::ExitStatusExt;
+	let status = output.status;
+	crate::gcroot::alloc_traced(PyPopenStream {
+		ob_base: crate::object::PyObjectHeader::new(popen_stream_type()),
+		stream,
+		// As `subprocess` reports it: negative when a signal ended the shell.
+		returncode: status
+			.code()
+			.unwrap_or_else(|| -status.signal().unwrap_or_default()),
+	})
+}
+
+/// What `os.popen` returns: a stream plus the exit status `close()` reports.
+/// CPython calls this type `os._wrap_close`.
+#[repr(C)]
+struct PyPopenStream {
+	ob_base:    crate::object::PyObjectHeader,
+	stream:     *mut PyObject,
+	returncode: i32,
+}
+
+impl crate::gcroot::HeldRoots for PyPopenStream {
+	unsafe fn held_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
+		push(self.stream);
+	}
+}
+
+fn popen_stream_type() -> *mut crate::object::PyType {
+	static POPEN_STREAM_TYPE: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+		let mut ty = crate::object::PyType::new(
+			crate::abi::runtime_type_type().cast_const(),
+			"os._wrap_close",
+			std::mem::size_of::<PyPopenStream>(),
+		);
+		ty.tp_iter = Some(popen_stream_iter);
+		ty.tp_getattro = Some(popen_stream_getattro);
+		Box::into_raw(Box::new(ty)) as usize
+	});
+	*POPEN_STREAM_TYPE as *mut crate::object::PyType
+}
+
+unsafe fn popen_stream_receiver<'a>(object: *mut PyObject) -> Option<&'a PyPopenStream> {
+	let object = crate::tag::untag_arg(object);
+	if object.is_null()
+		|| !crate::tag::is_heap(object)
+		|| unsafe { (*object).ob_type } != popen_stream_type().cast_const()
+	{
+		return None;
+	}
+	Some(unsafe { &*object.cast::<PyPopenStream>() })
+}
+
+unsafe extern "C" fn popen_stream_iter(object: *mut PyObject) -> *mut PyObject {
+	let Some(popen) = (unsafe { popen_stream_receiver(object) }) else {
+		return raise_type_error("os._wrap_close receiver is invalid");
+	};
+	unsafe { crate::abi::pon_get_iter(popen.stream, std::ptr::null_mut()) }
+}
+
+unsafe extern "C" fn popen_stream_getattro(
+	object: *mut PyObject,
+	name: *mut PyObject,
+) -> *mut PyObject {
+	let name = crate::tag::untag_arg(name);
+	let Some(name_text) = (unsafe { crate::types::type_::unicode_text(name) }) else {
+		return raise_type_error("attribute name must be str");
+	};
+	let Some(popen) = (unsafe { popen_stream_receiver(object) }) else {
+		return raise_type_error("os._wrap_close receiver is invalid");
+	};
+	match name_text {
+		"close" => bound_os_method(object, "close", popen_stream_close),
+		"__enter__" => bound_os_method(object, "__enter__", popen_stream_enter),
+		"__exit__" => bound_os_method(object, "__exit__", popen_stream_exit),
+		_ => unsafe {
+			crate::abi::pon_get_attr(popen.stream, intern(name_text), std::ptr::null_mut())
+		},
+	}
+}
+
+/// Closes the stream and returns `None` for success, else the exit status in
+/// `os.wait` form.
+unsafe extern "C" fn popen_stream_close(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	let args = unsafe { call_args(argv, argc) };
+	let Some(popen) = args
+		.first()
+		.and_then(|receiver| unsafe { popen_stream_receiver(*receiver) })
+	else {
+		return raise_type_error("close() requires an os._wrap_close object");
+	};
+	if args.len() != 1 {
+		return raise_type_error("close() takes no arguments");
+	}
+	let close =
+		unsafe { crate::abi::pon_get_attr(popen.stream, intern("close"), std::ptr::null_mut()) };
+	if close.is_null() || unsafe { crate::abi::pon_call(close, std::ptr::null_mut(), 0) }.is_null() {
+		return std::ptr::null_mut();
+	}
+	if popen.returncode == 0 {
+		return unsafe { crate::abi::pon_none() };
+	}
+	unsafe { crate::abi::pon_const_int(i64::from(popen.returncode) << 8) }
+}
+
+unsafe extern "C" fn popen_stream_enter(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	match unsafe { call_args(argv, argc) } {
+		[receiver] => *receiver,
+		_ => raise_type_error("__enter__() takes no arguments"),
+	}
+}
+
+unsafe extern "C" fn popen_stream_exit(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	if unsafe { popen_stream_close(argv, argc.min(1)) }.is_null() {
+		return std::ptr::null_mut();
+	}
+	unsafe { crate::abi::pon_none() }
 }
 
 /// `os.stat_result` shape: serve the POSIX fields consumed by the vendored
