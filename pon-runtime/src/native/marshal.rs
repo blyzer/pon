@@ -28,6 +28,9 @@ type BuiltinFn = unsafe extern "C" fn(*mut *mut PyObject, usize) -> *mut PyObjec
 const MAX_DEPTH: usize = 2000;
 const MAX_CONTAINER_ITEMS: usize = 10_000_000;
 const MAX_FILE_READ: usize = 64 * 1024;
+// A container's length is untrusted until its items arrive, and headers nest,
+// so reserve little up front and let the vector grow as items are read.
+const MAX_RESERVED_ITEMS: usize = 64;
 
 #[derive(Clone, Debug)]
 enum MarshalValue {
@@ -367,7 +370,7 @@ impl Decoder {
 							} else {
 								frames.push(DecodeFrame::Sequence {
 									tag,
-									items: Vec::with_capacity(count),
+									items: Vec::with_capacity(count.min(MAX_RESERVED_ITEMS)),
 									expected: count,
 									child_depth: next_depth + 1,
 									reference_id,
@@ -1843,5 +1846,13 @@ mod tests {
 		data.push(b'N');
 		let mut decoder = Decoder::from_bytes(&data, true);
 		assert!(matches!(decoder.value(0), Err(DecodeError::Invalid(_))));
+	}
+
+	#[test]
+	fn claimed_lengths_do_not_reserve_memory_for_missing_items() {
+		// Each 5-byte header claims 10 million items that never follow.
+		let data = b"[\x80\x96\x98\x00".repeat(MAX_DEPTH - 1);
+		let mut decoder = Decoder::from_bytes(&data, true);
+		assert!(matches!(decoder.value(0), Err(DecodeError::Eof)));
 	}
 }

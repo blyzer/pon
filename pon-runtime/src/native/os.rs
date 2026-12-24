@@ -357,18 +357,7 @@ pub(super) fn build_attrs(module: &'static str) -> Result<Vec<(u32, *mut PyObjec
 	if module == "os" {
 		// `os.py`-level surface that CPython does NOT re-export into `posix`.
 		//
-		for (name, functions) in [
-			(
-				"supports_dir_fd",
-				&[
-					"access", "chmod", "chown", "link", "mkdir", "mkfifo", "mknod", "open", "readlink",
-					"rename", "rmdir", "stat", "symlink", "unlink", "utime", "lstat",
-				][..],
-			),
-			("supports_effective_ids", &[][..]),
-			("supports_fd", &["chmod", "chown", "listdir", "stat", "utime"][..]),
-			("supports_follow_symlinks", &["access", "chmod", "chown", "link", "stat", "utime"][..]),
-		] {
+		for &(name, functions) in OS_CAPABILITIES {
 			let mut entries = Vec::with_capacity(functions.len());
 			for function in functions {
 				let function_name = intern(function);
@@ -1207,7 +1196,7 @@ unsafe extern "C" fn os_stat(argv: *mut *mut PyObject, argc: usize) -> *mut PyOb
 		}
 		return unsafe { os_fstat(argv, 1) };
 	}
-	let path_text = match path_bytes(args[0]) {
+	let path_text = match path_bytes(args[0], "stat") {
 		Ok(path) => path,
 		Err(error) => return error,
 	};
@@ -1461,6 +1450,7 @@ unsafe extern "C" fn os_chmod(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 					"chmod: follow_symlinks cannot be used with a file descriptor",
 				);
 			};
+			#[cfg(target_os = "macos")]
 			if dir_fd.is_some() {
 				return crate::abi::exc::raise_kind_error_text(
 					ExceptionKind::NotImplementedError,
@@ -1480,10 +1470,27 @@ unsafe extern "C" fn os_chmod(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 			}
 			#[cfg(not(target_os = "macos"))]
 			{
-				return crate::abi::exc::raise_kind_error_text(
-					ExceptionKind::NotImplementedError,
-					"chmod: follow_symlinks unavailable on this platform",
-				);
+				// SAFETY: `c_path` is NUL-terminated; the kernel validates the fd.
+				let result = unsafe {
+					libc::fchmodat(
+						dir_fd.unwrap_or(libc::AT_FDCWD),
+						c_path.as_ptr(),
+						mode as libc::mode_t,
+						libc::AT_SYMLINK_NOFOLLOW,
+					)
+				};
+				if result == 0 {
+					return unsafe { crate::abi::pon_none() };
+				}
+				let errno = last_errno();
+				// Regular files work; a symlink's own mode cannot be changed.
+				if errno == libc::ENOTSUP || errno == libc::EOPNOTSUPP {
+					return crate::abi::exc::raise_kind_error_text(
+						ExceptionKind::NotImplementedError,
+						"chmod: follow_symlinks unavailable on this platform",
+					);
+				}
+				return raise_errno(errno, Some(path));
 			}
 		}
 	}
@@ -1817,6 +1824,23 @@ const POSIX_PRIVATE_CONSTANTS: &[(&str, i32)] = &[
 	("_COPYFILE_STAT", libc::COPYFILE_STAT as i32),
 	#[cfg(target_os = "macos")]
 	("_COPYFILE_XATTR", libc::COPYFILE_XATTR as i32),
+];
+
+/// The `os.supports_*` sets, shared by `os` and `posix`. The standard library
+/// checks membership before passing the option, so list only what works.
+pub(super) const OS_CAPABILITIES: &[(&str, &[&str])] = &[
+	("supports_dir_fd", &[
+		"access", "chmod", "chown", "link", "mkdir", "mkfifo", "mknod", "open", "readlink", "rename",
+		"rmdir", "stat", "symlink", "unlink", "utime", "lstat",
+	]),
+	("supports_effective_ids", &[]),
+	("supports_fd", &["chmod", "chown", "listdir", "stat", "utime"]),
+	// As in CPython, `chmod` is listed only where `lchmod(2)` exists: Linux
+	// cannot change the mode of a symlink itself.
+	#[cfg(target_os = "macos")]
+	("supports_follow_symlinks", &["access", "chmod", "chown", "link", "stat", "utime"]),
+	#[cfg(not(target_os = "macos"))]
+	("supports_follow_symlinks", &["access", "chown", "link", "stat", "utime"]),
 ];
 
 /// POSIX syscalls implemented by Pon and linked on the supported Unix targets.
@@ -3292,7 +3316,7 @@ unsafe extern "C" fn os_walk(argv: *mut *mut PyObject, argc: usize) -> *mut PyOb
 	if args.len() != 4 {
 		return crate::abi::return_null_with_error("os.walk expected 1 to 4 arguments");
 	}
-	let top = match native_path(args[0]) {
+	let top = match native_path(args[0], "scandir") {
 		Ok(path) => path,
 		Err(error) => return error,
 	};
@@ -3374,7 +3398,7 @@ fn enqueue_pending_topdown(walk: &mut PyWalk) -> Result<(), *mut PyObject> {
 		Err(message) => return Err(crate::abi::return_null_with_error(message)),
 	};
 	for name_object in names.into_iter().rev() {
-		let name = match native_path(name_object) {
+		let name = match native_path(name_object, "scandir") {
 			Ok(name) => name,
 			Err(error) => return Err(error),
 		};
@@ -3421,8 +3445,8 @@ fn build_walk_tuple_objects(
 	unsafe { crate::abi::seq::pon_build_tuple(items.as_mut_ptr(), items.len()) }
 }
 
-fn native_path(object: *mut PyObject) -> Result<PathBuf, *mut PyObject> {
-	let bytes = path_bytes(object)?;
+fn native_path(object: *mut PyObject, what: &str) -> Result<PathBuf, *mut PyObject> {
+	let bytes = path_bytes(object, what)?;
 	c_path(&bytes)?;
 	Ok(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
 }
@@ -3443,9 +3467,7 @@ fn walk_names(binary: bool, names: Vec<PathBuf>) -> *mut PyObject {
 }
 
 pub(super) fn bytes_path(object: *mut PyObject) -> bool {
-	!object.is_null()
-		&& crate::tag::is_heap(object)
-		&& crate::types::bytes_::is_bytes_type(unsafe { (*object).ob_type })
+	bytes_or_subclass(object).is_some()
 }
 
 fn path_result(bytes: &[u8], binary: bool) -> *mut PyObject {
@@ -3547,10 +3569,10 @@ unsafe extern "C" fn os_listdir(argv: *mut *mut PyObject, argc: usize) -> *mut P
 			Err(errno) => raise_errno(errno, None),
 		};
 	}
-	let path = if args.first().copied().is_none_or(is_none_value) {
-		b".".to_vec()
+	let (path, binary) = if args.first().copied().is_none_or(is_none_value) {
+		(b".".to_vec(), false)
 	} else {
-		match path_bytes(args[0]) {
+		match path_bytes_and_kind(args[0], "listdir") {
 			Ok(path) => path,
 			Err(error) => return error,
 		}
@@ -3582,7 +3604,7 @@ unsafe extern "C" fn os_listdir(argv: *mut *mut PyObject, argc: usize) -> *mut P
 		if name == "." || name == ".." {
 			continue;
 		}
-		let object = path_result(name.as_bytes(), args.first().copied().is_some_and(bytes_path));
+		let object = path_result(name.as_bytes(), binary);
 		if object.is_null() {
 			return std::ptr::null_mut();
 		}
@@ -5702,7 +5724,7 @@ unsafe extern "C" fn os_readlink(argv: *mut *mut PyObject, argc: usize) -> *mut 
 		Ok(fd) => fd.unwrap_or(libc::AT_FDCWD),
 		Err(error) => return error,
 	};
-	let path = match path_bytes(args[0]) {
+	let (path, binary) = match path_bytes_and_kind(args[0], "readlink") {
 		Ok(path) => path,
 		Err(error) => return error,
 	};
@@ -5722,7 +5744,7 @@ unsafe extern "C" fn os_readlink(argv: *mut *mut PyObject, argc: usize) -> *mut 
 		}
 		let count = count as usize;
 		if count < buffer.len() {
-			return path_result(&buffer[..count], bytes_path(args[0]));
+			return path_result(&buffer[..count], binary);
 		}
 		if buffer.len() >= 1 << 20 {
 			return raise_errno(libc::ENAMETOOLONG, Some(&String::from_utf8_lossy(&path)));
@@ -5850,16 +5872,39 @@ fn chown_like(
 	} else {
 		false
 	};
-	let path = match path_arg(args[0], name) {
-		Ok(path) => path,
-		Err(error) => return error,
+	let fd = if name == "chown"
+		&& unsafe { crate::types::int::to_bigint_including_bool(args[0]) }.is_some()
+	{
+		match fd_arg(args[0], "chown fd") {
+			Ok(fd) => Some(fd),
+			Err(error) => return error,
+		}
+	} else {
+		None
 	};
+	if fd.is_some() && (dir_fd != libc::AT_FDCWD || !follow_symlinks) {
+		return crate::abi::exc::raise_kind_error_text(
+			ExceptionKind::ValueError,
+			"chown: cannot use fd and dir_fd or follow_symlinks together",
+		);
+	}
 	let uid = match int_arg(args[1], &format!("{name} uid")) {
 		Ok(value) => value,
 		Err(error) => return error,
 	};
 	let gid = match int_arg(args[2], &format!("{name} gid")) {
 		Ok(value) => value,
+		Err(error) => return error,
+	};
+	if let Some(fd) = fd {
+		// SAFETY: The kernel validates the descriptor.
+		if unsafe { libc::fchown(fd, uid as libc::uid_t, gid as libc::gid_t) } < 0 {
+			return raise_errno(last_errno(), None);
+		}
+		return unsafe { crate::abi::pon_none() };
+	}
+	let path = match path_arg(args[0], name) {
+		Ok(path) => path,
 		Err(error) => return error,
 	};
 	let c_path = match c_path(&path) {
@@ -7240,7 +7285,20 @@ fn optional_fd_arg(
 
 /// Convert through the same PEP 383 codec used by os.fsencode, including
 /// the result of a PathLike hook. Keep the bytes until the POSIX call.
-pub(super) fn path_bytes(mut object: *mut PyObject) -> Result<Vec<u8>, *mut PyObject> {
+pub(super) fn path_bytes(object: *mut PyObject, what: &str) -> Result<Vec<u8>, *mut PyObject> {
+	path_bytes_and_kind(object, what).map(|(path, _)| path)
+}
+
+/// Byte-exact path argument, plus whether it was spelled as bytes. The kind is
+/// read after `__fspath__`, and `bytes` subclasses count, as in CPython.
+fn path_bytes_and_kind(
+	mut object: *mut PyObject,
+	what: &str,
+) -> Result<(Vec<u8>, bool), *mut PyObject> {
+	let raw = crate::tag::untag_arg(object);
+	if !is_path_like(raw) {
+		return Err(path_type_error(what, raw));
+	}
 	let path = crate::tag::untag_arg(unsafe { os_fspath(&mut object, 1) });
 	if path.is_null() {
 		return Err(path);
@@ -7248,22 +7306,69 @@ pub(super) fn path_bytes(mut object: *mut PyObject) -> Result<Vec<u8>, *mut PyOb
 	if crate::tag::is_heap(path) {
 		if let Some(text) = unsafe { crate::types::type_::unicode_text(path) } {
 			if !text.contains(char::REPLACEMENT_CHARACTER) {
-				return Ok(text.as_bytes().to_vec());
+				return Ok((text.as_bytes().to_vec(), false));
 			}
 			return super::codecs::encode_object(path, text, "utf-8", "surrogateescape")
+				.map(|bytes| (bytes, false))
 				.map_err(|()| std::ptr::null_mut());
 		}
-		if crate::types::bytes_::is_bytes_type(unsafe { (*path).ob_type }) {
-			// SAFETY: The type check establishes PyBytes layout.
-			return Ok(unsafe { (*path.cast::<crate::types::bytes_::PyBytes>()).as_slice() }.to_vec());
+		if let Some(bytes) = bytes_or_subclass(path) {
+			return Ok((bytes.to_vec(), true));
 		}
 	}
 	Err(fs_codec_hook_type_error("fspath", path))
 }
 
+/// Whether `raw` is a str, a bytes, or an object with an `__fspath__` hook.
+fn is_path_like(raw: *mut PyObject) -> bool {
+	if raw.is_null() || !crate::tag::is_heap(raw) {
+		return false;
+	}
+	// SAFETY: Heap pointer with a live header after the tag checks.
+	type_derives_str_or_bytes(raw)
+		|| !unsafe { crate::descr::lookup_in_type((*raw).ob_type.cast_mut(), intern("__fspath__")) }
+			.is_null()
+}
+
+/// Payload of a `bytes` object or of an instance of a `bytes` subclass.
+fn bytes_or_subclass<'a>(object: *mut PyObject) -> Option<&'a [u8]> {
+	if object.is_null() || !crate::tag::is_heap(object) {
+		return None;
+	}
+	// SAFETY: Heap pointer with a live header after the tag checks.
+	let object = unsafe { crate::types::type_::payload_subclass_value(object) }.unwrap_or(object);
+	if !crate::tag::is_heap(object)
+		|| !crate::types::bytes_::is_bytes_type(unsafe { (*object).ob_type })
+	{
+		return None;
+	}
+	// SAFETY: The type check establishes PyBytes layout.
+	Some(unsafe { (*object.cast::<crate::types::bytes_::PyBytes>()).as_slice() })
+}
+
+/// CPython's `path_converter` TypeError. "integer" is named only where Pon
+/// takes a file descriptor, so the message never offers something it rejects.
+fn path_type_error(what: &str, raw: *mut PyObject) -> *mut PyObject {
+	let expected = match what {
+		"listdir" => "string, bytes, os.PathLike, integer or None",
+		"scandir" => "string, bytes, os.PathLike or None",
+		"stat" | "chmod" | "chown" | "utime" => "string, bytes, os.PathLike or integer",
+		_ => "string, bytes or os.PathLike",
+	};
+	let type_name = if raw.is_null() {
+		"NoneType"
+	} else if crate::tag::is_small_int(raw) {
+		"int"
+	} else {
+		// SAFETY: Heap pointer with a live header after the tag checks.
+		unsafe { crate::types::dict::type_name(raw) }.unwrap_or("object")
+	};
+	raise_type_error(&format!("{what}: path should be {expected}, not {type_name}"))
+}
+
 /// String-only adapters must never operate on a different, lossy filename.
 fn path_arg(object: *mut PyObject, what: &str) -> Result<String, *mut PyObject> {
-	String::from_utf8(path_bytes(object)?).map_err(|_| {
+	String::from_utf8(path_bytes(object, what)?).map_err(|_| {
 		crate::abi::exc::raise_kind_error_text(
 			ExceptionKind::UnicodeError,
 			&format!("{what}: non-UTF-8 paths are not supported by this operation"),
@@ -7439,7 +7544,7 @@ unsafe extern "C" fn os_open(argv: *mut *mut PyObject, argc: usize) -> *mut PyOb
 		let message = "os.open expected 2 to 3 arguments (path, flags, mode=0o777)";
 		return crate::abi::return_null_with_error(message);
 	}
-	let path = match path_bytes(args[0]) {
+	let path = match path_bytes(args[0], "open") {
 		Ok(path) => path,
 		Err(error) => return error,
 	};
@@ -7776,7 +7881,7 @@ unsafe extern "C" fn os_unlink(argv: *mut *mut PyObject, argc: usize) -> *mut Py
 		Ok(fd) => fd.unwrap_or(libc::AT_FDCWD),
 		Err(error) => return error,
 	};
-	let path = match path_bytes(args[0]) {
+	let path = match path_bytes(args[0], "unlink") {
 		Ok(path) => path,
 		Err(error) => return error,
 	};
@@ -8013,7 +8118,7 @@ unsafe extern "C" fn os_scandir(argv: *mut *mut PyObject, argc: usize) -> *mut P
 	let path = if args.first().copied().is_none_or(is_none_value) {
 		PathBuf::from(".")
 	} else {
-		match native_path(args[0]) {
+		match native_path(args[0], "scandir") {
 			Ok(path) => path,
 			Err(error) => return error,
 		}

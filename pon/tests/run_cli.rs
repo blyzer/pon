@@ -828,3 +828,150 @@ print("ok")
 	assert_eq!(result.stdout, b"ok\n");
 	assert_eq!(fs::read(other).unwrap(), b"original");
 }
+
+/// Runs `source` with pon in a fresh directory and requires a clean exit.
+#[cfg(unix)]
+fn assert_script_passes(tag: &str, source: &str) {
+	let dir = TempDir::new(tag);
+	let script = dir.path().join("check.py");
+	fs::write(&script, source).unwrap();
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(&script)
+		.current_dir(dir.path())
+		.output()
+		.unwrap();
+	assert!(
+		output.status.success(),
+		"status: {:?}\nstdout: {}\nstderr: {}",
+		output.status,
+		String::from_utf8_lossy(&output.stdout),
+		String::from_utf8_lossy(&output.stderr)
+	);
+}
+
+#[cfg(unix)]
+#[test]
+fn function_code_equality_tells_bodies_apart() {
+	assert_script_passes(
+		"pon-code-equality",
+		r#"
+import marshal
+f = lambda x: x + 1
+g = lambda x: x + 2
+assert f.__code__ == f.__code__
+assert hash(f.__code__) == hash(f.__code__)
+assert f.__code__ != g.__code__
+assert len({f.__code__: 1, g.__code__: 2}) == 2
+def make():
+    def inner(): pass
+    return inner
+assert make().__code__ == make().__code__
+assert f.__code__.replace() == f.__code__
+assert f.__code__.replace(co_name="other") != f.__code__
+again = marshal.loads(marshal.dumps(f.__code__))
+assert again == f.__code__ and hash(again) == hash(f.__code__)
+assert again != g.__code__
+assert marshal.dumps(again) == marshal.dumps(f.__code__)
+"#,
+	);
+}
+
+#[cfg(unix)]
+#[test]
+fn advertised_os_capabilities_work() {
+	assert_script_passes(
+		"pon-os-capabilities",
+		r#"
+import os, sys, tempfile
+open("f", "w").close()
+os.symlink("f", "link")
+os.chmod("f", 0o600, follow_symlinks=False)
+assert os.stat("f").st_mode & 0o777 == 0o600
+if sys.platform != "darwin":
+    assert os.chmod not in os.supports_follow_symlinks
+    try:
+        os.chmod("link", 0o644, follow_symlinks=False)
+    except NotImplementedError:
+        pass
+    else:
+        raise AssertionError("chmod changed a symlink")
+assert os.stat("f").st_mode & 0o777 == 0o600
+tempfile._resetperms("f")
+assert os.stat("f").st_mode & 0o777 == 0o700
+assert os.chown in os.supports_fd
+fd = os.open("f", os.O_RDONLY)
+os.chown(fd, -1, -1)
+for extra in ({"dir_fd": fd}, {"follow_symlinks": False}):
+    try:
+        os.chown(fd, -1, -1, **extra)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(extra)
+os.close(fd)
+try:
+    os.chown(fd, -1, -1)
+except OSError:
+    pass
+else:
+    raise AssertionError("chown accepted a closed descriptor")
+"#,
+	);
+}
+
+#[cfg(unix)]
+#[test]
+fn decimal_is_exempt_from_the_int_digit_limit() {
+	assert_script_passes(
+		"pon-decimal-limit",
+		r#"
+from decimal import Decimal
+big = 1 << 20000
+assert len(str(Decimal(big))) == 6021
+assert len(str(Decimal("1" * 5000))) == 5000
+assert Decimal(big) == big
+assert int(Decimal(big)) == big
+for call in (lambda: str(big), lambda: repr(big), lambda: f"{big}", lambda: int("1" * 5000)):
+    try:
+        call()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("the limit must still apply outside decimal")
+"#,
+	);
+}
+
+#[cfg(unix)]
+#[test]
+fn paths_accept_bytes_subclasses_and_name_the_call_in_errors() {
+	assert_script_passes(
+		"pon-path-arguments",
+		r#"
+import os
+class B(bytes): pass
+class P:
+    def __fspath__(self): return b"d"
+os.mkdir(B(b"d"))
+with open(B(b"d/x"), "w") as f:
+    f.write("hi")
+os.symlink("x", "d/l")
+assert os.stat(B(b"d/x")).st_size == 2
+assert sorted(os.listdir(B(b"d"))) == [b"l", b"x"]
+assert sorted(os.listdir(P())) == [b"l", b"x"]
+assert os.readlink(B(b"d/l")) == b"x"
+assert sorted(e.name for e in os.scandir(B(b"d"))) == [b"l", b"x"]
+os.unlink(B(b"d/l"))
+def message(call, *args):
+    try:
+        call(*args)
+    except TypeError as error:
+        return str(error)
+    raise AssertionError(call)
+assert message(os.stat, 1.5) == "stat: path should be string, bytes, os.PathLike or integer, not float"
+assert message(os.listdir, 1.5) == "listdir: path should be string, bytes, os.PathLike, integer or None, not float"
+assert message(os.unlink, 1) == "unlink: path should be string, bytes or os.PathLike, not int"
+"#,
+	);
+}

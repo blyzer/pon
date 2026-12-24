@@ -27,17 +27,7 @@ fn register_os_capabilities(attrs: &[(u32, *mut PyObject)]) -> Result<(), String
 		}
 		return Ok(());
 	}
-	for (set_name, functions) in [
-		(
-			"supports_dir_fd",
-			&[
-				"access", "chmod", "chown", "link", "mkdir", "mkfifo", "mknod", "open", "readlink",
-				"rename", "rmdir", "stat", "symlink", "unlink", "utime", "lstat",
-			][..],
-		),
-		("supports_fd", &["chmod", "chown", "listdir", "stat", "utime"][..]),
-		("supports_follow_symlinks", &["access", "chmod", "chown", "link", "stat", "utime"][..]),
-	] {
+	for &(set_name, functions) in super::os::OS_CAPABILITIES {
 		let set = unsafe { crate::abi::pon_get_attr(os, intern(set_name), std::ptr::null_mut()) };
 		if set.is_null() {
 			if crate::thread_state::pon_err_occurred() {
