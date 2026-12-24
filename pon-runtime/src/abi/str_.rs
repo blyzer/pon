@@ -1033,24 +1033,37 @@ fn raise_slice_error(message: String) -> *mut PyObject {
 	}
 }
 
-/// Sequence-repeat count failures: non-int counts are CPython TypeError;
-/// counts beyond the index range are OverflowError.
 /// Whether repeating `len` bytes `count` times can be allocated. The repeat
 /// helpers allocate infallibly, so a result this large must be refused first:
-/// a failed allocation there aborts the process.
+/// a failed allocation there aborts the process. They build the result and then
+/// copy it into the object, so both copies have to fit.
 fn repeat_fits(len: usize, count: isize) -> bool {
 	const ALWAYS_FITS: usize = 1 << 20;
 	match len.checked_mul(count.max(0) as usize) {
 		Some(total) if total <= ALWAYS_FITS => true,
-		Some(total) => Vec::<u8>::new().try_reserve_exact(total).is_ok(),
+		Some(total) => {
+			let (mut built, mut copied) = (Vec::<u8>::new(), Vec::<u8>::new());
+			built.try_reserve_exact(total).is_ok() && copied.try_reserve_exact(total).is_ok()
+		},
 		None => false,
 	}
 }
 
-fn raise_repeat_too_large() -> *mut PyObject {
-	raise_typed(ExceptionKind::MemoryError, "repeated sequence is too large")
+/// For `str` and `bytes`, CPython reports a length that overflows apart from
+/// one that is only too large to allocate.
+fn raise_repeat_too_large(len: usize, count: isize, overflow: &str) -> *mut PyObject {
+	let total = isize::try_from(len)
+		.ok()
+		.and_then(|len| len.checked_mul(count));
+	if total.is_none() {
+		raise_typed(ExceptionKind::OverflowError, overflow)
+	} else {
+		raise_typed(ExceptionKind::MemoryError, "")
+	}
 }
 
+/// Sequence-repeat count failures: non-int counts are CPython TypeError;
+/// counts beyond the index range are OverflowError.
 fn raise_repeat_error(message: String) -> *mut PyObject {
 	if message == "repeat count is out of range" {
 		raise_typed(ExceptionKind::OverflowError, &message)
@@ -2399,18 +2412,18 @@ pub unsafe extern "C" fn pon_str_repeat(value: *mut PyObject, count: isize) -> *
 	super::catch_object_helper(|| match expect_str(value) {
 		Ok(text) => match super::surrogate::raw(value) {
 			Some(raw) => {
-				let count = count.max(0) as usize;
-				let mut out = Vec::new();
-				let capacity = raw.len().saturating_mul(count).saturating_mul(2);
-				if out.try_reserve_exact(capacity).is_err() {
-					return raise_value_error("repeated string is too long");
+				if !repeat_fits(raw.len(), count) {
+					return raise_repeat_too_large(raw.len(), count, "repeated string is too long");
 				}
+				let mut out = Vec::with_capacity(raw.len() * count.max(0) as usize);
 				for _ in 0..count {
 					out.extend_from_slice(&raw);
 				}
 				super::surrogate::alloc(out)
 			},
-			None if !repeat_fits(text.len(), count) => raise_repeat_too_large(),
+			None if !repeat_fits(text.len(), count) => {
+				raise_repeat_too_large(text.len(), count, "repeated string is too long")
+			},
 			None => alloc_str_object(&str_type::repeat(&text, count)),
 		},
 		Err(message) => super::return_null_with_error(message),
@@ -2437,7 +2450,9 @@ pub unsafe extern "C" fn pon_bytes_concat(
 pub unsafe extern "C" fn pon_bytes_repeat(value: *mut PyObject, count: isize) -> *mut PyObject {
 	crate::untag_prelude!(value);
 	super::catch_object_helper(|| match expect_bytes_like(value) {
-		Ok(bytes) if !repeat_fits(bytes.len(), count) => raise_repeat_too_large(),
+		Ok(bytes) if !repeat_fits(bytes.len(), count) => {
+			raise_repeat_too_large(bytes.len(), count, "repeated bytes are too long")
+		},
 		Ok(bytes) => as_object_ptr(bytes_type::boxed_bytes(&bytes_type::repeat(&bytes, count))),
 		Err(message) => super::return_null_with_error(message),
 	})
@@ -2465,7 +2480,7 @@ pub unsafe extern "C" fn pon_bytearray_concat(
 pub unsafe extern "C" fn pon_bytearray_repeat(value: *mut PyObject, count: isize) -> *mut PyObject {
 	crate::untag_prelude!(value);
 	super::catch_object_helper(|| match expect_bytes_like(value) {
-		Ok(bytes) if !repeat_fits(bytes.len(), count) => raise_repeat_too_large(),
+		Ok(bytes) if !repeat_fits(bytes.len(), count) => raise_typed(ExceptionKind::MemoryError, ""),
 		Ok(bytes) => {
 			as_object_ptr(bytearray_type::boxed_bytearray(&bytearray_type::repeat(&bytes, count)))
 		},

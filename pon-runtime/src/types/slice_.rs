@@ -72,8 +72,10 @@ unsafe extern "C" fn slice_richcmp(
 		if equal.is_null() {
 			return ptr::null_mut();
 		}
-		if unsafe { crate::types::bool_::to_bool(equal) }.unwrap_or(false) {
-			continue;
+		match unsafe { crate::abi::pon_is_true(equal) } {
+			0 => {},
+			1 => continue,
+			_ => return ptr::null_mut(),
 		}
 		// The first unequal pair decides the result.
 		return match op {

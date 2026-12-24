@@ -64,7 +64,7 @@ impl PyMemoryView {
 	/// `len` bytes.
 	#[must_use]
 	pub unsafe fn as_slice(&self) -> &[u8] {
-		if self.data.is_null() && self.len != 0 {
+		if self.data.is_null() || self.len == 0 {
 			return &[];
 		}
 		unsafe { core::slice::from_raw_parts(self.data.cast_const(), self.len) }
@@ -80,7 +80,10 @@ impl PyMemoryView {
 		if self.readonly {
 			return Err(READONLY_WRITE_ERROR.to_owned());
 		}
-		if self.data.is_null() && self.len != 0 {
+		if self.len == 0 {
+			return Ok(&mut []);
+		}
+		if self.data.is_null() {
 			return Err("memoryview data pointer is null".to_owned());
 		}
 		Ok(unsafe { core::slice::from_raw_parts_mut(self.data, self.len) })
@@ -168,12 +171,14 @@ fn views_equal(left: &PyMemoryView, right: &PyMemoryView) -> bool {
 	let (Ok(count), Ok(right_count)) = (element_count(left), element_count(right)) else {
 		return false;
 	};
-	if count != right_count {
+	// `w` elements cannot be decoded, and CPython calls such views unequal even
+	// when they are empty.
+	if count != right_count || left.format == b'w' || right.format == b'w' {
 		return false;
 	}
 	// SAFETY: Both windows come from live exporters held by the caller.
 	let (left_bytes, right_bytes) = unsafe { (left.as_slice(), right.as_slice()) };
-	if left.format == right.format && !matches!(left.format, b'f' | b'd' | b'w') {
+	if left.format == right.format && !matches!(left.format, b'f' | b'd') {
 		return left_bytes == right_bytes;
 	}
 	(0..count).all(|index| {
@@ -455,4 +460,27 @@ pub unsafe fn tolist(view: &PyMemoryView) -> Result<Vec<MemoryViewListValue>, St
 		values.push(unsafe { element_value(view, index)? });
 	}
 	Ok(values)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn empty_foreign_view_may_have_a_null_pointer() {
+		// A C exporter may report no buffer address for zero bytes.
+		let mut view = PyMemoryView {
+			ob_base:         PyObjectHeader::new(memoryview_type()),
+			base:            ptr::null_mut(),
+			data:            ptr::null_mut(),
+			len:             0,
+			readonly:        false,
+			format:          b'B',
+			foreign_buffer:  ptr::null_mut(),
+			foreign_release: None,
+			released:        false,
+		};
+		assert!(unsafe { view.as_slice() }.is_empty());
+		assert!(unsafe { view.as_mut_slice() }.is_ok_and(|bytes| bytes.is_empty()));
+	}
 }

@@ -2190,14 +2190,25 @@ fn raise_seq_repeat_error(message: String) -> *mut PyObject {
 	}
 }
 
+/// Builds the repeated items, or fails if they cannot be allocated. The caller
+/// copies the result into the object, so a large result has to fit twice.
 fn repeated_values(items: &[*mut PyObject], count: usize) -> Result<Vec<*mut PyObject>, String> {
 	let total = items
 		.len()
 		.checked_mul(count)
 		.ok_or_else(|| "repeated sequence is too large".to_owned())?;
 	let mut out = Vec::new();
+	let mut copied = Vec::<*mut PyObject>::new();
 	out.try_reserve_exact(total)
+		.and_then(|()| {
+			if total > 1 << 17 {
+				copied.try_reserve_exact(total)
+			} else {
+				Ok(())
+			}
+		})
 		.map_err(|_| "repeated sequence is too large".to_owned())?;
+	drop(copied);
 	if !items.is_empty() {
 		for _ in 0..count {
 			out.extend_from_slice(items);

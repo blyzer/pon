@@ -1020,6 +1020,21 @@ nan = memoryview(array("d", [float("nan")]))
 assert nan != nan
 assert memoryview(array("h", [1])) != b"\x01\x00"
 assert memoryview(b"ab") == b"ab" == memoryview(bytearray(b"ab")) and memoryview(b"ab") != "ab"
+wide = memoryview(array("w"))
+assert wide != wide and memoryview(b"") == memoryview(array("d"))
+class Verdict:
+    def __init__(self, truth): self.truth = truth
+    def __eq__(self, other): return self
+    def __bool__(self):
+        if self.truth is None: raise KeyError("truth")
+        return self.truth
+assert slice(Verdict(True)) == slice(1) and slice(Verdict(False)) != slice(1)
+try:
+    slice(Verdict(None)) == slice(1)
+except KeyError:
+    pass
+else:
+    raise AssertionError("the error from __bool__ was lost")
 released, other = memoryview(b"ab"), memoryview(b"ab")
 released.release()
 assert released == released and released != other and released != b"ab"
@@ -1113,8 +1128,13 @@ import sys
 assert raises(MemoryError, lambda: [0, 1] * sys.maxsize)
 assert raises(MemoryError, lambda: (0,) * (sys.maxsize // 4))
 assert [] * sys.maxsize == []
-for data in ("ab", b"ab", bytearray(b"ab")):
-    assert raises(MemoryError, lambda: data * sys.maxsize), data
+for data, overflow in (
+    ("ab", OverflowError),
+    ("\udc80b", OverflowError),
+    (b"ab", OverflowError),
+    (bytearray(b"ab"), MemoryError),
+):
+    assert raises(overflow, lambda: data * sys.maxsize), data
     assert raises(MemoryError, lambda: data * (sys.maxsize // 4)), data
     assert len(data * 1_000_000) == 2_000_000
     assert not data[:0] * sys.maxsize
