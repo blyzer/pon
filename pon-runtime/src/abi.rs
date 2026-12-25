@@ -573,6 +573,8 @@ pub(crate) const TYPE_ID_EXCEPTION: TypeId = TypeId(6);
 const TYPE_ID_NOT_IMPLEMENTED: TypeId = TypeId(7);
 pub(crate) const TYPE_ID_EXCEPTION_GROUP: TypeId = TypeId(8);
 const TYPE_ID_ELLIPSIS: TypeId = TypeId(9);
+const TYPE_ID_FLOAT: TypeId = TypeId(47);
+const TYPE_ID_COMPLEX: TypeId = TypeId(48);
 
 /// Compiled function metadata shared across Phase-B call, frame, and tier-up
 /// helpers.
@@ -2333,6 +2335,45 @@ fn register_gc_types(heap: &Heap) {
 		trace:    crate::types::weakref::trace_weakref,
 		finalize: Some(crate::types::weakref::finalize_weakref),
 	});
+	heap.register_type(TYPE_ID_FLOAT, GcTypeInfo {
+		size:     mem::size_of::<float::PyFloat>(),
+		trace:    trace_no_refs,
+		finalize: None,
+	});
+	heap.register_type(TYPE_ID_COMPLEX, GcTypeInfo {
+		size:     mem::size_of::<complex_::PyComplex>(),
+		trace:    trace_no_refs,
+		finalize: None,
+	});
+}
+
+/// Boxes a `float` on the GC heap.
+pub(crate) fn alloc_float(value: float::PyFloat) -> *mut PyObject {
+	alloc_leaf(value, TYPE_ID_FLOAT)
+}
+
+/// Boxes a `complex` on the GC heap.
+pub(crate) fn alloc_complex(value: complex_::PyComplex) -> *mut PyObject {
+	alloc_leaf(value, TYPE_ID_COMPLEX)
+}
+
+/// Moves a value that holds no references into a GC block. Arithmetic boxes
+/// one per operation, so unlike [`crate::gcroot::alloc_traced`] this needs a
+/// type registered by [`register_gc_types`] and takes only the heap lock.
+/// Before the heap is published the value is leaked instead.
+fn alloc_leaf<T>(value: T, type_id: TypeId) -> *mut PyObject {
+	const { assert!(!mem::needs_drop::<T>(), "leaf blocks are swept without a finalizer") };
+	let heap = AUTO_COLLECT_HEAP.load(Ordering::Acquire);
+	if heap.is_null() {
+		return Box::into_raw(Box::new(value)).cast::<PyObject>();
+	}
+	// SAFETY: the published heap lives for the process, and `alloc` returns an
+	// aligned, unaliased block of `size_of::<T>()` bytes.
+	unsafe {
+		let block = (*heap).alloc(mem::size_of::<T>(), type_id).cast::<T>();
+		ptr::write(block, value);
+		block.cast::<PyObject>()
+	}
 }
 
 unsafe extern "C" fn trace_no_refs(_object: *mut u8, _visitor: &mut dyn FnMut(*mut u8)) {}
@@ -4689,6 +4730,50 @@ impl ScopedRootSource for Vec<(usize, *mut PyObject)> {
 	}
 }
 
+// Argument arrays borrowed from a compiled caller. They sit in that caller's
+// frame outside its stack map, so nothing else keeps their elements alive while
+// the helper reading them runs user code (`__hash__`, `__format__`, a
+// metaclass hook).
+impl ScopedRootSource for &[*mut PyObject] {
+	fn push_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
+		for &value in *self {
+			push_heap_root(value, push);
+		}
+	}
+}
+
+impl ScopedRootSource for &[FStrPartRaw] {
+	fn push_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
+		for part in *self {
+			push_heap_root(part.value, push);
+			push_heap_root(part.format_spec, push);
+		}
+	}
+}
+
+impl ScopedRootSource for &[TStrPartRaw] {
+	fn push_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
+		for part in *self {
+			push_heap_root(part.value, push);
+			push_heap_root(part.format_spec, push);
+		}
+	}
+}
+
+impl ScopedRootSource for &[type_::ClassKeyword] {
+	fn push_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
+		for keyword in *self {
+			push_heap_root(keyword.value, push);
+		}
+	}
+}
+
+fn push_heap_root(value: *mut PyObject, push: &mut dyn FnMut(*mut PyObject)) {
+	if !value.is_null() && crate::tag::is_heap(value) {
+		push(value);
+	}
+}
+
 /// Type-erased [`ScopedRootSource::push_roots`] entry (thin `(addr, thunk)`
 /// pairs, the `gcroot::RootRegistry` pattern): callers register a raw pointer
 /// and never hold a shared borrow of a buffer they keep mutating.
@@ -5880,6 +5965,8 @@ unsafe fn build_class_with_body(
 	bases: &[*mut PyObject],
 	keywords: &[type_::ClassKeyword],
 ) -> *mut PyObject {
+	let _bases_guard = scoped_roots(&bases as *const _);
+	let _keywords_guard = scoped_roots(&keywords as *const _);
 	let scope = match unsafe { type_::prepare_class_scope(name, bases, keywords) } {
 		Ok(scope) => scope,
 		Err(()) => return ptr::null_mut(),

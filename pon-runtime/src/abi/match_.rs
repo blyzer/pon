@@ -374,6 +374,7 @@ pub unsafe extern "C" fn pon_match_keys(
 		} else {
 			unsafe { core::slice::from_raw_parts(keys, nkeys) }
 		};
+		let _keys_guard = super::scoped_roots(&keys as *const _);
 		for (index, key) in keys.iter().enumerate() {
 			for earlier in &keys[..index] {
 				match unsafe { dict::object_equal(*earlier, *key) } {
@@ -387,6 +388,7 @@ pub unsafe extern "C" fn pon_match_keys(
 		let exact_dict =
 			unsafe { dict::is_dict(subject) } && unsafe { is_mapping_pattern_candidate(subject) };
 		let mut values = Vec::with_capacity(nkeys);
+		let values_guard = super::scoped_roots(&values as *const _);
 		for key in keys {
 			if exact_dict {
 				match unsafe { dict::dict_get(subject, *key) } {
@@ -407,6 +409,7 @@ pub unsafe extern "C" fn pon_match_keys(
 				return ptr::null_mut();
 			}
 		}
+		drop(values_guard);
 		values_tuple(values)
 	})
 }
@@ -502,6 +505,8 @@ pub unsafe extern "C" fn pon_match_class(
 
 		let mut seen: Vec<u32> = Vec::with_capacity(nargs + nkw);
 		let mut values = Vec::with_capacity(nargs + nkw);
+		// Attributes already read stay alive while later properties run.
+		let values_guard = super::scoped_roots(&values as *const _);
 		match class_ref {
 			ClassRef::Type(cls_ty) => {
 				match unsafe { descr::isinstance(subject, cls_ty.cast::<PyObject>()) } {
@@ -585,6 +590,7 @@ pub unsafe extern "C" fn pon_match_class(
 			}
 		}
 
+		drop(values_guard);
 		values_tuple(values)
 	})
 }

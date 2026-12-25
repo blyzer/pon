@@ -2841,7 +2841,9 @@ pub unsafe extern "C" fn pon_bytes_method(
 
 fn render_fstring(parts: *const super::FStrPartRaw, len: usize) -> Result<Vec<u8>, String> {
 	let mut out = Vec::new();
-	for part in raw_fstring_parts(parts, len)? {
+	let parts = raw_fstring_parts(parts, len)?;
+	let _parts_guard = super::scoped_roots(&parts as *const _);
+	for part in parts {
 		if part.value.is_null() {
 			out.extend_from_slice(raw_utf8(part.literal, part.literal_len)?.as_bytes());
 			continue;

@@ -269,6 +269,7 @@ pub unsafe extern "C" fn pon_build_map(
 			Ok(pairs) => pairs,
 			Err(message) => return null_error(message),
 		};
+		let _pairs_guard = super::scoped_roots(&pairs as *const _);
 		let mut entries: Vec<dict::DictEntry> = Vec::with_capacity(pair_count);
 		for pair in pairs.chunks_exact(2) {
 			if let Err(message) =
@@ -306,6 +307,7 @@ pub unsafe extern "C" fn pon_build_set(items: *mut *mut PyObject, count: usize) 
 			Ok(values) => values,
 			Err(message) => return null_error(message),
 		};
+		let _values_guard = super::scoped_roots(&values as *const _);
 		let mut elements: Vec<(*mut PyObject, isize)> = Vec::with_capacity(count);
 		for value in values {
 			if let Err(message) = unsafe { set_::collect_prehashed_element(&mut elements, *value) } {
@@ -339,6 +341,7 @@ pub unsafe extern "C" fn pon_build_frozenset(
 			Ok(values) => values,
 			Err(message) => return null_error(message),
 		};
+		let _values_guard = super::scoped_roots(&values as *const _);
 		let entries = match unsafe { frozenset::unique_entries(values) } {
 			Ok(entries) => entries,
 			Err(message) => return null_error(message),
