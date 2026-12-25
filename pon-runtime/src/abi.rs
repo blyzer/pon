@@ -2413,6 +2413,21 @@ pub(crate) fn account_external(bytes: usize) {
 	}
 }
 
+/// Runs `change` on a buffer owned by an existing object and counts what the
+/// buffer grew by, as [`account_external`] does for a new object's payload.
+pub(crate) fn account_growth<T, R>(
+	buffer: &mut Vec<T>,
+	change: impl FnOnce(&mut Vec<T>) -> R,
+) -> R {
+	let before = buffer.capacity();
+	let result = change(buffer);
+	let grown = buffer.capacity().saturating_sub(before);
+	if grown != 0 {
+		account_external(grown * mem::size_of::<T>());
+	}
+	result
+}
+
 unsafe extern "C" fn trace_no_refs(_object: *mut u8, _visitor: &mut dyn FnMut(*mut u8)) {}
 
 unsafe extern "C" fn finalize_unicode(object: *mut u8) {
@@ -7145,6 +7160,10 @@ fn collect_impl() -> Result<(), String> {
 	// Registered exit callbacks held by native `atexit`, mirroring
 	// `_contextvars`.
 	for value in crate::native::atexit::gc_held_roots() {
+		push_namespace_value_roots(value, &mut roots);
+	}
+	// Weak references are leaked boxes; the callbacks they hold are not.
+	for value in crate::types::weakref::gc_held_roots() {
 		push_namespace_value_roots(value, &mut roots);
 	}
 	// Memoryviews over C buffers are leaked; their exporters are not.

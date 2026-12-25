@@ -14,6 +14,7 @@ use super::{builtins_mod::VARIADIC_ARITY, install_module};
 use crate::{
 	abi::{self, pon_const_str},
 	builtins,
+	gcroot::HeldRoots,
 	intern::intern,
 	object::{PyObject, PyObjectHeader, PyType},
 	thread_state::{pon_err_clear, pon_err_message, pon_err_occurred, pon_err_set},
@@ -356,6 +357,22 @@ pub(crate) struct PyBytesIO {
 
 unsafe impl Send for PyBytesIO {}
 
+impl HeldRoots for PyBytesIO {
+	unsafe fn held_roots(&self, _push: &mut dyn FnMut(*mut PyObject)) {}
+}
+
+impl Drop for PyBytesIO {
+	fn drop(&mut self) {
+		let object = (&raw mut *self).cast::<PyObject>();
+		// Weak references first: clearing them checks the instance table.
+		crate::types::weakref::clear_weakrefs(object);
+		BYTES_IO_INSTANCES
+			.lock()
+			.unwrap_or_else(|poison| poison.into_inner())
+			.remove(&(object as usize));
+	}
+}
+
 static BYTES_IO_TYPE: LazyLock<usize> = LazyLock::new(|| {
 	let mut ty = Box::new(PyType::new(
 		abi::runtime_type_type().cast_const(),
@@ -555,7 +572,7 @@ impl PyBytesIO {
 		}
 		let end = *pos + data.len();
 		if end > buffer.len() {
-			buffer.resize(end, 0);
+			abi::account_growth(buffer, |buffer| buffer.resize(end, 0));
 		}
 		buffer[*pos..end].copy_from_slice(data);
 		*pos = end;
@@ -750,13 +767,14 @@ unsafe extern "C" fn bytesio_dunder_new_entry(
 }
 
 fn allocate_bytesio(cls: *mut PyType, data: Vec<u8>) -> *mut PyObject {
-	let object = Box::into_raw(Box::new(PyBytesIO {
+	let payload = data.capacity();
+	let object = crate::gcroot::alloc_traced(PyBytesIO {
 		ob_base: PyObjectHeader::new(cls),
 		buffer:  Some(data),
 		pos:     0,
 		exports: 0,
-	}))
-	.cast::<PyObject>();
+	});
+	abi::account_external(payload);
 	BYTES_IO_INSTANCES
 		.lock()
 		.unwrap_or_else(|poison| poison.into_inner())
@@ -1352,6 +1370,10 @@ struct PyStringIO {
 
 unsafe impl Send for PyStringIO {}
 
+impl HeldRoots for PyStringIO {
+	unsafe fn held_roots(&self, _push: &mut dyn FnMut(*mut PyObject)) {}
+}
+
 static STRING_IO_TYPE: LazyLock<usize> = LazyLock::new(|| {
 	let mut ty = Box::new(PyType::new(
 		abi::runtime_type_type().cast_const(),
@@ -1432,11 +1454,11 @@ impl PyStringIO {
 		let (buffer, pos) = self.open_parts()?;
 		if !written.is_empty() {
 			if *pos > buffer.len() {
-				buffer.resize(*pos, '\0');
+				abi::account_growth(buffer, |buffer| buffer.resize(*pos, '\0'));
 			}
 			let end = *pos + written.len();
 			if end > buffer.len() {
-				buffer.resize(end, '\0');
+				abi::account_growth(buffer, |buffer| buffer.resize(end, '\0'));
 			}
 			buffer[*pos..end].copy_from_slice(&written);
 			*pos = end;
@@ -1658,7 +1680,7 @@ unsafe extern "C" fn stringio_new(
 			sio.pos = 0;
 		},
 	}
-	Box::into_raw(Box::new(sio)).cast::<PyObject>()
+	crate::gcroot::alloc_traced(sio)
 }
 
 unsafe extern "C" fn stringio_getattro(

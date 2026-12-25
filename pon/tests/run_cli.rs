@@ -561,7 +561,6 @@ for name, loop in loops.items():
     print(name, resident_kib() - before)
 "#;
 
-#[cfg(target_os = "linux")]
 #[test]
 fn run_keeps_contents_intact_for_del() {
 	let dir = TempDir::new("pon-run-del-contents");
@@ -581,6 +580,7 @@ fn run_keeps_contents_intact_for_del() {
 	);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn run_reclaims_bytes_wide_integers_and_large_payloads() {
 	let dir = TempDir::new("pon-run-reclaim-bytes");
@@ -605,6 +605,108 @@ fn run_reclaims_bytes_wide_integers_and_large_payloads() {
 		};
 		assert!(growth < limit, "{name} loop kept {growth} KiB");
 	}
+}
+
+/// Bytearrays, arrays and in-memory streams used to be immortal leaked boxes.
+#[cfg(target_os = "linux")]
+const BUFFER_LOOPS: &str = r#"import array, gc, io
+
+def resident_kib():
+    with open("/proc/self/status") as status:
+        for line in status:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+
+def loops():
+    for i in range(100):
+        bytearray(b"x" * 1000000)
+        grown = bytearray()
+        grown.extend(b"y" * 1000000)
+        array.array("b", b"z" * 1000000)
+        stream = io.BytesIO()
+        stream.write(b"w" * 1000000)
+        text = io.StringIO()
+        text.write("v" * 250000)
+    for i in range(5000):
+        iter(array.array("b", b"ab")), io.BytesIO(b"ab"), io.StringIO("ab")
+
+loops()
+gc.collect()
+gc.collect()
+before = resident_kib()
+loops()
+gc.collect()
+gc.collect()
+grew = resident_kib() - before
+view = memoryview(bytearray(b"kept alive"))[5:]
+gc.collect()
+gc.collect()
+print("reclaimed" if grew < 131072 else "grew %d KiB" % grew, bytes(view))
+"#;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_reclaims_bytearrays_arrays_and_memory_streams() {
+	let dir = TempDir::new("pon-run-buffer-loops");
+	let script = dir.path().join("buffers.py");
+	fs::write(&script, BUFFER_LOOPS).expect("write buffer loop fixture");
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(&script)
+		.output()
+		.expect("run pon buffer loops");
+	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+	assert_eq!(String::from_utf8_lossy(&output.stdout), "reclaimed b'alive'\n");
+}
+
+/// Nothing kept a weak reference's callback alive, so a lambda was gone by the
+/// time its referent died. `BytesIO` subclasses have their own native layout.
+const WEAKREF_CALLBACKS: &str = r#"
+import gc, io, weakref
+
+class Plain:
+    pass
+
+class Stream(io.BytesIO):
+    pass
+
+log = []
+
+def watch(make):
+    objects = [make() for _ in range(50)]
+    refs = [weakref.ref(o, lambda r, i=i: log.append(i)) for i, o in enumerate(objects)]
+    for _ in range(3):
+        gc.collect()
+    [lambda: i for i in range(500)]
+    return refs
+
+def churn(depth):
+    if depth:
+        churn(depth - 1)
+
+for make in (Plain, Stream):
+    log.clear()
+    refs = watch(make)
+    churn(50)
+    for _ in range(4):
+        gc.collect()
+    dead = sum(r() is None for r in refs)
+    print(dead >= 45, len(log) == dead)
+"#;
+
+#[test]
+fn run_calls_weakref_callbacks_that_nothing_else_holds() {
+	let dir = TempDir::new("pon-run-weakref-callbacks");
+	let script = dir.path().join("callbacks.py");
+	fs::write(&script, WEAKREF_CALLBACKS).expect("write weakref callback fixture");
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(&script)
+		.env("PON_GC_POISON", "1")
+		.output()
+		.expect("run pon weakref callbacks");
+	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+	assert_eq!(String::from_utf8_lossy(&output.stdout), "True True\nTrue True\n");
 }
 
 /// Deques and native iterators are GC allocations: thousands of short-lived

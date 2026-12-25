@@ -1,13 +1,15 @@
 //! Mutable bytearray implementation.
 //!
 //! WS-STR keeps bytearray as an owned mutable byte vector with Python-shaped
-//! formatting and method helpers.  Hub integration can later move allocation
-//! into the GC without changing this operation layer.
+//! formatting and method helpers.  Objects live on the GC heap; the byte
+//! vector is freed with them.
 
 use std::{ptr, sync::LazyLock};
 
 use crate::{
-	object::{PyObjectHeader, PyType},
+	abi::account_growth,
+	gcroot::HeldRoots,
+	object::{PyObject, PyObjectHeader, PyType},
 	types::bytes_,
 };
 
@@ -47,13 +49,19 @@ pub fn bytearray_type() -> *mut PyType {
 	*BYTEARRAY_TYPE as *mut PyType
 }
 
-/// Allocates a boxed bytearray object outside the GC-managed heap.
+impl HeldRoots for PyByteArray {
+	unsafe fn held_roots(&self, _push: &mut dyn FnMut(*mut PyObject)) {}
+}
+
+/// Allocates a bytearray object on the GC heap.
 #[must_use]
 pub fn boxed_bytearray(bytes: &[u8]) -> *mut PyByteArray {
-	Box::into_raw(Box::new(PyByteArray {
+	let object = crate::gcroot::alloc_traced(PyByteArray {
 		ob_base: PyObjectHeader::new(bytearray_type()),
 		bytes:   bytes.to_vec(),
-	}))
+	});
+	crate::abi::account_external(bytes.len());
+	object.cast::<PyByteArray>()
 }
 
 /// Returns true when `object_type` is the WS-STR bytearray type descriptor.
@@ -284,11 +292,11 @@ pub fn is_title(bytes: &[u8]) -> bool {
 }
 
 pub fn append(array: &mut PyByteArray, value: u8) {
-	array.bytes.push(value);
+	account_growth(&mut array.bytes, |bytes| bytes.push(value));
 }
 
 pub fn extend(array: &mut PyByteArray, values: &[u8]) {
-	array.bytes.extend_from_slice(values);
+	account_growth(&mut array.bytes, |bytes| bytes.extend_from_slice(values));
 }
 
 pub fn insert(array: &mut PyByteArray, index: isize, value: u8) {
@@ -299,7 +307,7 @@ pub fn insert(array: &mut PyByteArray, index: isize, value: u8) {
 		index
 	};
 	index = index.clamp(0, len);
-	array.bytes.insert(index as usize, value);
+	account_growth(&mut array.bytes, |bytes| bytes.insert(index as usize, value));
 }
 
 pub fn pop(array: &mut PyByteArray, index: Option<isize>) -> Result<u8, String> {
@@ -324,7 +332,7 @@ pub fn clear(array: &mut PyByteArray) {
 }
 
 pub fn resize(array: &mut PyByteArray, size: usize) {
-	array.bytes.resize(size, 0);
+	account_growth(&mut array.bytes, |bytes| bytes.resize(size, 0));
 }
 
 pub fn set_index(array: &mut PyByteArray, index: isize, value: u8) -> Result<(), String> {
@@ -342,7 +350,9 @@ pub fn delete_index(array: &mut PyByteArray, index: isize) -> Result<(), String>
 pub fn set_slice(array: &mut PyByteArray, start: usize, end: usize, values: &[u8]) {
 	let start = start.min(array.bytes.len());
 	let end = end.min(array.bytes.len()).max(start);
-	array.bytes.splice(start..end, values.iter().copied());
+	account_growth(&mut array.bytes, |bytes| {
+		bytes.splice(start..end, values.iter().copied());
+	});
 }
 
 /// CPython-shaped `repr(bytearray(...))` for representative byte payloads.
