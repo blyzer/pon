@@ -7,10 +7,9 @@
 use std::{ptr, sync::LazyLock};
 
 use crate::{
-	abi::account_growth,
 	gcroot::HeldRoots,
 	object::{PyObject, PyObjectHeader, PyType},
-	types::bytes_,
+	types::{bytes_, memoryview::ViewedStorage},
 };
 
 /// Boxed mutable Python `bytearray` value used by WS-STR helper entry points.
@@ -19,8 +18,10 @@ use crate::{
 pub struct PyByteArray {
 	/// Common object header; this field must remain first.
 	pub ob_base: PyObjectHeader,
-	/// Owned byte storage.
+	/// Owned byte storage. Call [`PyByteArray::reserve`] before growing it.
 	pub bytes:   Vec<u8>,
+	/// Keeps buffers that memoryviews still point at.
+	pub views:   ViewedStorage,
 }
 
 impl PyByteArray {
@@ -28,6 +29,11 @@ impl PyByteArray {
 	#[must_use]
 	pub fn as_slice(&self) -> &[u8] {
 		&self.bytes
+	}
+
+	/// Makes room for `additional` more bytes without invalidating views.
+	pub fn reserve(&mut self, additional: usize) {
+		self.views.reserve(&mut self.bytes, additional);
 	}
 
 	/// Returns the current mutable byte payload.
@@ -59,6 +65,7 @@ pub fn boxed_bytearray(bytes: &[u8]) -> *mut PyByteArray {
 	let object = crate::gcroot::alloc_traced(PyByteArray {
 		ob_base: PyObjectHeader::new(bytearray_type()),
 		bytes:   bytes.to_vec(),
+		views:   ViewedStorage::default(),
 	});
 	crate::abi::account_external(bytes.len());
 	object.cast::<PyByteArray>()
@@ -292,11 +299,13 @@ pub fn is_title(bytes: &[u8]) -> bool {
 }
 
 pub fn append(array: &mut PyByteArray, value: u8) {
-	account_growth(&mut array.bytes, |bytes| bytes.push(value));
+	array.reserve(1);
+	array.bytes.push(value);
 }
 
 pub fn extend(array: &mut PyByteArray, values: &[u8]) {
-	account_growth(&mut array.bytes, |bytes| bytes.extend_from_slice(values));
+	array.reserve(values.len());
+	array.bytes.extend_from_slice(values);
 }
 
 pub fn insert(array: &mut PyByteArray, index: isize, value: u8) {
@@ -307,7 +316,8 @@ pub fn insert(array: &mut PyByteArray, index: isize, value: u8) {
 		index
 	};
 	index = index.clamp(0, len);
-	account_growth(&mut array.bytes, |bytes| bytes.insert(index as usize, value));
+	array.reserve(1);
+	array.bytes.insert(index as usize, value);
 }
 
 pub fn pop(array: &mut PyByteArray, index: Option<isize>) -> Result<u8, String> {
@@ -332,7 +342,21 @@ pub fn clear(array: &mut PyByteArray) {
 }
 
 pub fn resize(array: &mut PyByteArray, size: usize) {
-	account_growth(&mut array.bytes, |bytes| bytes.resize(size, 0));
+	array.reserve(size.saturating_sub(array.bytes.len()));
+	array.bytes.resize(size, 0);
+}
+
+/// Python `bytearray *= count`.
+pub fn repeat_in_place(array: &mut PyByteArray, count: isize) {
+	let len = array.bytes.len();
+	if count <= 0 {
+		array.bytes.clear();
+		return;
+	}
+	array.reserve(len * (count as usize - 1));
+	for _ in 1..count {
+		array.bytes.extend_from_within(..len);
+	}
 }
 
 pub fn set_index(array: &mut PyByteArray, index: isize, value: u8) -> Result<(), String> {
@@ -350,9 +374,8 @@ pub fn delete_index(array: &mut PyByteArray, index: isize) -> Result<(), String>
 pub fn set_slice(array: &mut PyByteArray, start: usize, end: usize, values: &[u8]) {
 	let start = start.min(array.bytes.len());
 	let end = end.min(array.bytes.len()).max(start);
-	account_growth(&mut array.bytes, |bytes| {
-		bytes.splice(start..end, values.iter().copied());
-	});
+	array.reserve(values.len().saturating_sub(end - start));
+	array.bytes.splice(start..end, values.iter().copied());
 }
 
 /// CPython-shaped `repr(bytearray(...))` for representative byte payloads.
@@ -401,8 +424,11 @@ mod tests {
 
 	#[test]
 	fn mutators_update_backing_vec() {
-		let mut array =
-			PyByteArray { ob_base: PyObjectHeader::new(bytearray_type()), bytes: b"abc".to_vec() };
+		let mut array = PyByteArray {
+			ob_base: PyObjectHeader::new(bytearray_type()),
+			bytes:   b"abc".to_vec(),
+			views:   ViewedStorage::default(),
+		};
 		append(&mut array, b'd');
 		insert(&mut array, 1, b'Z');
 		set_slice(&mut array, 2, 4, b"YY");
@@ -412,5 +438,29 @@ mod tests {
 		assert_eq!(array.bytes, b"aYY");
 		clear(&mut array);
 		assert!(array.bytes.is_empty());
+	}
+
+	#[test]
+	fn growing_a_viewed_buffer_leaves_the_old_one_readable() {
+		let grow: [fn(&mut PyByteArray); 5] = [
+			|array| append(array, 1),
+			|array| extend(array, &[1; 100]),
+			|array| insert(array, 0, 1),
+			|array| resize(array, 100),
+			|array| set_slice(array, 1, 2, &[1; 100]),
+		];
+		for change in grow {
+			let mut array = PyByteArray {
+				ob_base: PyObjectHeader::new(bytearray_type()),
+				bytes:   b"abc".to_vec().into_boxed_slice().into_vec(),
+				views:   ViewedStorage::default(),
+			};
+			array.views.mark_viewed();
+			let view = array.bytes.as_ptr();
+			change(&mut array);
+			assert_ne!(array.bytes.as_ptr(), view);
+			// SAFETY: The retired buffer is still owned by `array`.
+			assert_eq!(unsafe { core::slice::from_raw_parts(view, 3) }, b"abc");
+		}
 	}
 }

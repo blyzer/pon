@@ -71,7 +71,7 @@ pub(crate) fn list_type() -> *mut PyType {
 			sq_ass_item:       Some(list_ass_item_slot),
 			sq_contains:       Some(list_contains_slot),
 			sq_inplace_concat: Some(list_inplace_concat_slot),
-			sq_inplace_repeat: None,
+			sq_inplace_repeat: Some(list_inplace_repeat_slot),
 			sq_iter:           Some(seq_iter_slot),
 			sq_iternext:       None,
 		}));
@@ -1609,6 +1609,45 @@ unsafe extern "C" fn list_inplace_concat_slot(
 	let values = match sequence_to_vec(other) {
 		Ok(values) => values,
 		Err(message) => return raise_seq_type_error(message),
+	};
+	for value in values {
+		if let Err(message) = list_append_raw(receiver, value) {
+			return raise_seq_stream_error(message);
+		}
+	}
+	receiver
+}
+
+/// `sq_inplace_repeat`: `list *= count` changes and returns the SAME object.
+/// Anything that is not an integer is left to the plain binary path.
+unsafe extern "C" fn list_inplace_repeat_slot(
+	receiver: *mut PyObject,
+	count: *mut PyObject,
+) -> *mut PyObject {
+	let count = match repeat_count_value(count) {
+		Ok(count) => count,
+		Err(message) if message == "repeat count is out of range" => {
+			return raise_seq_repeat_error(message);
+		},
+		Err(_) => {
+			crate::thread_state::pon_err_clear();
+			return unsafe { super::pon_not_implemented() };
+		},
+	};
+	let Some(list) = (unsafe { list_cells(receiver) }) else {
+		return unsafe { super::pon_not_implemented() };
+	};
+	if count <= 0 {
+		let _guard = crate::sync::begin_critical_section(receiver);
+		list.len = 0;
+		return receiver;
+	}
+	// SAFETY: `list_cells` returned the live storage.
+	let items = unsafe { core::slice::from_raw_parts(list.items.cast_const(), list.len) };
+	let items = if list.len == 0 { &[][..] } else { items };
+	let values = match repeated_values(items, count - 1) {
+		Ok(values) => values,
+		Err(message) => return raise_typed(ExceptionKind::MemoryError, &message),
 	};
 	for value in values {
 		if let Err(message) = list_append_raw(receiver, value) {

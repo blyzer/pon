@@ -1326,6 +1326,19 @@ pub(crate) unsafe fn try_inplace_binary(
 			SlotOutcome::Missing | SlotOutcome::NotImplemented => {},
 		}
 	}
+	if op == BINARY_MUL {
+		let slot = unsafe {
+			(*ty)
+				.tp_as_sequence
+				.as_ref()
+				.and_then(|methods| methods.sq_inplace_repeat)
+		};
+		match unsafe { call_binary_slot(slot, a, b) } {
+			SlotOutcome::Value(value) => return Some(value),
+			SlotOutcome::Error => return Some(ptr::null_mut()),
+			SlotOutcome::Missing | SlotOutcome::NotImplemented => {},
+		}
+	}
 	if let Some(name) = inplace_dunder_name(op) {
 		match unsafe { call_binary_dunder(ty, name, a, b) } {
 			SlotOutcome::Value(value) => return Some(value),

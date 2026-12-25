@@ -36,7 +36,7 @@ use crate::{
 	intern::intern,
 	object::{PyMappingMethods, PyObject, PyObjectHeader, PySequenceMethods, PyType},
 	thread_state::pon_err_clear,
-	types::{exc::ExceptionKind, slice_::PySlice, type_::unicode_text},
+	types::{exc::ExceptionKind, memoryview::ViewedStorage, slice_::PySlice, type_::unicode_text},
 };
 
 type BuiltinFn = unsafe extern "C" fn(*mut *mut PyObject, usize) -> *mut PyObject;
@@ -55,6 +55,8 @@ struct PyArrayObject {
 	/// Native-endian element storage; length is always a multiple of the
 	/// typecode's item size.
 	data:     Vec<u8>,
+	/// Keeps buffers that memoryviews still point at.
+	views:    ViewedStorage,
 }
 
 #[repr(C)]
@@ -137,6 +139,7 @@ fn alloc_array(typecode: u8, data: Vec<u8>) -> *mut PyObject {
 		ob_base: PyObjectHeader::new(array_type()),
 		typecode,
 		data,
+		views: ViewedStorage::default(),
 	});
 	abi::account_external(payload);
 	object
@@ -144,7 +147,8 @@ fn alloc_array(typecode: u8, data: Vec<u8>) -> *mut PyObject {
 
 /// Appends raw item bytes to the payload.
 fn extend_data(array: &mut PyArrayObject, bytes: &[u8]) {
-	abi::account_growth(&mut array.data, |data| data.extend_from_slice(bytes));
+	array.views.reserve(&mut array.data, bytes.len());
+	array.data.extend_from_slice(bytes);
 }
 
 unsafe fn as_array<'a>(object: *mut PyObject) -> Option<&'a mut PyArrayObject> {
@@ -181,6 +185,13 @@ pub(crate) unsafe fn buffer_view(object: *mut PyObject) -> Option<ArrayBufferVie
 		format:   buffer_format(array.typecode),
 		itemsize: item_size(array.typecode),
 	})
+}
+
+/// Records that a pointer into an array's payload was handed out.
+pub(crate) fn mark_viewed(object: *mut PyObject) {
+	if let Some(array) = unsafe { as_array(object) } {
+		array.views.mark_viewed();
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -888,9 +899,10 @@ fn array_assign_slice(
 	if indices.step == 1 {
 		let start = indices.start as usize * size;
 		let stop = indices.stop.max(indices.start) as usize * size;
-		abi::account_growth(&mut array.data, |data| {
-			data.splice(start..stop, replacement);
-		});
+		array
+			.views
+			.reserve(&mut array.data, replacement.len().saturating_sub(stop.saturating_sub(start)));
+		array.data.splice(start..stop, replacement);
 		return Ok(());
 	}
 	// As in CPython's `array`, assigning nothing to a stepped slice deletes it.

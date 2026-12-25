@@ -266,6 +266,7 @@ pub fn boxed_memoryview_from_exporter(
 	foreign_buffer: *mut c_void,
 	foreign_release: Option<unsafe extern "C" fn(*mut PyObject, *mut c_void)>,
 ) -> *mut PyMemoryView {
+	mark_viewed(base);
 	let view = PyMemoryView {
 		ob_base: PyObjectHeader::new(memoryview_type()),
 		base,
@@ -284,6 +285,62 @@ pub fn boxed_memoryview_from_exporter(
 			.cast::<PyMemoryView>();
 	}
 	crate::gcroot::alloc_traced(view).cast::<PyMemoryView>()
+}
+
+/// What a resizable exporter remembers about the views over its buffer.
+///
+/// CPython refuses to resize a buffer while a view of it exists. Pon only
+/// learns that a view is gone when it is collected, so refusing would reject
+/// valid programs. Instead a viewed buffer never moves: growing past its
+/// capacity continues in a new allocation, and the old one stays readable
+/// until the exporter dies, which its views prevent.
+#[derive(Debug, Default)]
+pub struct ViewedStorage {
+	viewed:  bool,
+	retired: Vec<Vec<u8>>,
+}
+
+impl ViewedStorage {
+	/// Records that the address of the current buffer was handed out.
+	pub fn mark_viewed(&mut self) {
+		self.viewed = true;
+	}
+
+	/// Makes room for `additional` more bytes in `buffer`. Later changes within
+	/// that room do not reallocate.
+	pub fn reserve(&mut self, buffer: &mut Vec<u8>, additional: usize) {
+		if buffer.capacity() - buffer.len() >= additional {
+			return;
+		}
+		if !self.viewed {
+			crate::abi::account_growth(buffer, |buffer| buffer.reserve(additional));
+			return;
+		}
+		let needed = buffer.len().saturating_add(additional);
+		let mut moved = Vec::with_capacity(needed.max(buffer.capacity().saturating_mul(2)));
+		moved.extend_from_slice(buffer);
+		crate::abi::account_external(moved.capacity());
+		self.retired.push(core::mem::replace(buffer, moved));
+		self.viewed = false;
+	}
+}
+
+/// Records that a pointer into `exporter`'s buffer outlives the current call.
+/// Exporters that never move their buffer ignore this.
+pub(crate) fn mark_viewed(exporter: *mut PyObject) {
+	if exporter.is_null() || !crate::tag::is_heap(exporter) {
+		return;
+	}
+	if bytearray_::is_bytearray_type(unsafe { (*exporter).ob_type }) {
+		// SAFETY: The type check establishes the `PyByteArray` layout.
+		unsafe {
+			(*exporter.cast::<bytearray_::PyByteArray>())
+				.views
+				.mark_viewed()
+		};
+	} else {
+		array_::mark_viewed(exporter);
+	}
 }
 
 /// Constructs a memoryview over bytes, bytearray, or another memoryview.

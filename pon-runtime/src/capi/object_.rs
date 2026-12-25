@@ -1595,6 +1595,7 @@ unsafe fn fill_typed_buffer_info_impl(
 		(*view).internal = ptr::null_mut();
 	}
 	super::pin_object(object);
+	crate::types::memoryview::mark_viewed(object);
 	0
 }
 
