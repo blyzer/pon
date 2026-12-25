@@ -95,6 +95,19 @@ fn registry() -> std::sync::MutexGuard<'static, HashMap<usize, Vec<usize>>> {
 	WEAKREFS.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
+/// Callbacks of the weak references whose referent is still alive. The
+/// references are leaked boxes the collector does not scan, so nothing else
+/// keeps a callback such as a lambda alive until it is due.
+pub(crate) fn gc_held_roots() -> Vec<*mut PyObject> {
+	registry()
+		.values()
+		.flatten()
+		// SAFETY: registered weak references are live `PyWeakRef` boxes.
+		.map(|&weakref| unsafe { (*(weakref as *const PyWeakRef)).callback })
+		.filter(|callback| !callback.is_null())
+		.collect()
+}
+
 unsafe fn object_type_name(object: *mut PyObject) -> Option<&'static str> {
 	if object.is_null() || unsafe { (*object).ob_type.is_null() } {
 		return None;
@@ -133,6 +146,16 @@ unsafe fn is_weakrefable(object: *mut PyObject) -> bool {
 	matches!(unsafe { (*ty).name() }, "function")
 }
 
+/// Whether `referent` has the [`PyHeapInstance`] weakref field. An instance of
+/// a `BytesIO` subclass does not: it has the class id of a heap instance but
+/// the native `BytesIO` layout.
+unsafe fn has_weakref_field(referent: *mut PyObject) -> bool {
+	let ty = unsafe { (*referent).ob_type };
+	!ty.is_null()
+		&& unsafe { (*ty).gc_type_id } == type_::TYPE_ID_HEAP_INSTANCE.0 as usize
+		&& !crate::native::io::is_bytesio_instance(referent)
+}
+
 fn register_weakref(referent: *mut PyObject, weakref: *mut PyObject) {
 	registry()
 		.entry(referent as usize)
@@ -144,8 +167,7 @@ fn register_weakref(referent: *mut PyObject, weakref: *mut PyObject) {
 		if is_type_referent(referent) {
 			return;
 		}
-		let ty = (*referent).ob_type;
-		if !ty.is_null() && (*ty).gc_type_id == type_::TYPE_ID_HEAP_INSTANCE.0 as usize {
+		if has_weakref_field(referent) {
 			(*referent.cast::<PyHeapInstance>()).weakrefs = weakref;
 		}
 	}
@@ -667,7 +689,8 @@ pub fn clear_weakrefs(referent: *mut PyObject) {
 			} else {
 				weakref_ref.wrapper
 			};
-			(weakref_ref.callback, receiver)
+			// Off the registry the callback is no longer a root; it runs once.
+			(core::mem::replace(&mut weakref_ref.callback, ptr::null_mut()), receiver)
 		};
 		if !callback.is_null() {
 			let mut argv = [receiver];
@@ -681,12 +704,7 @@ pub fn clear_weakrefs(referent: *mut PyObject) {
 		}
 	}
 	unsafe {
-		let ty = if referent.is_null() {
-			ptr::null()
-		} else {
-			(*referent).ob_type
-		};
-		if !ty.is_null() && (*ty).gc_type_id == type_::TYPE_ID_HEAP_INSTANCE.0 as usize {
+		if !referent.is_null() && has_weakref_field(referent) {
 			(*referent.cast::<PyHeapInstance>()).weakrefs = ptr::null_mut();
 		}
 	}
@@ -735,11 +753,15 @@ pub(crate) fn snapshot_del_classes() {
 		classes.extend(types.iter().filter_map(|&ty| {
 			// SAFETY: as above.
 			let mro = unsafe { crate::mro::mro_entries(ty) };
-			mro.iter().any(|cls| defining.contains(cls)).then_some(ty as usize)
+			mro.iter()
+				.any(|cls| defining.contains(cls))
+				.then_some(ty as usize)
 		}));
 		classes.sort_unstable();
 	}
-	*DEL_CLASSES.lock().unwrap_or_else(|poison| poison.into_inner()) = classes;
+	*DEL_CLASSES
+		.lock()
+		.unwrap_or_else(|poison| poison.into_inner()) = classes;
 }
 
 /// `__del__` step of every heap-instance layout. It runs before anything the

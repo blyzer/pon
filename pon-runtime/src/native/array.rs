@@ -10,9 +10,9 @@
 //! checks and `OverflowError` texts match CPython even for values that do
 //! not fit the inline `i64` fast path.
 //!
-//! Instances are immortal leaked boxes (the `_contextvars`/`_collections`
-//! pattern).  Arrays store no Python object references — the payload is raw
-//! numeric bytes — so there is nothing to report as GC roots.
+//! Instances live on the GC heap and own their payload.  Arrays store no
+//! Python object references — the payload is raw numeric bytes — so there is
+//! nothing to trace; an array iterator holds its array.
 //!
 //! Surface: construction from bytes/str/iterables, `append`/`extend`/
 //! `insert`/`tolist`/`tobytes`/`frombytes`/`fromlist`/`count`/`index`/
@@ -23,10 +23,7 @@
 //! `memoryview(array)`.
 
 use core::ffi::c_int;
-use std::{
-	ptr,
-	sync::{LazyLock, Mutex},
-};
+use std::{ptr, sync::LazyLock};
 
 use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive};
@@ -35,6 +32,7 @@ use super::{builtins_mod::VARIADIC_ARITY, install_module};
 use crate::{
 	abi,
 	abstract_op::{RICH_EQ, RICH_GE, RICH_GT, RICH_LE, RICH_LT, RICH_NE},
+	gcroot::HeldRoots,
 	intern::intern,
 	object::{PyMappingMethods, PyObject, PyObjectHeader, PySequenceMethods, PyType},
 	thread_state::pon_err_clear,
@@ -121,23 +119,32 @@ fn array_type() -> *mut PyType {
 // ---------------------------------------------------------------------------
 // Allocation
 //
-// Instances are immortal leaked boxes.  The registry exists only so the
-// allocation pattern stays auditable alongside the other native seeds; array
-// payloads are raw bytes, never GC references, so no root reporting is needed.
+// Instances are GC heap objects; the payload vector is dropped with them.
 
-static REGISTRY: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+impl HeldRoots for PyArrayObject {
+	unsafe fn held_roots(&self, _push: &mut dyn FnMut(*mut PyObject)) {}
+}
+
+impl HeldRoots for PyArrayIter {
+	unsafe fn held_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
+		push(self.array.cast::<PyObject>());
+	}
+}
 
 fn alloc_array(typecode: u8, data: Vec<u8>) -> *mut PyObject {
-	let object = Box::into_raw(Box::new(PyArrayObject {
+	let payload = data.capacity();
+	let object = crate::gcroot::alloc_traced(PyArrayObject {
 		ob_base: PyObjectHeader::new(array_type()),
 		typecode,
 		data,
-	}));
-	REGISTRY
-		.lock()
-		.unwrap_or_else(|poison| poison.into_inner())
-		.push(object as usize);
-	object.cast::<PyObject>()
+	});
+	abi::account_external(payload);
+	object
+}
+
+/// Appends raw item bytes to the payload.
+fn extend_data(array: &mut PyArrayObject, bytes: &[u8]) {
+	abi::account_growth(&mut array.data, |data| data.extend_from_slice(bytes));
 }
 
 unsafe fn as_array<'a>(object: *mut PyObject) -> Option<&'a mut PyArrayObject> {
@@ -539,7 +546,7 @@ fn extend_from_bytes(array: &mut PyArrayObject, payload: &[u8]) -> Result<(), *m
 	if payload.len() % item_size(array.typecode) != 0 {
 		return Err(raise_value_error("bytes length not a multiple of item size"));
 	}
-	array.data.extend_from_slice(payload);
+	extend_data(array, payload);
 	Ok(())
 }
 
@@ -630,13 +637,13 @@ unsafe extern "C" fn array_new(
 			));
 		}
 		for ch in text.chars() {
-			array.data.extend_from_slice(&(ch as u32).to_ne_bytes());
+			extend_data(array, &(ch as u32).to_ne_bytes());
 		}
 		return object;
 	}
 	if let Some(other) = unsafe { as_array(initializer) } {
 		if other.typecode == typecode {
-			array.data.extend_from_slice(&other.data);
+			extend_data(array, &other.data);
 			return object;
 		}
 		// Cross-typecode construction converts element by element.
@@ -647,7 +654,7 @@ unsafe extern "C" fn array_new(
 				return ptr::null_mut();
 			}
 			match value_to_item(typecode, boxed) {
-				Ok(item_bytes) => array.data.extend_from_slice(item_bytes.as_slice()),
+				Ok(item_bytes) => extend_data(array, item_bytes.as_slice()),
 				Err(raised) => return raised,
 			}
 		}
@@ -655,7 +662,7 @@ unsafe extern "C" fn array_new(
 	}
 	match collect_converted(typecode, initializer) {
 		Ok(converted) => {
-			array.data.extend_from_slice(&converted);
+			extend_data(array, &converted);
 			object
 		},
 		Err(()) => ptr::null_mut(),
@@ -881,7 +888,9 @@ fn array_assign_slice(
 	if indices.step == 1 {
 		let start = indices.start as usize * size;
 		let stop = indices.stop.max(indices.start) as usize * size;
-		array.data.splice(start..stop, replacement);
+		abi::account_growth(&mut array.data, |data| {
+			data.splice(start..stop, replacement);
+		});
 		return Ok(());
 	}
 	// As in CPython's `array`, assigning nothing to a stepped slice deletes it.
@@ -976,12 +985,11 @@ unsafe extern "C" fn array_iter(object: *mut PyObject) -> *mut PyObject {
 	if unsafe { as_array(object) }.is_none() {
 		return fail("array receiver is invalid");
 	}
-	let iter = Box::into_raw(Box::new(PyArrayIter {
+	crate::gcroot::alloc_traced(PyArrayIter {
 		ob_base: PyObjectHeader::new(*ARRAY_ITER_TYPE as *mut PyType),
 		array:   untag(object).cast::<PyArrayObject>(),
 		index:   0,
-	}));
-	iter.cast::<PyObject>()
+	})
 }
 
 unsafe extern "C" fn array_iter_next(object: *mut PyObject) -> *mut PyObject {
@@ -991,7 +999,7 @@ unsafe extern "C" fn array_iter_next(object: *mut PyObject) -> *mut PyObject {
 	}
 	// SAFETY: Receiver is a live PyArrayIter allocated by `array_iter`.
 	let iter = unsafe { &mut *object.cast::<PyArrayIter>() };
-	// SAFETY: The referenced array is an immortal leaked box.
+	// SAFETY: The iterator keeps its array alive.
 	let array = unsafe { &*iter.array };
 	if iter.index < element_count(array) {
 		let value = item_to_object(array, iter.index);
@@ -1183,7 +1191,7 @@ unsafe extern "C" fn array_append_method(argv: *mut *mut PyObject, argc: usize) 
 	};
 	match value_to_item(array.typecode, rest[0]) {
 		Ok(item_bytes) => {
-			array.data.extend_from_slice(item_bytes.as_slice());
+			extend_data(array, item_bytes.as_slice());
 			none()
 		},
 		Err(raised) => raised,
@@ -1206,12 +1214,12 @@ unsafe extern "C" fn array_extend_method(argv: *mut *mut PyObject, argc: usize) 
 		}
 		// Self-extend snapshots via the copied Vec either way.
 		let payload = other_array.data.clone();
-		array.data.extend_from_slice(&payload);
+		extend_data(array, &payload);
 		return none();
 	}
 	match collect_converted(array.typecode, other) {
 		Ok(converted) => {
-			array.data.extend_from_slice(&converted);
+			extend_data(array, &converted);
 			none()
 		},
 		Err(()) => ptr::null_mut(),
@@ -1246,8 +1254,8 @@ unsafe extern "C" fn array_insert_method(argv: *mut *mut PyObject, argc: usize) 
 			let size = item_size(array.typecode);
 			let offset = index * size;
 			let tail = array.data.split_off(offset);
-			array.data.extend_from_slice(item_bytes.as_slice());
-			array.data.extend_from_slice(&tail);
+			extend_data(array, item_bytes.as_slice());
+			extend_data(array, &tail);
 			none()
 		},
 		Err(raised) => raised,
@@ -1327,7 +1335,7 @@ unsafe extern "C" fn array_fromlist_method(argv: *mut *mut PyObject, argc: usize
 	// size when any element fails to convert.
 	match collect_converted(array.typecode, other) {
 		Ok(converted) => {
-			array.data.extend_from_slice(&converted);
+			extend_data(array, &converted);
 			none()
 		},
 		Err(()) => ptr::null_mut(),
