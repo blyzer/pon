@@ -640,6 +640,8 @@ static BYTEARRAY_SEQUENCE_METHODS: LazyLock<usize> = LazyLock::new(|| {
 		sq_length: Some(bytearray_len_slot),
 		sq_concat: Some(pon_bytearray_concat),
 		sq_repeat: Some(bytearray_repeat_slot),
+		sq_inplace_concat: Some(bytearray_inplace_concat_slot),
+		sq_inplace_repeat: Some(bytearray_inplace_repeat_slot),
 		sq_item: Some(bytearray_item_slot),
 		sq_ass_item: Some(bytearray_ass_item_slot),
 		sq_contains: Some(bytes_contains_slot),
@@ -1391,6 +1393,50 @@ unsafe extern "C" fn bytearray_repeat_slot(
 		Ok(count) => unsafe { pon_bytearray_repeat(object, count) },
 		Err(message) => raise_repeat_error(message),
 	}
+}
+
+/// `bytearray += bytes-like`: extends and returns the same object.
+unsafe extern "C" fn bytearray_inplace_concat_slot(
+	object: *mut PyObject,
+	other: *mut PyObject,
+) -> *mut PyObject {
+	let (Ok(array), Ok(values)) = (bytearray_object_mut(object), expect_bytes_like(other)) else {
+		return unsafe { super::pon_not_implemented() };
+	};
+	bytearray_type::extend(array, &values);
+	object
+}
+
+/// `bytearray *= count`: repeats in place and returns the same object.
+/// Anything that is not an integer is left to the plain binary path.
+unsafe extern "C" fn bytearray_inplace_repeat_slot(
+	object: *mut PyObject,
+	count_object: *mut PyObject,
+) -> *mut PyObject {
+	let count = match repeat_count_value(count_object) {
+		Ok(count) => count,
+		Err(message) if message == "repeat count is out of range" => {
+			return raise_repeat_error(message);
+		},
+		Err(_) => {
+			crate::thread_state::pon_err_clear();
+			return unsafe { super::pon_not_implemented() };
+		},
+	};
+	let Ok(array) = bytearray_object_mut(object) else {
+		return unsafe { super::pon_not_implemented() };
+	};
+	if !repeat_fits(array.bytes.len(), count) {
+		return raise_typed(ExceptionKind::MemoryError, "");
+	}
+	bytearray_type::repeat_in_place(array, count);
+	object
+}
+
+/// CPython's error for `bytes`/`bytearray` `+` with something else.
+fn raise_byte_concat_error(left: *mut PyObject, right: *mut PyObject) -> *mut PyObject {
+	let name = |object| unsafe { crate::types::dict::type_name(object) }.unwrap_or("object");
+	raise_type_error(&format!("can't concat {} to {}", name(right), name(left)))
 }
 
 unsafe extern "C" fn memoryview_len_slot(object: *mut PyObject) -> isize {
@@ -2446,10 +2492,11 @@ pub unsafe extern "C" fn pon_bytes_concat(
 ) -> *mut PyObject {
 	crate::untag_prelude!(left, right);
 	super::catch_object_helper(|| {
-		let (Ok(left), Ok(right)) = (expect_bytes_like(left), expect_bytes_like(right)) else {
-			return super::return_null_with_error("bytes concatenation requires bytes-like operands");
+		let (Ok(left_bytes), Ok(right_bytes)) = (expect_bytes_like(left), expect_bytes_like(right))
+		else {
+			return raise_byte_concat_error(left, right);
 		};
-		as_object_ptr(bytes_type::boxed_bytes(&bytes_type::concat(&left, &right)))
+		as_object_ptr(bytes_type::boxed_bytes(&bytes_type::concat(&left_bytes, &right_bytes)))
 	})
 }
 
@@ -2474,12 +2521,14 @@ pub unsafe extern "C" fn pon_bytearray_concat(
 ) -> *mut PyObject {
 	crate::untag_prelude!(left, right);
 	super::catch_object_helper(|| {
-		let (Ok(left), Ok(right)) = (expect_bytes_like(left), expect_bytes_like(right)) else {
-			return super::return_null_with_error(
-				"bytearray concatenation requires bytes-like operands",
-			);
+		let (Ok(left_bytes), Ok(right_bytes)) = (expect_bytes_like(left), expect_bytes_like(right))
+		else {
+			return raise_byte_concat_error(left, right);
 		};
-		as_object_ptr(bytearray_type::boxed_bytearray(&bytearray_type::concat(&left, &right)))
+		as_object_ptr(bytearray_type::boxed_bytearray(&bytearray_type::concat(
+			&left_bytes,
+			&right_bytes,
+		)))
 	})
 }
 
@@ -2767,7 +2816,23 @@ pub unsafe extern "C" fn pon_bytes_method(
 ) -> *mut PyObject {
 	crate::untag_prelude!(receiver);
 	super::catch_object_helper(|| {
-		let receiver_object = receiver;
+		// These change the receiver itself and need no copy of its contents.
+		if !receiver.is_null()
+			&& crate::tag::is_heap(receiver)
+			&& bytearray_type::is_bytearray_type(unsafe { (*receiver).ob_type })
+			&& let Some(args) = raw_args(argv, argc)
+		{
+			match method {
+				BYTES_METHOD_APPEND => return bytearray_append_method(receiver, args),
+				BYTES_METHOD_EXTEND => return bytearray_extend_method(receiver, args),
+				BYTES_METHOD_INSERT => return bytearray_insert_method(receiver, args),
+				BYTES_METHOD_POP => return bytearray_pop_method(receiver, args),
+				BYTES_METHOD_REMOVE => return bytearray_remove_method(receiver, args),
+				BYTES_METHOD_CLEAR => return bytearray_clear_method(receiver, args),
+				BYTES_METHOD_RESIZE => return bytearray_resize_method(receiver, args),
+				_ => {},
+			}
+		}
 		let Ok((receiver, mutable_receiver)) = expect_bytes_receiver(receiver) else {
 			let type_name = unsafe { crate::types::dict::type_name(receiver) }.unwrap_or("<unknown>");
 			return super::return_null_with_error(format!(
@@ -2834,13 +2899,10 @@ pub unsafe extern "C" fn pon_bytes_method(
 			BYTES_METHOD_ISASCII => bytes_predicate_method(args, bytes_type::is_ascii(&receiver)),
 			BYTES_METHOD_HEX => bytes_hex_method(&receiver, args),
 			BYTES_METHOD_FROMHEX => bytes_fromhex_method(args, mutable_receiver),
-			BYTES_METHOD_APPEND => bytearray_append_method(receiver_object, args),
-			BYTES_METHOD_EXTEND => bytearray_extend_method(receiver_object, args),
-			BYTES_METHOD_INSERT => bytearray_insert_method(receiver_object, args),
-			BYTES_METHOD_POP => bytearray_pop_method(receiver_object, args),
-			BYTES_METHOD_REMOVE => bytearray_remove_method(receiver_object, args),
-			BYTES_METHOD_CLEAR => bytearray_clear_method(receiver_object, args),
-			BYTES_METHOD_RESIZE => bytearray_resize_method(receiver_object, args),
+			BYTES_METHOD_APPEND | BYTES_METHOD_EXTEND | BYTES_METHOD_INSERT | BYTES_METHOD_POP
+			| BYTES_METHOD_REMOVE | BYTES_METHOD_CLEAR | BYTES_METHOD_RESIZE => {
+				raise_type_error("expected bytearray object")
+			},
 			BYTES_METHOD_TRANSLATE => bytes_translate_method(&receiver, args, mutable_receiver),
 			_ => super::return_null_with_error("unknown bytes method selector"),
 		}
@@ -4745,7 +4807,8 @@ fn normalize_byte_index(index: isize, len: usize) -> Result<usize, String> {
 }
 
 fn bytes_item_object(object: *mut PyObject, index: isize) -> Result<*mut PyObject, String> {
-	let bytes = expect_bytes_like(object)?;
+	// SAFETY: Nothing below runs Python code before the byte is read.
+	let bytes = unsafe { borrow_bytes_like(object) }.ok_or("expected bytes-like object")?;
 	let index =
 		normalize_byte_index(index, bytes.len()).map_err(|m| retype_byte_index_error(m, object))?;
 	Ok(unsafe { super::pon_const_int(i64::from(bytes[index])) })
@@ -4828,7 +4891,9 @@ fn bytearray_delete_slice(object: *mut PyObject, key: *mut PyObject) -> Result<(
 		.filter(|(position, _)| !selected.contains(&(*position as isize)))
 		.map(|(_, byte)| *byte)
 		.collect();
-	array.bytes = kept;
+	// Shrink in place: a memoryview may point at this buffer.
+	array.bytes.clear();
+	array.bytes.extend_from_slice(&kept);
 	Ok(())
 }
 

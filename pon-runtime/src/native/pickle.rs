@@ -129,6 +129,7 @@ fn alloc_picklebuffer(
 	len: usize,
 	readonly: bool,
 ) -> *mut PyObject {
+	memoryview::mark_viewed(base);
 	let object = Box::into_raw(Box::new(PyPickleBuffer {
 		ob_base: PyObjectHeader::new(picklebuffer_type()),
 		base,

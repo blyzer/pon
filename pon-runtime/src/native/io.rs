@@ -170,12 +170,117 @@ static BINARY_FILE_TYPE: LazyLock<usize> = LazyLock::new(|| {
 		"FileIO",
 		std::mem::size_of::<PyNativeFile>(),
 	));
+	ty.tp_new = Some(file_io_new);
 	ty.tp_getattro = Some(file_getattro);
 	ty.tp_setattro = Some(file_setattro);
 	ty.tp_iter = Some(file_iter_slot);
 	ty.tp_iternext = Some(file_iternext_slot);
 	Box::into_raw(ty) as usize
 });
+
+/// `FileIO(file, mode='r', closefd=True, opener=None)`: the unbuffered binary
+/// file `open()` builds underneath its buffer.
+unsafe extern "C" fn file_io_new(
+	cls: *mut PyType,
+	args: *mut PyObject,
+	kwargs: *mut PyObject,
+) -> *mut PyObject {
+	if cls != binary_file_type() {
+		// Subclass instances do not embed a native file.
+		return unsafe { type_::type_new(cls, args, kwargs) };
+	}
+	const NAMES: [&str; 4] = ["file", "mode", "closefd", "opener"];
+	let mut values = [ptr::null_mut::<PyObject>(); 4];
+	let positional = match unsafe { type_::positional_args_from_object(args) } {
+		Ok(args) => args,
+		Err(message) => return raise_type_error(&message),
+	};
+	if positional.len() > values.len() {
+		return raise_type_error(&format!(
+			"FileIO() takes at most 4 arguments ({} given)",
+			positional.len()
+		));
+	}
+	values[..positional.len()].copy_from_slice(&positional);
+	if !kwargs.is_null() {
+		let entries = match unsafe { crate::types::dict::dict_entries_snapshot(kwargs) } {
+			Ok(entries) => entries,
+			Err(message) => return raise_type_error(&message),
+		};
+		for entry in entries {
+			let key = unsafe { type_::unicode_text(entry.key) }.unwrap_or("");
+			let Some(index) = NAMES.iter().position(|name| *name == key) else {
+				return raise_type_error(&format!(
+					"FileIO() got an unexpected keyword argument '{key}'"
+				));
+			};
+			if !values[index].is_null() {
+				return raise_type_error(&format!(
+					"argument for FileIO() given by name ('{key}') and position ({})",
+					index + 1
+				));
+			}
+			values[index] = entry.value;
+		}
+	}
+	let [file, mode, closefd, opener] = values;
+	if file.is_null() {
+		return raise_type_error("FileIO() missing required argument 'file' (pos 1)");
+	}
+	let mode = if mode.is_null() {
+		"r"
+	} else {
+		match unsafe { type_::unicode_text(crate::tag::untag_arg(mode)) } {
+			Some(mode) => mode,
+			None => return raise_type_error("FileIO() argument 'mode' must be str"),
+		}
+	};
+	if mode.chars().any(|ch| !"rwaxb+".contains(ch)) {
+		return raise_value_error(&format!("invalid mode: {mode}"));
+	}
+	// `open()` spells the same mode with a mandatory `b` and reports it so.
+	let primary: String = mode.chars().filter(|ch| !"b+".contains(*ch)).collect();
+	let plus = if mode.contains('+') { "+" } else { "" };
+	let mode = alloc_str(&format!("{primary}b{plus}"));
+	let closefd = if closefd.is_null() {
+		py_bool(true)
+	} else {
+		match unsafe { abi::pon_is_true(closefd) } {
+			-1 => return ptr::null_mut(),
+			truth => py_bool(truth != 0),
+		}
+	};
+	let none = unsafe { abi::pon_none() };
+	let opener = if opener.is_null() { none } else { opener };
+	let unbuffered = py_int(0);
+	if [mode, closefd, unbuffered]
+		.iter()
+		.any(|object| object.is_null())
+	{
+		return ptr::null_mut();
+	}
+	let opened =
+		finish_open(open_from_args(&[file, mode, unbuffered, none, none, none, closefd, opener]));
+	// Once open, CPython reports `w+` as `rb+`.
+	if primary == "w"
+		&& !plus.is_empty()
+		&& let Some(file) = unsafe { as_file(opened) }
+	{
+		file.mode = "rb+".to_owned();
+	}
+	opened
+}
+
+fn finish_open(opened: Result<*mut PyObject, OpenError>) -> *mut PyObject {
+	match opened {
+		Ok(object) => object,
+		Err(OpenError::Type(message)) => raise_type_error(&message),
+		Err(OpenError::Value(message)) => raise_value_error(&message),
+		Err(OpenError::Io(message)) => raise_io_error(&message),
+		Err(OpenError::Errno(errno, path)) => crate::native::raise_errno(errno, Some(&path)),
+		Err(OpenError::Pending) => ptr::null_mut(),
+	}
+}
 
 fn unsupported_operation_class() -> Result<*mut PyObject, String> {
 	let os_error = builtin_class("OSError")?;
@@ -4439,14 +4544,7 @@ unsafe extern "C" fn open_code_entry(argv: *mut *mut PyObject, argc: usize) -> *
 	if mode.is_null() {
 		return ptr::null_mut();
 	}
-	match open_from_args(&[args[0], mode]) {
-		Ok(object) => object,
-		Err(OpenError::Type(message)) => raise_type_error(&message),
-		Err(OpenError::Value(message)) => raise_value_error(&message),
-		Err(OpenError::Io(message)) => raise_io_error(&message),
-		Err(OpenError::Errno(errno, path)) => crate::native::raise_errno(errno, Some(&path)),
-		Err(OpenError::Pending) => ptr::null_mut(),
-	}
+	finish_open(open_from_args(&[args[0], mode]))
 }
 
 /// `_io.text_encoding(encoding, stacklevel=2)`: pass a concrete encoding
@@ -4486,14 +4584,7 @@ pub(super) unsafe extern "C" fn builtin_open(
 		Ok(args) => args,
 		Err(message) => return raise_type_error(&message),
 	};
-	match open_from_args(args) {
-		Ok(object) => object,
-		Err(OpenError::Type(message)) => raise_type_error(&message),
-		Err(OpenError::Value(message)) => raise_value_error(&message),
-		Err(OpenError::Io(message)) => raise_io_error(&message),
-		Err(OpenError::Errno(errno, path)) => crate::native::raise_errno(errno, Some(&path)),
-		Err(OpenError::Pending) => ptr::null_mut(),
-	}
+	finish_open(open_from_args(args))
 }
 
 /// Builtin `input()` entry point registered by `builtins_mod`.
@@ -4844,8 +4935,12 @@ fn open_host_file(path: &std::path::Path, mode: &OpenMode) -> Result<File, OpenE
 	if let Err(message) = guard.leave() {
 		return Err(OpenError::Io(format!("OSError: {message}")));
 	}
-	opened
-		.map_err(|error| OpenError::Errno(error.raw_os_error().unwrap_or(libc::EIO), path.to_string_lossy().into_owned()))
+	opened.map_err(|error| {
+		OpenError::Errno(
+			error.raw_os_error().unwrap_or(libc::EIO),
+			path.to_string_lossy().into_owned(),
+		)
+	})
 }
 
 fn alloc_file(
@@ -5021,6 +5116,7 @@ type FileMethodEntry = unsafe extern "C" fn(*mut *mut PyObject, usize) -> *mut P
 fn file_method_entry(attr: &str, binary: bool) -> Option<FileMethodEntry> {
 	match attr {
 		"read" => Some(file_read_method),
+		"readall" if binary => Some(file_readall_method),
 		"read1" if binary => Some(file_read1_method),
 		"readinto" if binary => Some(file_readinto_method),
 		"readinto1" if binary => Some(file_readinto_method),
@@ -5152,6 +5248,13 @@ unsafe extern "C" fn file_read_method(argv: *mut *mut PyObject, argc: usize) -> 
 		Ok(bytes) => bytes_to_python(file, bytes),
 		Err(error) => raise_file_op_error(error),
 	}
+}
+
+unsafe extern "C" fn file_readall_method(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	if argc > 1 {
+		return raise_type_error(&format!("readall() takes no arguments ({} given)", argc - 1));
+	}
+	unsafe { file_read_method(argv, argc) }
 }
 
 unsafe extern "C" fn file_read1_method(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {

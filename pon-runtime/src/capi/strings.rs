@@ -1007,6 +1007,8 @@ unsafe extern "C" fn capi_bytearray_as_string(object: *mut PyObject) -> *mut c_c
 		raise_null::<PyObject>(ExceptionKind::TypeError, "expected bytearray object");
 		return ptr::null_mut();
 	};
+	// C may keep the pointer while Python code resizes the object.
+	bytearray.views.mark_viewed();
 	bytearray.as_mut_slice().as_mut_ptr().cast::<c_char>()
 }
 

@@ -607,6 +607,102 @@ fn run_reclaims_bytes_wide_integers_and_large_payloads() {
 	}
 }
 
+/// `+=` and `*=` made a new object, so other references kept the old value.
+/// Growing a viewed buffer freed the memory its memoryview pointed at.
+const INPLACE_BUFFERS: &str = r#"
+from array import array
+
+for make, more in ((lambda: bytearray(b"ab"), b"c"), (lambda: [1, 2], (3,))):
+    value = alias = make()
+    value += more
+    value *= 2
+    print(value is alias, alias)
+    value *= 0
+    print(value is alias, alias)
+
+for make in (lambda: bytearray(b"0123456789abcdef"), lambda: array("B", b"0123456789abcdef")):
+    for grow in (
+        lambda b: b.append(1),
+        lambda b: b.extend(bytearray(b"x" * 5000)),
+    ):
+        buffer = make()
+        view = memoryview(buffer)
+        grow(buffer)
+        junk = [bytearray(b"!" * 16) for _ in range(50)]
+        assert bytes(view) == b"0123456789abcdef", bytes(view)
+
+buffer = bytearray(b"0123456789abcdef")
+view = memoryview(buffer)
+del buffer[::2]
+buffer.extend(b"ABCDEFGH")
+print(bytes(view))
+
+for bad in (lambda: b"a" + 1, lambda: bytearray(b"a") + "s"):
+    try:
+        bad()
+    except TypeError as error:
+        print(error)
+"#;
+
+#[test]
+fn run_changes_buffers_in_place_without_invalidating_views() {
+	let dir = TempDir::new("pon-run-inplace-buffers");
+	let script = dir.path().join("inplace.py");
+	fs::write(&script, INPLACE_BUFFERS).expect("write in-place buffer fixture");
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(&script)
+		.output()
+		.expect("run pon in-place buffers");
+	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+	assert_eq!(
+		String::from_utf8_lossy(&output.stdout),
+		"True bytearray(b'abcabc')\nTrue bytearray(b'')\nTrue [1, 2, 3, 1, 2, 3]\nTrue []\n\
+		 b'13579bdfABCDEFGH'\ncan't concat int to bytes\ncan't concat str to bytearray\n"
+	);
+}
+
+/// `FileIO` had no constructor: calling it made a generic object whose
+/// `close()` wrote past its end.
+const FILE_IO: &str = r#"
+import gc, io, sys
+
+path = sys.argv[1]
+f = io.FileIO(path, "w")
+print(f.mode, f.write(b"hello"))
+f.close()
+for _ in range(300):
+    io.FileIO(path).close()
+gc.collect()
+gc.collect()
+with io.FileIO(file=path, mode="r+") as f:
+    print(f.mode, f.readall(), f.readable(), f.writable())
+print(io.BufferedReader(io.FileIO(path)).read())
+for args in ((path, "x"), (path, "rt"), ()):
+    try:
+        io.FileIO(*args)
+    except (OSError, ValueError, TypeError) as error:
+        print(type(error).__name__)
+"#;
+
+#[test]
+fn run_constructs_file_io_objects() {
+	let dir = TempDir::new("pon-run-file-io");
+	let script = dir.path().join("file_io.py");
+	fs::write(&script, FILE_IO).expect("write FileIO fixture");
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(&script)
+		.arg(dir.path().join("data"))
+		.output()
+		.expect("run pon FileIO");
+	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+	assert_eq!(
+		String::from_utf8_lossy(&output.stdout),
+		"wb 5\nrb+ b'hello' True True\nb'hello'\nFileExistsError\nValueError\nTypeError\n"
+	);
+}
+
 /// Bytearrays, arrays and in-memory streams used to be immortal leaked boxes.
 #[cfg(target_os = "linux")]
 const BUFFER_LOOPS: &str = r#"import array, gc, io
