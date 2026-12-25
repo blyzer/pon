@@ -153,10 +153,15 @@ fn str_translate_table_type() -> *mut PyType {
 #[repr(C)]
 struct PyBytesIter {
 	ob_base: PyObjectHeader,
-	/// Borrowed pointer to the boxed bytes receiver (a leaked, non-GC
-	/// allocation).
+	/// The bytes receiver.
 	bytes:   *mut PyObject,
 	index:   usize,
+}
+
+impl crate::gcroot::HeldRoots for PyBytesIter {
+	unsafe fn held_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
+		push(self.bytes);
+	}
 }
 
 /// Process-lifetime `bytes_iterator` type so `type(iter(b''))` is stable.
@@ -177,12 +182,11 @@ unsafe extern "C" fn bytes_iter_slot(object: *mut PyObject) -> *mut PyObject {
 	if object.is_null() || !bytes_type::is_bytes_type(unsafe { (*object).ob_type }) {
 		return super::return_null_with_error("bytes iterator slot received a non-bytes receiver");
 	}
-	Box::into_raw(Box::new(PyBytesIter {
+	crate::gcroot::alloc_traced(PyBytesIter {
 		ob_base: PyObjectHeader::new(bytes_iter_type()),
 		bytes:   object,
 		index:   0,
-	}))
-	.cast::<PyObject>()
+	})
 }
 
 unsafe extern "C" fn bytes_iter_identity_slot(object: *mut PyObject) -> *mut PyObject {
@@ -207,10 +211,15 @@ unsafe extern "C" fn bytes_iter_next_slot(object: *mut PyObject) -> *mut PyObjec
 #[repr(C)]
 struct PyByteArrayIter {
 	ob_base:   PyObjectHeader,
-	/// Borrowed pointer to the boxed bytearray receiver (a leaked, non-GC
-	/// allocation).
+	/// The bytearray receiver.
 	bytearray: *mut PyObject,
 	index:     usize,
+}
+
+impl crate::gcroot::HeldRoots for PyByteArrayIter {
+	unsafe fn held_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
+		push(self.bytearray);
+	}
 }
 
 /// Process-lifetime `bytearray_iterator` type so `type(iter(bytearray()))` is
@@ -234,12 +243,11 @@ unsafe extern "C" fn bytearray_iter_slot(object: *mut PyObject) -> *mut PyObject
 			"bytearray iterator slot received a non-bytearray receiver",
 		);
 	}
-	Box::into_raw(Box::new(PyByteArrayIter {
+	crate::gcroot::alloc_traced(PyByteArrayIter {
 		ob_base:   PyObjectHeader::new(bytearray_iter_type()),
 		bytearray: object,
 		index:     0,
-	}))
-	.cast::<PyObject>()
+	})
 }
 
 unsafe extern "C" fn bytearray_iter_next_slot(object: *mut PyObject) -> *mut PyObject {

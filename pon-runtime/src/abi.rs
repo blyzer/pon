@@ -575,6 +575,7 @@ pub(crate) const TYPE_ID_EXCEPTION_GROUP: TypeId = TypeId(8);
 const TYPE_ID_ELLIPSIS: TypeId = TypeId(9);
 const TYPE_ID_FLOAT: TypeId = TypeId(47);
 const TYPE_ID_COMPLEX: TypeId = TypeId(48);
+const TYPE_ID_BYTES: TypeId = TypeId(49);
 
 /// Compiled function metadata shared across Phase-B call, frame, and tier-up
 /// helpers.
@@ -2340,6 +2341,11 @@ fn register_gc_types(heap: &Heap) {
 		trace:    trace_no_refs,
 		finalize: None,
 	});
+	heap.register_type(TYPE_ID_BYTES, GcTypeInfo {
+		size:     mem::size_of::<crate::types::bytes_::PyBytes>(),
+		trace:    trace_no_refs,
+		finalize: Some(crate::types::bytes_::finalize_bytes),
+	});
 	heap.register_type(TYPE_ID_COMPLEX, GcTypeInfo {
 		size:     mem::size_of::<complex_::PyComplex>(),
 		trace:    trace_no_refs,
@@ -2373,6 +2379,25 @@ fn alloc_leaf<T>(value: T, type_id: TypeId) -> *mut PyObject {
 		let block = (*heap).alloc(mem::size_of::<T>(), type_id).cast::<T>();
 		ptr::write(block, value);
 		block.cast::<PyObject>()
+	}
+}
+
+/// Allocates a `bytes` object that owns `value.len` payload bytes, freed by
+/// its finalizer.
+pub(crate) fn alloc_bytes(value: crate::types::bytes_::PyBytes) -> *mut PyObject {
+	let payload = value.len;
+	let object = alloc_leaf(value, TYPE_ID_BYTES);
+	account_external(payload);
+	object
+}
+
+/// Counts `bytes` owned outside the GC heap by a new object towards the next
+/// automatic collection.
+pub(crate) fn account_external(bytes: usize) {
+	let heap = AUTO_COLLECT_HEAP.load(Ordering::Acquire);
+	if !heap.is_null() {
+		// SAFETY: the published heap lives for the process.
+		unsafe { (*heap).account_external(bytes) };
 	}
 }
 
@@ -4447,11 +4472,13 @@ fn alloc_unicode(runtime: &Runtime, bytes: &[u8]) -> Result<*mut PyObject, Strin
 fn alloc_unicode_storage(runtime: &Runtime, bytes: Vec<u8>, len: usize) -> *mut PyObject {
 	let has_surrogates = bytes.len() != len;
 	assert!(!has_surrogates || len.checked_mul(2) == Some(bytes.len()));
+	let payload = bytes.len();
 	let data = Box::into_raw(bytes.into_boxed_slice()).cast::<u8>();
 	let object = runtime
 		.heap
 		.alloc(mem::size_of::<PyUnicode>(), TYPE_ID_UNICODE)
 		.cast::<PyUnicode>();
+	runtime.heap.account_external(payload);
 	// SAFETY: `object` points to a freshly allocated zeroed block of the right
 	// size.
 	unsafe {
@@ -7078,6 +7105,10 @@ fn collect_impl() -> Result<(), String> {
 	// Registered exit callbacks held by native `atexit`, mirroring
 	// `_contextvars`.
 	for value in crate::native::atexit::gc_held_roots() {
+		push_namespace_value_roots(value, &mut roots);
+	}
+	// Memoryviews over C buffers are leaked; their exporters are not.
+	for value in crate::types::memoryview::gc_held_roots() {
 		push_namespace_value_roots(value, &mut roots);
 	}
 	// Buffer exporters held by live native `PickleBuffer` instances,

@@ -566,6 +566,17 @@ impl Heap {
 		self.bytes_since_collect.load(Ordering::Relaxed)
 	}
 
+	/// Adds memory a new object owns outside the heap (a string's text, a wide
+	/// integer's digits) to [`Heap::allocation_debt`] (lock-free).
+	///
+	/// Without it only headers count, and a loop over large strings allocates
+	/// gigabytes before a collection is due. Such memory is left out of
+	/// [`Heap::live_bytes`] and [`Heap::reachable_bytes`]: those bound the work
+	/// of a collection, which never reads payloads.
+	pub fn account_external(&self, bytes: usize) {
+		self.bytes_since_collect.fetch_add(bytes, Ordering::Relaxed);
+	}
+
 	/// Estimated live bytes on the heap (lock-free; allocation adds,
 	/// sweeping subtracts reclaimed blocks).
 	#[must_use]

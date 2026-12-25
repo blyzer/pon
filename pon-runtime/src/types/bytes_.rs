@@ -1,8 +1,8 @@
 //! Bytes implementation.
 //!
-//! The Phase-B hub has not wired a GC-managed bytes type yet, so WS-STR keeps
-//! the concrete layout and pure operations here.  ABI helpers may box this type
-//! behind `*mut PyObject` for representative tier-0 behavior.
+//! The concrete layout and pure operations.  Objects live on the GC heap and
+//! own their payload, so a payload slice is valid only while something keeps
+//! the object itself alive.
 
 use std::{ptr, sync::LazyLock};
 
@@ -47,13 +47,30 @@ pub fn bytes_type() -> *mut PyType {
 	*BYTES_TYPE as *mut PyType
 }
 
-/// Allocates a boxed bytes object outside the GC-managed heap.
+/// Frees the payload of an unreferenced bytes object.
+pub(crate) unsafe extern "C" fn finalize_bytes(object: *mut u8) {
+	if object.is_null() {
+		return;
+	}
+	// SAFETY: The GC calls this only for live allocations registered as PyBytes.
+	let bytes = unsafe { &mut *object.cast::<PyBytes>() };
+	let payload = ptr::slice_from_raw_parts_mut(bytes.data.cast_mut(), bytes.len);
+	bytes.data = ptr::null();
+	bytes.len = 0;
+	if !payload.is_null() {
+		// SAFETY: `boxed_bytes` creates every payload with `Box::into_raw`.
+		drop(unsafe { Box::from_raw(payload) });
+	}
+}
+
+/// Allocates a bytes object on the GC heap.
 #[must_use]
 pub fn boxed_bytes(bytes: &[u8]) -> *mut PyBytes {
 	let data = bytes.to_vec().into_boxed_slice();
 	let len = data.len();
 	let data = Box::into_raw(data).cast::<u8>();
-	Box::into_raw(Box::new(PyBytes { ob_base: PyObjectHeader::new(bytes_type()), len, data }))
+	crate::abi::alloc_bytes(PyBytes { ob_base: PyObjectHeader::new(bytes_type()), len, data })
+		.cast::<PyBytes>()
 }
 
 /// Returns true when `object_type` is the WS-STR bytes type descriptor.
