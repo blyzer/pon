@@ -395,6 +395,21 @@ pub extern "C" fn pon_safepoint_poll() -> i32 {
 	safepoint_poll()
 }
 
+/// Generated-code poll at a loop back-edge.
+///
+/// Also runs a due automatic collection. Calls do so too, but a loop such as
+/// `for x in y: data += x` makes none, and its garbage piled up until it ended.
+/// A call in the loop body could collect here with the same values live, so
+/// this asks nothing new of the generated code.
+#[unsafe(no_mangle)]
+pub extern "C" fn pon_loop_poll() -> i32 {
+	let status = safepoint_poll();
+	if status == 0 {
+		crate::abi::maybe_auto_collect();
+	}
+	status
+}
+
 const GLOBAL_CRITICAL_SECTION_KEY: usize = 0;
 
 static GLOBAL_CRITICAL_SECTION_LOCK: PonMutex<()> = PonMutex::new(());

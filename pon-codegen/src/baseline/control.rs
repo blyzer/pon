@@ -6,7 +6,7 @@ use cranelift_codegen::ir::{
 use cranelift_frontend::FunctionBuilder;
 use pon_ir::ir::{BlockId, Function, Terminator};
 
-use super::emit_safepoint_poll;
+use super::emit_poll;
 use super::{
 	CodegenError, HelperFuncRefs, LowerState, call_pyobject_helper, offset_i32, osr_live_values,
 };
@@ -229,7 +229,7 @@ fn emit_backedge_instrumentation(
 	function: &Function,
 	enable_osr: bool,
 ) -> Result<(), CodegenError> {
-	emit_safepoint_poll(builder, helpers, exception_exit);
+	emit_poll(builder, helpers.loop_poll, exception_exit);
 
 	if enable_osr {
 		emit_osr_poll_and_transfer(builder, state, helpers, ptr_ty, target, function)?;

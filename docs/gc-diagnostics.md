@@ -41,7 +41,7 @@ When you add a `TYPE_ID_*` constant, add it to `TYPE_NAMES` in `pon-runtime/src/
 
 Retention is only half of the memory story. The opposite bug is an object the collector frees while Rust or generated code still uses it. Two switches make that deterministic instead of an occasional crash after minutes:
 
-- `PON_GC_STRESS=N` forces a collection on every N-th call dispatch (`1` collects on every call). Use a large N first (1000) and work down. Anything slower than a few minutes at N=10 is usually just the cost of collecting often.
+- `PON_GC_STRESS=N` forces a collection on every N-th call or loop iteration (`1` collects on every one). Use a large N first (1000) and work down. Anything slower than a few minutes at N=10 is usually just the cost of collecting often.
 - `PON_GC_POISON=1` overwrites every swept small-object slot with `0xDB` bytes. A use-after-free then dereferences `0xDBDBDBDBDBDBDBDB` and faults at the offending access, so a debugger backtrace names the holder that was missing from the root set.
 
 Use them together on a debug build, and compare the output with a run without them:

@@ -607,6 +607,44 @@ fn run_reclaims_bytes_wide_integers_and_large_payloads() {
 	}
 }
 
+/// Automatic collections ran only at calls, so a loop that makes none kept all
+/// its garbage until it ended.
+const LOOPS_WITHOUT_CALLS: &str = r#"
+def grow():
+    data = b""
+    kept = []
+    for i in range(20000):
+        data += b"A"
+        kept = [i, kept[0:1]]
+        wide = (i + 1) << 80
+    return data == b"A" * 20000 and kept == [19999, [19998]] and wide == 20000 << 80
+
+print(grow())
+"#;
+
+#[test]
+fn run_collects_in_loops_that_make_no_calls() {
+	let dir = TempDir::new("pon-run-loop-gc");
+	let script = dir.path().join("loops.py");
+	fs::write(&script, LOOPS_WITHOUT_CALLS).expect("write loop fixture");
+	let run = |settings: &[(&str, &str)]| {
+		let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+			.arg("run")
+			.arg(&script)
+			.envs(settings.iter().copied())
+			.output()
+			.expect("run pon loop fixture");
+		let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+		assert!(output.status.success(), "{stderr}");
+		assert_eq!(String::from_utf8_lossy(&output.stdout), "True\n");
+		stderr
+	};
+	// The loop allocates about 200 MB, and a collection is due every 64 MB.
+	let stats = run(&[("PON_GC_STATS", "1")]);
+	assert!(stats.contains("[pon-gc #2]"), "no collection ran during the loop: {stats}");
+	run(&[("PON_GC_POISON", "1"), ("PON_GC_STRESS", "50")]);
+}
+
 /// `+=` and `*=` made a new object, so other references kept the old value.
 /// Growing a viewed buffer freed the memory its memoryview pointed at.
 const INPLACE_BUFFERS: &str = r#"

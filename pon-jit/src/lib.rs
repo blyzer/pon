@@ -330,6 +330,7 @@ fn runtime_message() -> String {
 
 fn register_threading_symbols(builder: &mut JITBuilder) {
 	builder.symbol(pon_codegen::FT_SAFEPOINT_POLL, jit_safepoint_poll as *const u8);
+	builder.symbol(pon_codegen::FT_LOOP_POLL, pon_runtime::sync::pon_loop_poll as *const u8);
 	builder.symbol(pon_codegen::FT_GC_WRITE_BARRIER, jit_gc_write_barrier as *const u8);
 	builder.symbol(pon_codegen::FT_GC_WRITE_BARRIER_RANGE, jit_gc_write_barrier_range as *const u8);
 	builder.symbol(pon_codegen::FT_GC_STOP_REQUESTED, jit_gc_stop_requested as *const u8);

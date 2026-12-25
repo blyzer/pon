@@ -343,7 +343,7 @@ fn inst_spill_point(kind: &InstKind) -> bool {
 /// True when the terminator's lowering may invoke a user callable:
 /// `Branch`/`CondBranch` truth-test through `pon_is_true` (user
 /// `__bool__`/`__len__`).  Backedge `Jump` terminators drain pending signal
-/// handlers through `pon_safepoint_poll`, so they are conservatively spill
+/// handlers and may collect through `pon_loop_poll`, so they are conservatively spill
 /// points even though forward jumps usually only transfer control.  `ForLoop`
 /// only branches on the preceding `ForNext` result (its stop path reads the
 /// runtime StopIteration stash), and `Suspend`/`Return` route through the

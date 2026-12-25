@@ -255,6 +255,7 @@ pub(crate) struct HelperFuncRefs {
 	pub(crate) osr_poll:              FuncRef,
 	pub(crate) deopt_note:            FuncRef,
 	pub(crate) safepoint_poll:        FuncRef,
+	pub(crate) loop_poll:             FuncRef,
 	pub(crate) gc_write_barrier:      FuncRef,
 	pub(crate) gc_write_barrier_range: FuncRef,
 }
@@ -486,7 +487,7 @@ pub fn compile_function<M: Module>(
 		ptr_ty,
 	)?;
 	mark_bound_parameters(&mut state, ir, entry_arg_count);
-	emit_safepoint_poll(&mut builder, &helper_refs, exception_exit);
+	emit_poll(&mut builder, helper_refs.safepoint_poll, exception_exit);
 
 	let block_map: Vec<(pon_ir::ir::BlockId, ir::Block)> = ir
 		.blocks
@@ -1133,6 +1134,7 @@ pub(crate) fn declare_helper_refs<M: Module>(
 		osr_poll: module.declare_func_in_func(helpers.osr_poll, func),
 		deopt_note: module.declare_func_in_func(helpers.deopt_note, func),
 		safepoint_poll: module.declare_func_in_func(helpers.safepoint_poll, func),
+		loop_poll: module.declare_func_in_func(helpers.loop_poll, func),
 		gc_write_barrier: module.declare_func_in_func(helpers.gc_write_barrier, func),
 		gc_write_barrier_range: module.declare_func_in_func(helpers.gc_write_barrier_range, func),
 	}
@@ -2197,12 +2199,14 @@ fn store_stack_pyobject(
 		.call(helpers.gc_write_barrier, &[slot_addr, value]);
 }
 
-pub(crate) fn emit_safepoint_poll(
+/// Calls one of the zero-argument poll helpers and leaves through
+/// `exception_exit` when it reports an exception.
+pub(crate) fn emit_poll(
 	builder: &mut FunctionBuilder<'_>,
-	helpers: &HelperFuncRefs,
+	poll: FuncRef,
 	exception_exit: ir::Block,
 ) {
-	let call = builder.ins().call(helpers.safepoint_poll, &[]);
+	let call = builder.ins().call(poll, &[]);
 	let status = builder.func.dfg.inst_results(call)[0];
 	let ok = builder
 		.ins()
@@ -2413,6 +2417,7 @@ mod tests {
 		}
 
 		builder.symbol(crate::FT_SAFEPOINT_POLL, safepoint_poll as *const u8);
+		builder.symbol(crate::FT_LOOP_POLL, safepoint_poll as *const u8);
 		builder.symbol(crate::FT_GC_WRITE_BARRIER, write_barrier as *const u8);
 		builder.symbol(crate::FT_GC_WRITE_BARRIER_RANGE, write_barrier_range as *const u8);
 		builder.symbol(crate::FT_GC_STOP_REQUESTED, stop_requested as *const u8);
@@ -2900,33 +2905,25 @@ mod tests {
 		let clif = compiled_clif(&ir, 0);
 
 		assert!(clif.contains(crate::FT_SAFEPOINT_POLL));
-		// `pon_safepoint_poll` is the unique zero-arg status helper. Resolve
-		// its CLIF func ref structurally so the assertion survives helper-table
+		assert!(clif.contains(crate::FT_LOOP_POLL));
+		// The two polls are the only zero-arg status helpers. Resolve their CLIF
+		// func refs structurally so the assertion survives helper-table
 		// reordering (a hard-coded `fnN` breaks whenever a helper is inserted).
-		let poll_sig = clif
-			.lines()
-			.find_map(|line| {
-				line.trim().strip_prefix("sig").and_then(|rest| {
-					let (num, tail) = rest.split_once(" = ")?;
-					tail.starts_with("() -> i32").then(|| num.to_owned())
-				})
+		let definitions = |prefix: &'static str| {
+			clif.lines().filter_map(move |line| {
+				let (num, tail) = line.trim().strip_prefix(prefix)?.split_once(" = ")?;
+				Some((num.to_owned(), tail.to_owned()))
 			})
-			.expect("a zero-arg i32 status signature for pon_safepoint_poll");
-		let poll_fn = clif
-			.lines()
-			.find_map(|line| {
-				line.trim().strip_prefix("fn").and_then(|rest| {
-					let (num, tail) = rest.split_once(" = ")?;
-					tail
-						.ends_with(&format!("sig{poll_sig}"))
-						.then(|| num.to_owned())
-				})
-			})
-			.expect("a func ref bound to the safepoint-poll signature");
-		assert!(
-			clif.matches(&format!("call fn{poll_fn}()")).count() >= 2,
-			"expected function-entry and loop-backedge safepoint calls in CLIF:\n{clif}"
-		);
+		};
+		let poll_sigs: Vec<String> = definitions("sig")
+			.filter(|(_, tail)| tail.starts_with("() -> i32"))
+			.map(|(num, _)| format!("sig{num}"))
+			.collect();
+		let called = definitions("fn")
+			.filter(|(_, tail)| poll_sigs.iter().any(|sig| tail.ends_with(sig.as_str())))
+			.filter(|(num, _)| clif.contains(&format!("call fn{num}()")))
+			.count();
+		assert_eq!(called, 2, "expected one poll at entry and another at the backedge:\n{clif}");
 	}
 
 	#[test]
