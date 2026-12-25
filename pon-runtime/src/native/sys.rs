@@ -520,7 +520,7 @@ unsafe extern "C" fn jit_getattro(object: *mut PyObject, name: *mut PyObject) ->
 						intern("is_enabled"),
 					)
 				};
-				function as usize
+				crate::gcroot::pin_static(function) as usize
 			});
 			let function = *IS_ENABLED as *mut PyObject;
 			if function.is_null() {

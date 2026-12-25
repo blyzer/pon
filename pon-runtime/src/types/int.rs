@@ -1055,7 +1055,7 @@ pub fn from_bytes_function() -> *mut PyObject {
 				name,
 			)
 		};
-		function as usize
+		crate::gcroot::pin_static(function) as usize
 	});
 	*FUNCTION as *mut PyObject
 }
@@ -1074,7 +1074,7 @@ pub fn bool_from_bytes_function() -> *mut PyObject {
 				name,
 			)
 		};
-		function as usize
+		crate::gcroot::pin_static(function) as usize
 	});
 	*FUNCTION as *mut PyObject
 }

@@ -171,10 +171,32 @@ pub(crate) fn alloc_traced<T: HeldRoots + 'static>(value: T) -> *mut PyObject {
 	}
 }
 
-/// References held by startup-fallback objects. Consumed by
+/// Heap objects cached in Rust statics, which marking cannot see.
+static PINNED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Keeps `object` alive for the life of the process and returns it.
+///
+/// Every heap object stored in a Rust static (a lazily created function, a
+/// singleton list) needs this: nothing else references it, so without the pin
+/// it is reclaimed a few collections later and the static dangles. NULL is
+/// passed through.
+pub(crate) fn pin_static(object: *mut PyObject) -> *mut PyObject {
+	if !object.is_null() {
+		PINNED
+			.lock()
+			.unwrap_or_else(|poison| poison.into_inner())
+			.push(object as usize);
+	}
+	object
+}
+
+/// References held by startup-fallback objects and pinned statics. Consumed by
 /// `crate::abi::collect`.
 pub(crate) fn gc_held_roots() -> Vec<*mut PyObject> {
-	STARTUP_REGISTRY.held_roots()
+	let mut roots = STARTUP_REGISTRY.held_roots();
+	let pinned = PINNED.lock().unwrap_or_else(|poison| poison.into_inner());
+	roots.extend(pinned.iter().map(|&address| address as *mut PyObject));
+	roots
 }
 
 /// Every named registry that has received an entry, so

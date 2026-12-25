@@ -4817,10 +4817,10 @@ impl Drop for CallOperandsGuard {
 	}
 }
 
-// Both counters grow on allocation. Compare new allocations with the
-// survivors of the last collection, excluding the new allocations themselves.
-fn auto_collection_due(debt: usize, live_bytes: usize) -> bool {
-	debt >= AUTO_COLLECT_MIN_DEBT && debt >= live_bytes.saturating_sub(debt)
+// Compare new allocations with what the last collection could still reach, not
+// with what survived it: see [`Heap::reachable_bytes`].
+fn auto_collection_due(debt: usize, reachable_bytes: usize) -> bool {
+	debt >= AUTO_COLLECT_MIN_DEBT && debt >= reachable_bytes
 }
 
 /// `PON_GC_STRESS=N`: force a collection on every N-th call dispatch, whether
@@ -4851,7 +4851,7 @@ fn gc_stress_tick() -> bool {
 /// [`ACTIVE_CALL_OPERANDS`] at every level; helper-held buffers register
 /// through [`scoped_roots`]; blocks younger than one collection epoch are
 /// never reclaimed (see pon-gc's age gate). Policy: collect when the debt
-/// since the last collection reaches max(64 MiB, surviving bytes) — the classic
+/// since the last collection reaches max(64 MiB, reachable bytes) — the classic
 /// doubling bound.
 fn maybe_auto_collect() {
 	let mut heap = AUTO_COLLECT_HEAP.load(Ordering::Acquire);
@@ -4867,7 +4867,7 @@ fn maybe_auto_collect() {
 	let heap = unsafe { &*heap };
 	let stress_due = gc_stress_tick();
 	let debt = heap.allocation_debt();
-	if !stress_due && !auto_collection_due(debt, heap.live_bytes()) {
+	if !stress_due && !auto_collection_due(debt, heap.reachable_bytes()) {
 		return;
 	}
 	if AUTO_COLLECT_ACTIVE.swap(true, Ordering::AcqRel) {
@@ -7314,14 +7314,13 @@ mod tests {
 	use crate::{intern::intern, thread_state::test_state_lock};
 
 	#[test]
-	fn automatic_collection_rearms_after_survivors() {
+	fn automatic_collection_waits_for_the_reachable_size() {
 		let min = AUTO_COLLECT_MIN_DEBT;
 		assert!(!auto_collection_due(min - 1, min - 1));
 		assert!(auto_collection_due(min, min));
-		let survivors = 2 * min;
-		assert!(!auto_collection_due(survivors - 1, 2 * survivors - 1));
-		assert!(auto_collection_due(survivors, 2 * survivors));
-		assert!(auto_collection_due(min, min + 1));
+		let reachable = 2 * min;
+		assert!(!auto_collection_due(reachable - 1, reachable));
+		assert!(auto_collection_due(reachable, reachable));
 	}
 
 	unsafe extern "C" fn return_none(_argv: *mut *mut PyObject, _argc: usize) -> *mut PyObject {

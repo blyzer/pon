@@ -502,22 +502,15 @@ impl HeldRoots for NativeObject {
 }
 
 fn alloc_native(payload: NativePayload, ty: *mut PyType) -> *mut PyObject {
-	let holds_refs = matches!(
-		payload,
-		NativePayload::Enumerate { .. }
-			| NativePayload::Zip { .. }
-			| NativePayload::Map { .. }
-			| NativePayload::Filter { .. }
-			| NativePayload::CallableSentinelIterator { .. }
-	);
+	let immortal = matches!(payload, NativePayload::Placeholder(_));
 	let value = NativeObject { ob_base: PyObjectHeader::new(ty), payload };
-	if holds_refs {
-		// Traced GC allocation: the sources and callables it holds stay alive
-		// while it does, and it is reclaimed once unreferenced.
-		crate::gcroot::alloc_traced(value)
-	} else {
-		Box::into_raw(Box::new(value)).cast::<PyObject>()
+	if immortal {
+		return Box::into_raw(Box::new(value)).cast::<PyObject>();
 	}
+	// Traced GC allocation: the sources and callables it holds stay alive
+	// while it does, and it is reclaimed once unreferenced. Ranges hold no
+	// references but still belong here: every `for i in range(n)` makes two.
+	crate::gcroot::alloc_traced(value)
 }
 
 fn alloc_sequence(kind: SequenceKind, mut items: Vec<*mut PyObject>) -> *mut PyObject {
