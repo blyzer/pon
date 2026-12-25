@@ -337,6 +337,112 @@ fn run_reclaims_ranges_and_their_iterators() {
 	assert!(growth < 10 * 1024, "60,000 rounds of range loops kept {growth} KiB");
 }
 
+/// Literals, class patterns and class statements hand the runtime an array in
+/// the compiled frame, outside its stack map. When a hook collected halfway,
+/// the values not consumed yet were freed: wrong text, or a crash.
+const LITERAL_HOOKS: &str = r#"import gc
+
+def churn():
+    junk = [("z%d" % i) * 2 for i in range(400)]
+    gc.collect()
+
+def dup(text):
+    return text + "-" + text
+
+class Hook:
+    __match_args__ = ("first", "second", "third")
+    def __init__(self, name): self.name = name
+    def __hash__(self): churn(); return hash(self.name)
+    def __eq__(self, other): churn(); return self is other
+    def __format__(self, spec): churn(); return self.name + spec
+    first = property(lambda self: (churn(), dup("1"))[1])
+    second = property(lambda self: (churn(), dup("2"))[1])
+    third = property(lambda self: (churn(), dup("3"))[1])
+
+class Meta(type):
+    def __new__(m, n, b, ns, **k): churn(); return super().__new__(m, n, b, ns)
+    def __init__(c, n, b, ns, **k): churn(); c.keywords = k
+
+for _ in range(3):
+    text = f"{dup('a')}|{Hook('h')}|{dup('b')}|{Hook('i'):{dup('s')}}|{dup('c')}"
+    assert text == "a-a|h|b-b|is-s|c-c", text
+    d = {Hook("a"): dup("1"), dup("k"): dup("2"), Hook("b"): dup("3")}
+    assert list(d.values()) == ["1-1", "2-2", "3-3"]
+    assert [k if type(k) is str else k.name for k in d] == ["a", "k-k", "b"]
+    s = {Hook("a"), dup("k"), Hook("b"), dup("l")}
+    assert sorted(k if type(k) is str else k.name for k in s) == ["a", "b", "k-k", "l-l"]
+    match Hook("m"):
+        case Hook(a, b, third=c):
+            assert (a, b, c) == ("1-1", "2-2", "3-3"), (a, b, c)
+    class A(metaclass=Meta, p=dup("p"), q=dup("q")):
+        pass
+    churn()
+    assert A.keywords == {"p": "p-p", "q": "q-q"}, A.keywords
+print("ok")
+"#;
+
+#[test]
+fn run_keeps_literal_operands_alive_while_hooks_collect() {
+	let dir = TempDir::new("pon-run-literal-hooks");
+	let script = dir.path().join("hooks.py");
+	fs::write(&script, LITERAL_HOOKS).expect("write literal-hook fixture");
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(&script)
+		.env("PON_GC_POISON", "1")
+		.output()
+		.expect("run pon literal hooks");
+	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+	assert_eq!(output.stdout.as_slice(), b"ok\n");
+}
+
+/// Floats and complex numbers used to be immortal leaked boxes, one or more
+/// per arithmetic operation.
+#[cfg(target_os = "linux")]
+const FLOAT_LOOPS: &str = r#"import gc
+
+def resident_kib():
+    with open("/proc/self/status") as status:
+        for line in status:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+
+def loops():
+    x = 0.5
+    z = 1j
+    for i in range(50000):
+        x = x * 0.5 + 1.0
+        z = z * 0.5 + x
+    for _ in range(4):
+        gc.collect()
+    return x, z.imag
+
+first = loops()
+for _ in range(3):
+    loops()
+before = resident_kib()
+for _ in range(6):
+    assert loops() == first
+print(resident_kib() - before)
+"#;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_reclaims_floats_and_complex_numbers() {
+	let dir = TempDir::new("pon-run-reclaim-floats");
+	let script = dir.path().join("floats.py");
+	fs::write(&script, FLOAT_LOOPS).expect("write float fixture");
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(&script)
+		.output()
+		.expect("run pon float loops");
+	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+	let stdout = String::from_utf8_lossy(&output.stdout);
+	let growth: i64 = stdout.trim().parse().expect("growth in KiB");
+	assert!(growth < 10 * 1024, "300,000 rounds of float arithmetic kept {growth} KiB");
+}
+
 /// Deques and native iterators are GC allocations: thousands of short-lived
 /// ones must not stay in the heap (they used to be immortal leaked boxes that
 /// were pinned, with everything they referenced, for the life of the process).

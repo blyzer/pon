@@ -41,11 +41,11 @@ pub fn complex_type() -> *mut PyType {
 /// Boxes a pair of IEEE-754 doubles as a Python `complex`.
 #[must_use]
 pub fn from_f64s(real: f64, imag: f64) -> *mut PyObject {
-	Box::into_raw(Box::new(PyComplex {
+	crate::abi::alloc_complex(PyComplex {
 		ob_base: PyObjectHeader::new(*COMPLEX_TYPE as *const PyType),
 		real,
 		imag,
-	})) as *mut PyObject
+	})
 }
 
 /// Returns true for exact `complex` objects.

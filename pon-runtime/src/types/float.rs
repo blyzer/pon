@@ -33,10 +33,10 @@ pub fn float_type() -> *mut PyType {
 /// Boxes an IEEE-754 double as a Python `float`.
 #[must_use]
 pub fn from_f64(value: f64) -> *mut PyObject {
-	Box::into_raw(Box::new(PyFloat {
+	crate::abi::alloc_float(PyFloat {
 		ob_base: PyObjectHeader::new(*FLOAT_TYPE as *const PyType),
 		value,
-	})) as *mut PyObject
+	})
 }
 
 /// Returns true for exact `float` objects.

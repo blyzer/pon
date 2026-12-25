@@ -382,6 +382,52 @@ def c_cached_functions():
         results.append(bool.from_bytes(b"\x01"))
     return results
 
+class Hook:
+    # Collects from every hook a literal or pattern can call while it is built.
+    __match_args__ = ("first", "second", "third")
+    def __init__(self, name): self.name = name
+    def __hash__(self): churn(); return hash(self.name)
+    def __eq__(self, other): churn(); return isinstance(other, Hook) and self.name == other.name
+    def __format__(self, spec): churn(); return self.name + spec
+    def __repr__(self): churn(); return "<" + self.name + ">"
+    first = property(lambda self: (churn(), "1" + self.name)[1])
+    second = property(lambda self: (churn(), "2" + self.name)[1])
+    third = property(lambda self: (churn(), "3" + self.name)[1])
+
+def dup(text): return text + "-" + text
+
+def c_fstring_hooks():
+    return f"{dup('a')}|{Hook('h')}|{dup('b')}|{Hook('i'):{dup('s')}}|{dup('c')}|{Hook('j')!r}|{dup('d')}"
+
+def c_dict_set_literal_hooks():
+    d = {Hook("a"): dup("1"), dup("k"): dup("2"), Hook("b"): [dup("3")]}
+    s = {Hook("a"), dup("k"), Hook("b"), dup("l")}
+    return ([str(getattr(k, "name", k)) for k in d], list(d.values()), sorted(getattr(k, "name", k) for k in s))
+
+def c_match_class_hooks():
+    match Hook(dup("x")):
+        case Hook(a, b, third=c):
+            return (a, b, c)
+
+def c_class_keywords():
+    class Meta(type):
+        def __new__(m, n, b, ns, **k): churn(); return super().__new__(m, n, b, ns)
+        def __init__(c, n, b, ns, **k): churn(); c.keywords = k
+    class A(metaclass=Meta, p=dup("p"), q=dup("q")):
+        value = dup("v")
+    return (sorted(A.keywords.items()), A.value)
+
+def c_floats():
+    def f(a=1.5 * 3, *, b=complex(2, 3) * 2): return (a, b)
+    x = 7 * 0.25
+    def g(): return x
+    class R:
+        def __radd__(self, other): churn(); return other * 2
+    held = {i * 0.5: complex(i, i) for i in range(4)}
+    churn()
+    keyed = sorted([3, 1, 2], key=lambda v: (churn(), v * -1.5)[1])
+    return (f(), g(), held, keyed, (3 * 0.5) + R(), [0.5 * 3, len(str(churn())), 0.5 * 5])
+
 def c_ranges():
     it = iter(range(2, 40, 7))
     big = iter(range(2**70, 2**70 + 3))

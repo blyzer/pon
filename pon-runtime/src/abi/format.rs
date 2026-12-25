@@ -229,6 +229,7 @@ pub(crate) unsafe fn build_template_from_raw(
 	len: usize,
 ) -> Result<*mut PyObject, String> {
 	let parts = raw_template_parts(parts, len)?;
+	let _parts_guard = super::scoped_roots(&parts as *const _);
 	let mut strings = Vec::new();
 	let mut interpolations = Vec::new();
 	let mut pending_literal = String::new();
