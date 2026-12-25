@@ -561,7 +561,6 @@ for name, loop in loops.items():
     print(name, resident_kib() - before)
 "#;
 
-#[cfg(target_os = "linux")]
 #[test]
 fn run_keeps_contents_intact_for_del() {
 	let dir = TempDir::new("pon-run-del-contents");
@@ -581,6 +580,7 @@ fn run_keeps_contents_intact_for_del() {
 	);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn run_reclaims_bytes_wide_integers_and_large_payloads() {
 	let dir = TempDir::new("pon-run-reclaim-bytes");
