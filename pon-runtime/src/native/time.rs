@@ -1759,7 +1759,10 @@ unsafe extern "C" fn struct_time_repr(argv: *mut *mut PyObject, argc: usize) -> 
 		}
 		text.push_str(name);
 		text.push('=');
-		text.push_str(&super::builtins_mod::repr_text(element));
+		match super::builtins_mod::try_repr_text(element) {
+			Ok(repr) => text.push_str(&repr),
+			Err(()) => return core::ptr::null_mut(),
+		}
 	}
 	text.push(')');
 	// SAFETY: String allocation helper follows the NULL-sentinel contract.

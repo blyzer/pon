@@ -8094,28 +8094,40 @@ unsafe extern "C" fn os_makedirs(argv: *mut *mut PyObject, argc: usize) -> *mut 
 	}
 }
 
+/// `os.makedirs`, creating the missing parents first. Iterative, since a path
+/// may have more components than the stack has room for.
 fn makedirs_impl(path: &str, mode: libc::mode_t, exist_ok: bool) -> Result<(), MakedirsFailure> {
-	let (mut head, mut tail) = split_posix_path(path);
-	if tail.is_empty() {
-		let split = split_posix_path(&head);
-		head = split.0;
-		tail = split.1;
-	}
-	if !head.is_empty() && !tail.is_empty() && !path_exists(&head) {
-		if let Err(error) = makedirs_impl(&head, 0o777 as libc::mode_t, exist_ok) {
-			if error.errno != libc::EEXIST {
-				return Err(error);
-			}
+	// Prefixes of `path` still to create, outermost last, as their length and
+	// whether they end in `/.`.
+	let mut missing = vec![(path.len(), false)];
+	loop {
+		let (length, ends_in_dot) = missing.last_mut().expect("starts with one path");
+		let (mut head, mut tail) = split_posix_path(&path[..*length]);
+		if tail.is_empty() {
+			(head, tail) = split_posix_path(&head);
 		}
-		if tail == "." {
-			return Ok(());
+		if head.is_empty() || tail.is_empty() || path_exists(&head) {
+			break;
+		}
+		*ends_in_dot = tail == ".";
+		missing.push((head.len(), false));
+	}
+	while let Some((length, ends_in_dot)) = missing.pop() {
+		let path = &path[..length];
+		if ends_in_dot {
+			// Creating the parent created this path too.
+			continue;
+		}
+		let mode = if missing.is_empty() { mode } else { 0o777 };
+		match mkdir_errno(path, mode) {
+			Ok(()) => {},
+			Err(_) if exist_ok && path_is_dir(path) => {},
+			// Another process may have created a parent meanwhile.
+			Err(libc::EEXIST) if !missing.is_empty() => {},
+			Err(errno) => return Err(MakedirsFailure { errno, path: path.to_owned() }),
 		}
 	}
-	match mkdir_errno(path, mode) {
-		Ok(()) => Ok(()),
-		Err(_) if exist_ok && path_is_dir(path) => Ok(()),
-		Err(errno) => Err(MakedirsFailure { errno, path: path.to_owned() }),
-	}
+	Ok(())
 }
 
 fn split_posix_path(path: &str) -> (String, String) {

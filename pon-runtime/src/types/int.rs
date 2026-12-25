@@ -455,12 +455,9 @@ fn invalid_bytes_literal(bytes: &[u8], base: i32) -> String {
 }
 
 unsafe fn int_conversion_method(object: *mut PyObject, dunder: &str) -> Option<*mut PyObject> {
-	let method = unsafe { crate::abstract_op::get_attr(object, crate::intern::intern(dunder)) };
+	let method = unsafe { crate::abstract_op::conversion_method(object, dunder) }?;
 	if method.is_null() {
-		if crate::thread_state::pon_err_occurred() {
-			crate::thread_state::pon_err_clear();
-		}
-		return None;
+		return Some(ptr::null_mut());
 	}
 	let result = unsafe { abi::pon_call(method, ptr::null_mut(), 0) };
 	if result.is_null() {
@@ -875,6 +872,9 @@ pub(crate) unsafe extern "C" fn int_dunder_format_entry(
 		return raise_type_error(&format!("__format__() argument must be str, not {got}"));
 	};
 	let Some(value) = (unsafe { format_receiver_bigint(receiver) }) else {
+		if abi::exc::pending_exception_object().is_some() {
+			return ptr::null_mut();
+		}
 		let got = unsafe { crate::types::dict::type_name(receiver) }.unwrap_or("object");
 		return raise_type_error(&format!(
 			"descriptor '__format__' requires a 'int' object but received a '{got}'"
@@ -900,6 +900,7 @@ pub(crate) unsafe extern "C" fn int_dunder_format_entry(
 /// payload-embedding subclasses read directly; anything else falls back to
 /// the `__index__` protocol (nb_index slot, then the Python-level dunder) so
 /// int-subclass shapes without a readable canonical payload still format.
+/// `None` with an exception pending means `__index__` raised.
 unsafe fn format_receiver_bigint(receiver: *mut PyObject) -> Option<BigInt> {
 	if let Some(value) = unsafe { to_bigint_including_bool(receiver) } {
 		return Some(value);
@@ -912,20 +913,16 @@ unsafe fn format_receiver_bigint(receiver: *mut PyObject) -> Option<BigInt> {
 	} {
 		let result = unsafe { slot(receiver) };
 		if result.is_null() {
-			crate::thread_state::pon_err_clear();
 			return None;
 		}
 		return unsafe { to_bigint_including_bool(crate::tag::untag_arg(result)) };
 	}
-	let index =
-		unsafe { crate::abstract_op::get_attr(receiver, crate::intern::intern("__index__")) };
+	let index = unsafe { crate::abstract_op::conversion_method(receiver, "__index__") }?;
 	if index.is_null() {
-		crate::thread_state::pon_err_clear();
 		return None;
 	}
 	let result = unsafe { abi::pon_call(index, ptr::null_mut(), 0) };
 	if result.is_null() {
-		crate::thread_state::pon_err_clear();
 		return None;
 	}
 	unsafe { to_bigint_including_bool(crate::tag::untag_arg(result)) }

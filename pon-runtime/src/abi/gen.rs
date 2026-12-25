@@ -420,6 +420,12 @@ unsafe fn pon_gen_resume(
 		));
 	}
 
+	// Generators delegating to generators recurse here without a call; stopping
+	// before the frame is touched leaves this one resumable.
+	if crate::stack_guard::native_stack_exhausted("") {
+		return ptr::null_mut();
+	}
+
 	// 6. Write the payload through the frame (write-barriered).
 	unsafe {
 		let _frame_guard = crate::sync::begin_critical_section(frame.cast::<PyObject>());
@@ -801,7 +807,11 @@ pub unsafe extern "C" fn pon_gen_delegate_step(
 					let close_method =
 						unsafe { abstract_op::get_attr(delegate, crate::intern::intern("close")) };
 					if close_method.is_null() {
-						pon_err_clear();
+						// A failed lookup never stops the generator from closing.
+						if !super::exc::clear_attribute_error() {
+							// SAFETY: `delegate` is a live object.
+							unsafe { crate::capi::write_unraisable(delegate) };
+						}
 					} else {
 						// SAFETY: Bound method invoked through the call ABI.
 						let closed = unsafe { super::pon_call(close_method, ptr::null_mut(), 0) };
@@ -823,7 +833,9 @@ pub unsafe extern "C" fn pon_gen_delegate_step(
 			if throw_method.is_null() {
 				// No throw(): the delegation ends; re-raise here (the delegate
 				// is NOT closed, matching CPython).
-				pon_err_clear();
+				if !super::exc::clear_attribute_error() {
+					return ptr::null_mut();
+				}
 				// SAFETY: Re-raises the caller-scheduled exception.
 				return unsafe { super::exc::pon_raise(thrown, ptr::null_mut()) };
 			}

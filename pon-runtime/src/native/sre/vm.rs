@@ -89,12 +89,29 @@ const RESULT_LIMIT: usize = 200_000;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Error {
-	MagicMismatch { expected: u32, got: u32 },
-	Truncated { pc: usize, needed: usize },
-	InvalidOpcode { pc: usize, opcode: u32 },
-	InvalidSkip { pc: usize, skip: u32 },
-	UnsupportedOpcode { pc: usize, opcode: u32 },
+	MagicMismatch {
+		expected: u32,
+		got:      u32,
+	},
+	Truncated {
+		pc:     usize,
+		needed: usize,
+	},
+	InvalidOpcode {
+		pc:     usize,
+		opcode: u32,
+	},
+	InvalidSkip {
+		pc:   usize,
+		skip: u32,
+	},
+	UnsupportedOpcode {
+		pc:     usize,
+		opcode: u32,
+	},
 	ExecutionLimit,
+	/// The pattern nests too deeply; a RecursionError is pending.
+	StackExhausted,
 }
 
 impl fmt::Display for Error {
@@ -112,6 +129,7 @@ impl fmt::Display for Error {
 				write!(f, "unsupported SRE opcode {opcode} at {pc}")
 			},
 			Self::ExecutionLimit => write!(f, "SRE execution limit exceeded"),
+			Self::StackExhausted => write!(f, "SRE pattern is nested too deeply"),
 		}
 	}
 }
@@ -721,6 +739,9 @@ impl Program {
 }
 
 fn parse_sequence(code: &[u32], mut pc: usize, end: usize) -> Result<(Vec<Node>, usize), Error> {
+	if crate::stack_guard::native_stack_exhausted("") {
+		return Err(Error::StackExhausted);
+	}
 	let mut nodes = Vec::new();
 	while pc < end {
 		let op = code[pc];
@@ -986,6 +1007,9 @@ fn execute(
 	start: MatchState,
 	collect_all: bool,
 ) -> Result<Vec<MatchState>, Error> {
+	if crate::stack_guard::native_stack_exhausted("") {
+		return Err(Error::StackExhausted);
+	}
 	let mut out = Vec::new();
 	let mut stack = vec![Thread { segments: vec![Segment { nodes, index: 0 }], state: start }];
 	let mut steps = 0usize;

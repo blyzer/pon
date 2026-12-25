@@ -1726,3 +1726,587 @@ assert data == b"bd"
 "#,
 	);
 }
+
+#[cfg(unix)]
+#[test]
+fn deep_native_recursion_raises_recursion_error() {
+	assert_script_passes(
+		"pon-native-recursion",
+		r#"
+import itertools, os, sys, tempfile, threading
+from collections import deque
+from types import SimpleNamespace
+
+def nest(step, value=(), depth=50_000):
+    for _ in range(depth):
+        value = step(value)
+    return value
+
+wrap = lambda value: [value]
+pair = lambda value: (value,)
+lists = nest(wrap), nest(wrap)
+tuples = nest(pair), nest(pair)
+cases = {
+    "repr list": lambda: repr(lists[0]),
+    "repr tuple": lambda: repr(tuples[0]),
+    "repr dict": lambda value=nest(lambda v: {1: v}): repr(value),
+    "repr deque": lambda value=nest(lambda v: deque([v])): repr(value),
+    "repr namespace": lambda value=nest(lambda v: SimpleNamespace(v=v)): repr(value),
+    "repr alias": lambda value=nest(lambda v: list[v]): repr(value),
+    "str exception": lambda value=nest(ValueError, depth=200_000): str(value),
+    "percent": lambda: "%s" % (lists[0],),
+    "format": lambda: f"{lists[0]}",
+    "equal": lambda: lists[0] == lists[1],
+    "equal tuples": lambda: tuples[0] == tuples[1],
+    "less": lambda: lists[0] < lists[1],
+    "in": lambda: lists[0] in [lists[1]],
+    "sorted": lambda: sorted(lists),
+    "hash": lambda: hash(tuples[0]),
+    "tuple hash": lambda: tuples[0].__hash__(),
+    "set": lambda: {tuples[0]},
+    "isinstance": lambda value=nest(pair, (str,), 200_000): isinstance(1, value),
+    "issubclass": lambda value=nest(pair, (str,), 200_000): issubclass(int, value),
+}
+for name, step in (
+    ("map", lambda v: map(abs, v)),
+    ("filter", lambda v: filter(None, v)),
+    ("zip", zip),
+):
+    for consume in (list, set, bytes, sum, dict, max):
+        source = nest(step, iter([1]))
+        cases[f"{consume.__name__} {name}"] = lambda c=consume, s=source: c(s)
+    source = nest(step, iter([1]))
+    cases[f"display {name}"] = lambda s=source: {*s}
+# A failed chain may have used up its source, so each call gets a new one.
+cases["list chain"] = lambda: list(nest(itertools.chain, iter([1])))
+
+failures = []
+def run_all():
+    # The second round shows that the first left nothing behind.
+    for _ in range(2):
+        for name, case in cases.items():
+            try:
+                case()
+            except RecursionError as error:
+                if "Stack overflow" not in str(error):
+                    failures.append((name, str(error)))
+            except BaseException as error:
+                failures.append((name, repr(error)))
+            else:
+                failures.append((name, "no error"))
+            if repr([1, {2: (3,)}]) != "[1, {2: (3,)}]":
+                failures.append((name, "broke repr"))
+
+run_all()
+for size in 0, 1 << 20:
+    threading.stack_size(size)
+    thread = threading.Thread(target=run_all)
+    thread.start()
+    thread.join()
+assert not failures, failures[:5]
+
+# Python recursion keeps its own limit and message, also when raised too far.
+def forever():
+    return forever()
+for limit, message in (1_000, "maximum recursion depth exceeded"), (10**8, "Stack overflow"):
+    sys.setrecursionlimit(limit)
+    try:
+        forever()
+    except RecursionError as error:
+        assert message in str(error), error
+    else:
+        raise AssertionError("no error")
+sys.setrecursionlimit(1_000)
+
+# Moderate nesting still works.
+shallow = ()
+for _ in range(1_000):
+    shallow = (shallow,)
+assert len(repr(shallow)) == 3 * 1_000 + 2
+assert shallow == eval("shallow") and hash(shallow) == hash(shallow)
+
+# A chain of imports ends in an exception, not a crash.
+with tempfile.TemporaryDirectory() as root:
+    for index in range(2_000):
+        with open(os.path.join(root, f"link{index}.py"), "w") as file:
+            file.write(f"import link{index + 1}\n")
+    sys.path.insert(0, root)
+    sys.setrecursionlimit(10**8)
+    try:
+        import link0
+    except RecursionError:
+        pass
+    else:
+        raise AssertionError("no error")
+"#,
+	);
+}
+
+#[cfg(unix)]
+#[test]
+fn protocol_errors_are_not_mistaken_for_missing_support() {
+	assert_script_passes(
+		"pon-swallowed-errors",
+		r#"
+import itertools
+from collections import defaultdict, deque
+from types import SimpleNamespace
+
+class Boom(Exception):
+    pass
+
+def boom(*args):
+    raise Boom
+
+class Iterable:
+    def __iter__(self):
+        yield 1
+        raise Boom
+
+class NotIterable:
+    __iter__ = boom
+
+class Item:
+    __repr__ = __index__ = boom
+    missing = property(boom)
+
+class Plain:
+    pass
+
+item = Item()
+holder = Plain()
+holder.item = item
+actions = [
+    lambda: getattr(item, "missing", None),
+    lambda: hasattr(item, "missing"),
+    lambda: bytes([item]),
+    lambda: "%r" % (item,),
+    lambda: "%s" % (item,),
+    lambda: b"%r" % (item,),
+    lambda: "{!r}".format(item),
+    lambda: format([item]),
+    lambda: str(ValueError(item)),
+    lambda: str(ValueError(item, 1)),
+    lambda: str(OSError(1, "text", item)),
+    lambda: itertools.tee(NotIterable()),
+]
+for container in (
+    [item], deque([item]), SimpleNamespace(item=item), defaultdict(int, {1: item}),
+    {1: item}.values(), list[item], holder.__dict__, ValueError(item),
+):
+    actions += [lambda c=container: repr(c), lambda c=container: str(c)]
+for source in Iterable, NotIterable:
+    actions += [
+        lambda s=source: {*s()},
+        lambda s=source: set().update(s()),
+        lambda s=source: {5}.union(s()),
+        lambda s=source: {1}.issuperset(s()),
+        lambda s=source: bytes(s()),
+        lambda s=source: sum(s()),
+        lambda s=source: sorted(s()),
+        lambda s=source: max(s()),
+        lambda s=source: 5 in s(),
+        lambda s=source: dict([s()]),
+    ]
+for index, action in enumerate(actions):
+    try:
+        result = action()
+    except Boom:
+        continue
+    raise AssertionError((index, result))
+
+# An iterable is read no further than the answer needs.
+def late():
+    yield 1
+    yield 0
+    raise Boom
+assert not {1}.isdisjoint(late()) and not {1}.issuperset(late())
+assert {1}.issubset(late()) and {1}.intersection(late()) == {1}
+assert not {1: 2}.keys().isdisjoint(late())
+
+# Conversions ignore instance attributes, as `type(x).__int__` does.
+class Row(dict):
+    __getattr__ = dict.__getitem__
+class BadText:
+    def __repr__(self):
+        return 5
+    __str__ = __repr__
+class BadHash:
+    def __hash__(self):
+        return "x"
+class BadIter:
+    def __iter__(self):
+        raise TypeError("mine")
+for action in (
+    lambda: int(Row()), lambda: bytes([Row()]), lambda: str(ValueError(BadText())),
+    lambda: repr(deque([BadText()])), lambda: repr([BadText()]), lambda: {BadHash()},
+    lambda: {(BadHash(),): 1}, lambda: set().update(BadIter()), lambda: {*BadIter()},
+    lambda: set().update(5), lambda: {1}.issubset([[]]),
+):
+    try:
+        result = action()
+    except TypeError:
+        continue
+    raise AssertionError(result)
+
+class Last(StopIteration):
+    pass
+class Ending:
+    def __iter__(self):
+        return self
+    def __next__(self):
+        raise Last
+assert sum(Ending()) == 0 and sorted(Ending()) == list(Ending()) == []
+assert list(iter([NotImplemented])) == [NotImplemented]
+assert {1}.union([NotImplemented]) == {1, NotImplemented}
+
+class Delegate:
+    def __iter__(self):
+        return self
+    def __next__(self):
+        return 1
+    close = property(boom)
+def delegating():
+    yield from Delegate()
+generator = delegating()
+next(generator)
+assert generator.close() is None
+
+calls = 0
+class Power:
+    def __pow__(self, other):
+        global calls
+        calls += 1
+        raise Boom
+try:
+    pow(Power(), 2)
+except Boom:
+    assert calls == 1
+
+group = ExceptionGroup("g", [ValueError(1), TypeError(2)])
+matched, rest = group.split(lambda error: isinstance(error, ValueError))
+assert [type(e) for e in matched.exceptions + rest.exceptions] == [ValueError, TypeError]
+
+# Nor with one that the parent package has handled.
+import os, sys, tempfile
+with tempfile.TemporaryDirectory() as folder:
+    os.mkdir(os.path.join(folder, "limited_package"))
+    with open(os.path.join(folder, "limited_package", "__init__.py"), "w") as file:
+        file.write("def f(): return f()\ntry:\n    f()\nexcept RecursionError:\n    pass\n")
+    sys.path.insert(0, folder)
+    try:
+        import limited_package._speedups
+    except ImportError:
+        pass
+    else:
+        raise AssertionError("missing submodule")
+    finally:
+        sys.path.remove(folder)
+
+# Operators and messages that subclasses and metaclasses decide.
+class Int(int):
+    def __pow__(self, other, modulo=None):
+        return "mine"
+class Delegating(int):
+    def __pow__(self, other, modulo=None):
+        return super().__pow__(other)
+class Plain(int):
+    pass
+class Reflected(int):
+    def __rpow__(self, other):
+        return "reflected"
+assert pow(Int(3), 2) == "mine" and pow(Plain(3), Plain(2)) == 9
+assert pow(Delegating(3), 2) == Delegating(3) ** 2 == 9
+assert Plain(5) ** Reflected(3) == 125 and pow(True, Reflected(3)) == 1
+
+class Str(str):
+    pass
+class Shown(str):
+    def __str__(self):
+        return "shown"
+assert f"{Shown('x')}" == "shown" and format(Shown("x"), ">3") == "  x"
+assert format(Str("x"), ">4") == f"{Str('x'):>4}" == "   x" and f"{Str('x')}" == "x"
+
+class NotIterable:
+    __iter__ = None
+class Index:
+    def __index__(self):
+        return 65
+class NoUnion(type):
+    def __or__(cls, other):
+        return NotImplemented
+    __ror__ = __or__
+class Single(metaclass=NoUnion):
+    pass
+for action, message in (
+    (lambda: sorted(NotIterable()), "'NotIterable' object is not iterable"),
+    (lambda: {1}.union(NotIterable()), "'NotIterable' object is not iterable"),
+    (lambda: bytes([int]), "'type' object cannot be interpreted as an integer"),
+    (lambda: chr(Index), "'type' object cannot be interpreted as an integer"),
+    (lambda: Single | None, "unsupported operand type(s) for |: 'NoUnion' and 'NoneType'"),
+    (lambda: None | Single, "unsupported operand type(s) for |: 'NoneType' and 'NoUnion'"),
+    (lambda: Single | Single, "unsupported operand type(s) for |: 'NoUnion' and 'NoUnion'"),
+):
+    try:
+        result = action()
+    except TypeError as error:
+        assert str(error) == message, (str(error), message)
+    else:
+        raise AssertionError(result)
+assert chr(Index()) == "A"
+
+# Only a package's `fromlist` is read.
+class BoomIter:
+    def __iter__(self):
+        raise Boom
+assert __import__("os.path", {}, {}, late()).__name__ == "posixpath"
+try:
+    __import__("json", {}, {}, BoomIter())
+except Boom:
+    pass
+else:
+    raise AssertionError("package fromlist")
+
+# A failed import is not confused with the error being handled.
+def forever():
+    return forever()
+for from_package in False, True:
+    try:
+        forever()
+    except RecursionError:
+        # The import must be the first operation in the handler.
+        try:
+            if from_package:
+                from json import missing
+            else:
+                import _missing_accelerator
+        except ImportError:
+            continue
+    raise AssertionError(from_package)
+
+# Lazy annotations are evaluated by `hasattr`.
+import abc, collections.abc, enum, typing
+class Base(abc.ABC):
+    pass
+class Color(enum.Enum):
+    RED = 1
+def annotated(
+    a: list[int] | None, b: None | Base, c: Color | Base, d: typing.Any | None,
+    e: collections.abc.Callable[[int], str] | None,
+):
+    pass
+assert issubclass(int, int | None) and issubclass(type(None), Base | None)
+assert not issubclass(Color, Base | None) and not issubclass(str, int | None)
+assert hasattr(annotated, "__annotations__") and len(annotated.__annotations__) == 5
+for left, right in ((None, None), (1, None), (Base, 1), (list[int], "a")):
+    try:
+        left | right
+    except TypeError:
+        continue
+    raise AssertionError((left, right))
+
+# The checks above must leave the ordinary fallbacks alone.
+assert getattr(slice(1), "missing", 7) == 7 and not hasattr(slice(1), "missing")
+assert {*"ab"} == {"a", "b"} and {"a"}.issubset("abc")
+for action in (
+    lambda: 5 in 3, lambda: dict(3), lambda: sum(3), lambda: set(3), lambda: bytes([None]),
+    lambda: {[]: 1}, lambda: ([],).__hash__(),
+):
+    # Also while another exception is being propagated.
+    for body in (lambda: None, lambda: 1 / 0):
+        try:
+            try:
+                body()
+            finally:
+                action()
+        except TypeError:
+            continue
+        raise AssertionError("no TypeError")
+assert "{:{:}}|{:{w:d}}".format(1, 5, 1, w=5) == "    1|    1"
+try:
+    "{:{:{}}}".format(1, 2, 3)
+except ValueError as error:
+    assert str(error) == "Max string recursion exceeded"
+else:
+    raise AssertionError("no error")
+"#,
+	);
+}
+
+#[cfg(unix)]
+#[test]
+fn cyclic_reprs_end_and_sets_survive_failing_hashes() {
+	assert_script_passes(
+		"pon-cycles-and-sets",
+		r#"
+import os, tempfile
+from collections import deque
+from types import MethodType, SimpleNamespace
+
+queue = deque()
+queue.append(queue)
+assert repr(queue) == "deque([[...]])"
+space = SimpleNamespace()
+space.me = space
+assert repr(space) == "namespace(me=namespace(...))"
+class Plain:
+    def method(self):
+        pass
+plain = Plain()
+plain.d = plain.__dict__
+assert repr(plain.__dict__) == "{'d': {...}}"
+mapping = {}
+mapping[1] = mapping.values()
+assert repr(mapping) == "{1: dict_values([...])}"
+
+class Key:
+    armed = False
+    def __init__(self, value):
+        self.value = value
+    def __hash__(self):
+        if Key.armed and self.value == 7:
+            raise RuntimeError
+        return hash(self.value)
+    def __eq__(self, other):
+        return self.value == other.value
+
+keys = {Key(value) for value in range(20)}
+for action in (keys.pop, lambda: keys.remove(Key(3)), lambda: keys.discard(Key(4))):
+    before = len(keys)
+    Key.armed = True
+    try:
+        action()
+    except RuntimeError:
+        assert len(keys) == before
+    Key.armed = False
+    assert all(key in keys for key in keys)
+for value in range(20):
+    keys.discard(Key(value))
+assert not keys
+assert hash(((1, 2), ("a", None))) == ((1, 2), ("a", None)).__hash__()
+
+# Removing an element does not hash the others, so they cannot interfere.
+class Meddler:
+    def __init__(self, value, action):
+        self.value, self.action = value, action
+    def __hash__(self):
+        if Key.armed:
+            self.action()
+        return self.value
+for action in (
+    lambda: members.discard(0), lambda: members.clear(), lambda: members.add(len(members)),
+):
+    members = {0, 1, 2, 3}
+    members.add(Meddler(16, action))
+    members.add(100)
+    Key.armed = True
+    members.remove(1)
+    Key.armed = False
+    assert 1 not in members and 2 in members and len(members) == 5
+
+# A comparison during a lookup may remove other elements.
+class Hooked:
+    hook = None
+    def __init__(self, value):
+        self.value = value
+    def __hash__(self):
+        return self.value
+    def __eq__(self, other):
+        hook, self.hook = self.hook, None
+        if hook:
+            hook()
+        return self is other
+def lookup(action):
+    k0, k1, k3, k5, k7, first, second = map(Hooked, (0, 1, 3, 5, 7, 2, 2))
+    members = {first}
+    for element in (k3, k7, second):
+        members.add(element)
+    members.remove(k3); members.add(k1); members.remove(first); members.add(first)
+    members.remove(k1); members.add(k3); members.remove(k3); members.add(k0)
+    members.remove(k0); members.add(k5)
+    first.hook = lambda: members.remove(k7)
+    result = action(members, second)
+    return result, sum(element is second for element in members)
+assert lookup(lambda members, item: item in members) == (True, 1)
+assert lookup(lambda members, item: members.add(item)) == (None, 1)
+assert lookup(lambda members, item: members.remove(item)) == (None, 0)
+
+# The receiver's elements survive while the argument is read.
+import gc
+class Text:
+    def __init__(self, value):
+        self.value = value
+    def __hash__(self):
+        return hash(self.value)
+    def __eq__(self, other):
+        return self.value == other.value
+def clearing(receiver, wrap):
+    receiver.clear()
+    gc.collect()
+    junk = [wrap(f"z{i}") for i in range(3000)]
+    yield wrap("w")
+    gc.collect()
+    junk = [wrap(f"q{i}") for i in range(3000)]
+    yield wrap("k5")
+for method in (
+    "issubset", "issuperset", "isdisjoint", "union", "intersection", "difference",
+    "symmetric_difference", "symmetric_difference_update", "difference_update",
+):
+    receiver = {Text(f"k{i}") for i in range(50)}
+    getattr(receiver, method)(clearing(receiver, Text))
+import operator
+for operation in operator.and_, operator.or_, operator.sub, operator.xor:
+    receiver = {Text(f"k{i}"): 1 for i in range(50)}
+    operation(receiver.keys(), clearing(receiver, Text))
+pairs = {f"k{i}": 1 for i in range(50)}
+assert not pairs.items().isdisjoint(clearing({}, lambda text: (text, 1)))
+
+# Removed entries do not break probing.
+model, members = {}, set()
+for step in range(20_000):
+    value = step * 7919 % 97 * 8
+    if step * 31 % 5 < 2 or len(model) > 40:
+        model.pop(value, None)
+        members.discard(value)
+    else:
+        model[value] = None
+        members.add(value)
+    assert len(model) == len(members)
+assert set(model) == members and all(value in members for value in model)
+while members:
+    value = members.pop()
+    assert value not in members
+    del model[value]
+assert not model
+
+from collections import defaultdict
+class Factory:
+    def __call__(self):
+        pass
+    def __repr__(self):
+        return f"F({self.owner!r})"
+factory = Factory()
+factory.owner = defaultdict(factory)
+assert repr(factory.owner) == "defaultdict(F(defaultdict(..., {})), {})"
+
+method = plain.method
+for _ in range(100_000):
+    method = MethodType(method, plain)
+assert method.__name__ == "method"
+
+with tempfile.TemporaryDirectory() as root:
+    path = os.path.join(root, "a", "b", "c")
+    os.makedirs(path)
+    os.makedirs(path, exist_ok=True)
+    os.makedirs(os.path.join(root, "d", "e", "."))
+    os.makedirs(os.path.join(root, "f", "g", ""))
+    assert all(map(os.path.isdir, (path, f"{root}/d/e", f"{root}/f/g")))
+    try:
+        os.makedirs(path)
+    except FileExistsError as error:
+        assert error.filename == path
+    else:
+        raise AssertionError("no error")
+"#,
+	);
+}

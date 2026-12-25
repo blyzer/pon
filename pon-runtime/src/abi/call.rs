@@ -91,6 +91,9 @@ pub unsafe extern "C" fn pon_call_ex(
 		}
 	}
 	catch_object_helper(|| {
+		if crate::stack_guard::native_stack_exhausted("") {
+			return core::ptr::null_mut();
+		}
 		if let Err(message) = ensure_runtime_initialized() {
 			return return_null_with_error(message);
 		}

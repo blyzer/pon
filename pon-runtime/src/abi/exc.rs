@@ -801,6 +801,44 @@ pub(crate) fn raise_kind_error_text(kind: ExceptionKind, text: &str) -> *mut PyO
 		Err(message) => super::return_null_with_error(message),
 	}
 }
+
+/// Clears the error of a failed optional attribute lookup. Returns `false`,
+/// leaving the exception pending, when the lookup failed for another reason:
+/// a property that raised, or a `RecursionError`.
+pub(crate) fn clear_attribute_error() -> bool {
+	if pending_exception_object().is_some() && !pending_exception_is("AttributeError") {
+		return false;
+	}
+	pon_err_clear();
+	true
+}
+
+/// Clears the `TypeError` of an operand that does not support a protocol, so
+/// the caller can fall back or report it in its own words. Returns `false`,
+/// leaving the exception pending, for any other exception.
+pub(crate) fn clear_type_error() -> bool {
+	if pending_exception_object().is_some() && !pending_exception_is("TypeError") {
+		return false;
+	}
+	pon_err_clear();
+	true
+}
+
+/// Makes an exception that was cleared pending again, unchanged.
+pub(crate) fn restore_exception(exception: *mut PyObject) {
+	super::with_runtime(|runtime| set_current_exception(runtime, exception));
+}
+
+/// Ends an iteration whose `next` returned NULL. Returns `true`, with the
+/// error cleared, on exhaustion; `false` leaves a genuine error pending.
+pub(crate) fn iteration_finished() -> bool {
+	if pending_exception_object().is_some() && !pending_exception_is("StopIteration") {
+		return false;
+	}
+	pon_err_clear();
+	true
+}
+
 /// Converts a legacy `"BuiltinException: message"` diagnostic into a boxed,
 /// catchable builtin exception when the prefix names a known exception type.
 pub(crate) fn raise_prefixed_diagnostic_text(text: &str) -> bool {
@@ -1456,6 +1494,13 @@ pub unsafe extern "C" fn pon_exc_matches(exc_type: *mut PyObject) -> c_int {
 		// raises the same TypeError as a scalar non-type target.
 		if let Some(targets) = unsafe { super::seq::exact_tuple_slice(exc_type) } {
 			for &target in targets {
+				// Only one level is allowed, as in CPython.
+				if unsafe { super::seq::exact_tuple_slice(target) }.is_some() {
+					raise_type_error_text(
+						"catching classes that do not inherit from BaseException is not allowed",
+					);
+					return -1;
+				}
 				match unsafe { pon_exc_matches(target) } {
 					0 => {},
 					result => return result,
@@ -1727,11 +1772,19 @@ fn alloc_group_like(
 	Ok(group)
 }
 
-fn split_exception(
-	runtime: &Runtime,
-	node: *mut PyObject,
-	cond: &SplitCond,
-) -> Result<SplitOutcome, ()> {
+/// [`alloc_group_like`] for callers that do not hold the runtime lock.
+fn derive_group(source: *mut PyObject, members: &[*mut PyObject]) -> Result<*mut PyObject, ()> {
+	super::with_runtime(|runtime| alloc_group_like(runtime, source, members, true)).unwrap_or_else(
+		|| {
+			super::return_null_with_error("runtime is not initialized");
+			Err(())
+		},
+	)
+}
+
+/// Splits `node` by `cond`. Must run without the runtime lock, because a
+/// callable condition runs Python code.
+fn split_exception(node: *mut PyObject, cond: &SplitCond) -> Result<SplitOutcome, ()> {
 	if condition_matches(cond, node)? {
 		return Ok(SplitOutcome { matched: node, rest: ptr::null_mut() });
 	}
@@ -1739,10 +1792,16 @@ fn split_exception(
 		return Ok(SplitOutcome { matched: ptr::null_mut(), rest: node });
 	}
 
+	if crate::stack_guard::native_stack_exhausted(" in exception group split") {
+		return Err(());
+	}
+
 	let mut matched_parts = Vec::new();
 	let mut rest_parts = Vec::new();
+	let _matched_guard = super::scoped_roots(&matched_parts as *const _);
+	let _rest_guard = super::scoped_roots(&rest_parts as *const _);
 	for child in group_members(node)? {
-		let split = split_exception(runtime, child, cond)?;
+		let split = split_exception(child, cond)?;
 		if !split.matched.is_null() {
 			matched_parts.push(split.matched);
 		}
@@ -1754,12 +1813,12 @@ fn split_exception(
 	let matched = if matched_parts.is_empty() {
 		ptr::null_mut()
 	} else {
-		alloc_group_like(runtime, node, &matched_parts, true)?
+		derive_group(node, &matched_parts)?
 	};
 	let rest = if rest_parts.is_empty() {
 		ptr::null_mut()
 	} else {
-		alloc_group_like(runtime, node, &rest_parts, true)?
+		derive_group(node, &rest_parts)?
 	};
 	Ok(SplitOutcome { matched, rest })
 }
@@ -1937,27 +1996,27 @@ pub unsafe extern "C" fn pon_exc_star_enter() -> *mut PyObject {
 	})
 }
 
-fn exc_star_split_current(
-	runtime: &Runtime,
-	rest: *mut PyObject,
-	cond: &SplitCond,
-) -> Result<SplitOutcome, ()> {
+fn exc_star_split_current(rest: *mut PyObject, cond: &SplitCond) -> Result<SplitOutcome, ()> {
 	if rest.is_null() {
 		return Ok(SplitOutcome { matched: ptr::null_mut(), rest: ptr::null_mut() });
 	}
 	let was_naked = unsafe { !is_exception_group_instance(rest) };
 	let subject = if was_naked {
-		match wrap_naked_for_exc_star(runtime, rest) {
-			Ok(group) => group,
-			Err(message) => {
+		match super::with_runtime(|runtime| wrap_naked_for_exc_star(runtime, rest)) {
+			Some(Ok(group)) => group,
+			Some(Err(message)) => {
 				super::return_null_with_error(message);
+				return Err(());
+			},
+			None => {
+				super::return_null_with_error("runtime is not initialized");
 				return Err(());
 			},
 		}
 	} else {
 		rest
 	};
-	let mut split = split_exception(runtime, subject, cond)?;
+	let mut split = split_exception(subject, cond)?;
 	split.rest = unwrap_exc_star_rest(was_naked, split.rest);
 	Ok(split)
 }
@@ -1983,11 +2042,9 @@ pub unsafe extern "C" fn pon_exc_star_match(exc_types: *mut PyObject) -> *mut Py
 			Some(rest) => rest,
 			None => return raise_type_error_text("except* stack underflow"),
 		};
-		let split = match super::with_runtime(|runtime| exc_star_split_current(runtime, rest, &cond))
-		{
-			Some(Ok(split)) => split,
-			Some(Err(())) => return ptr::null_mut(),
-			None => return super::return_null_with_error("runtime is not initialized"),
+		let Ok(split) = exc_star_split_current(rest, &cond) else {
+			thread_state_lock().exc_star_stack.pop();
+			return ptr::null_mut();
 		};
 		if split.matched.is_null() {
 			return unsafe { super::pon_none() };
@@ -2230,11 +2287,8 @@ pub unsafe fn call_exception_group_method(
 				Ok(cond) => cond,
 				Err(result) => return result,
 			};
-			let split = match super::with_runtime(|runtime| split_exception(runtime, receiver, &cond))
-			{
-				Some(Ok(split)) => split,
-				Some(Err(())) => return ptr::null_mut(),
-				None => return super::return_null_with_error("runtime is not initialized"),
+			let Ok(split) = split_exception(receiver, &cond) else {
+				return ptr::null_mut();
 			};
 			if kind == EXC_GROUP_METHOD_SUBGROUP {
 				none_or_object(split.matched)

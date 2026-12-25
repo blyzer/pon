@@ -221,7 +221,9 @@ unsafe fn get_iter_checked(object: *mut PyObject, function_name: &str) -> *mut P
 	// SAFETY: `pon_get_iter` self-normalizes its argument.
 	let iter = unsafe { pon_get_iter(object, ptr::null_mut()) };
 	if iter.is_null() {
-		pon_err_clear();
+		if !abi::exc::clear_type_error() {
+			return ptr::null_mut();
+		}
 		return raise_type_error(&format!("{function_name} argument must support iteration"));
 	}
 	untag(iter)
@@ -998,7 +1000,9 @@ unsafe extern "C" fn itertools_zip_longest(argv: *mut *mut PyObject, argc: usize
 	for (index, &iterable) in positional.iter().enumerate() {
 		let iter = unsafe { get_iter_checked(iterable, "zip_longest") };
 		if iter.is_null() {
-			pon_err_clear();
+			if !abi::exc::clear_type_error() {
+				return ptr::null_mut();
+			}
 			return raise_type_error(&format!(
 				"zip_longest argument #{} must support iteration",
 				index + 1
@@ -2063,7 +2067,9 @@ unsafe extern "C" fn itertools_tee(argv: *mut *mut PyObject, argc: usize) -> *mu
 	// SAFETY: `pon_get_iter` self-normalizes its argument.
 	let source = untag(unsafe { pon_get_iter(args[0], ptr::null_mut()) });
 	if source.is_null() {
-		pon_err_clear();
+		if !abi::exc::clear_type_error() {
+			return ptr::null_mut();
+		}
 		let name = unsafe { crate::types::dict::type_name(args[0]) }.unwrap_or("object");
 		return raise_type_error(&format!("'{name}' object is not iterable"));
 	}

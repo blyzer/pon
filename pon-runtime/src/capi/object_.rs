@@ -729,6 +729,9 @@ unsafe fn is_instance_impl(object: *mut PyObject, classinfo: *mut PyObject) -> c
 	if !classinfo.is_null() && crate::tag::is_heap(classinfo) {
 		// SAFETY: Heap-tagged runtime tuples expose stable element storage.
 		if let Some(entries) = unsafe { abi::seq::exact_tuple_slice(classinfo) } {
+			if crate::stack_guard::native_stack_exhausted(" in __instancecheck__") {
+				return -1;
+			}
 			for entry in entries.iter().copied() {
 				let result = unsafe { is_instance_impl(object, entry) };
 				if result != 0 {
@@ -749,6 +752,9 @@ unsafe fn is_subclass_impl(cls: *mut PyObject, classinfo: *mut PyObject) -> c_in
 	if !classinfo.is_null() && crate::tag::is_heap(classinfo) {
 		// SAFETY: Heap-tagged runtime tuples expose stable element storage.
 		if let Some(entries) = unsafe { abi::seq::exact_tuple_slice(classinfo) } {
+			if crate::stack_guard::native_stack_exhausted(" in __subclasscheck__") {
+				return -1;
+			}
 			for entry in entries.iter().copied() {
 				let result = unsafe { is_subclass_impl(cls, entry) };
 				if result != 0 {

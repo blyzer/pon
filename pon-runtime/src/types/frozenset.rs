@@ -199,6 +199,8 @@ pub unsafe fn frozenset_hash_value(object: *mut PyObject) -> Result<isize, Strin
 		return Ok(set.hash);
 	}
 
+	crate::stack_guard::check_native_stack("")?;
+
 	// Order-independent, content-based combiner mirroring CPython's
 	// frozenset_hash shape so equal frozensets hash equal regardless of
 	// insertion order.

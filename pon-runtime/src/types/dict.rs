@@ -673,6 +673,11 @@ unsafe fn object_equal_structural(
 		return None;
 	}
 
+	// Containers and weak references below recurse through this function.
+	if let Err(message) = crate::stack_guard::check_native_stack(" in comparison") {
+		return Some(Err(message));
+	}
+
 	if let Some(equal) = unsafe { numeric_object_equal(left, right) } {
 		return Some(Ok(equal));
 	}
@@ -862,7 +867,12 @@ unsafe fn dispatch_user_hash(object: *mut PyObject, hook: *mut PyObject) -> Resu
 		return Err("__hash__ raised an exception".to_owned());
 	}
 	let Some(value) = (unsafe { crate::types::int::to_bigint_including_bool(result) }) else {
-		return Err("__hash__ method should return an integer".to_owned());
+		let message = "__hash__ method should return an integer";
+		let _ = crate::abi::exc::raise_kind_error_text(
+			crate::types::exc::ExceptionKind::TypeError,
+			message,
+		);
+		return Err(message.to_owned());
 	};
 	// CPython `slot_tp_hash` value rule: a result already within `Py_hash_t`
 	// range is preserved EXACTLY (so `x.__hash__() == hash(y)` implies
@@ -951,7 +961,8 @@ unsafe fn numeric_hash_object(object: *mut PyObject) -> Option<isize> {
 /// Structural tuple hash shared by exact tuples and tuple-subclass
 /// instances: equal contents collide across both layouts (CPython: tuple
 /// subclasses inherit `tuple.__hash__` unless they override it).
-fn structural_tuple_hash(items: &[*mut PyObject]) -> Result<isize, String> {
+pub(crate) fn structural_tuple_hash(items: &[*mut PyObject]) -> Result<isize, String> {
+	crate::stack_guard::check_native_stack("")?;
 	let mut hash: isize = 0x345678;
 	let mut mult: isize = 1_000_003;
 	for &item in items {
@@ -1041,7 +1052,11 @@ fn hash_object_non_numeric(object: *mut PyObject) -> Result<isize, String> {
 			if !ty.is_null()
 				&& let Some(hash) = unsafe { (*ty).tp_hash }
 			{
-				return Ok(unsafe { hash(object) });
+				let hash = unsafe { hash(object) };
+				if hash == -1 && crate::abi::exc::pending_exception_object().is_some() {
+					return Err("hash slot raised an exception".to_owned());
+				}
+				return Ok(hash);
 			}
 			object as usize as isize
 		},

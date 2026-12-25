@@ -30,6 +30,7 @@ use std::{
 	sync::{LazyLock, Mutex, OnceLock},
 };
 
+pub(crate) use err::write_unraisable;
 pub(crate) use strings::{
 	intern_marshal_unicode, intern_python_unicode, is_interned_python_unicode,
 };

@@ -413,7 +413,10 @@ unsafe extern "C" fn class_dict_view_repr_slot(object: *mut PyObject) -> *mut Py
 		}
 		let key_text = unsafe { unicode_text(entry.key) }.unwrap_or("<non-string>");
 		out.push_str(&format!("'{}': ", key_text));
-		out.push_str(&crate::native::builtins_mod::repr_text(entry.value));
+		match crate::native::builtins_mod::try_repr_text(entry.value) {
+			Ok(text) => out.push_str(&text),
+			Err(()) => return ptr::null_mut(),
+		}
 	}
 	out.push('}');
 	unsafe { abi::pon_const_str(out.as_ptr(), out.len()) }
@@ -785,7 +788,9 @@ unsafe fn resolve_mro_entries(
 	let method =
 		unsafe { abi::pon_get_attr(base, intern::intern("__mro_entries__"), ptr::null_mut()) };
 	if method.is_null() {
-		crate::thread_state::pon_err_clear();
+		if !abi::exc::clear_attribute_error() {
+			return Err("__mro_entries__ lookup failed".to_owned());
+		}
 		return Err(format!("{} is not an acceptable base type", unsafe {
 			object_type_display(base)
 		}));

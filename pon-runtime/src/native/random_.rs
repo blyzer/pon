@@ -263,6 +263,9 @@ unsafe fn seed_receiver(receiver: *mut PyObject, arg: *mut PyObject) -> *mut PyO
 			// SAFETY: `hash_object` tolerates any live object.
 			None => match unsafe { crate::types::dict::hash_object(arg) } {
 				Ok(hash) => BigInt::from(hash as usize),
+				Err(_) if crate::abi::exc::pending_exception_object().is_some() => {
+					return ptr::null_mut();
+				},
 				Err(message) => return raise(ExceptionKind::TypeError, &message),
 			},
 		};

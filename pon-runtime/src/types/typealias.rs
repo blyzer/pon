@@ -312,35 +312,24 @@ unsafe extern "C" fn type_alias_subscript(
 fn collect_type_params(value: *mut PyObject) -> Vec<*mut PyObject> {
 	let mut seen = HashSet::new();
 	let mut params = Vec::new();
-	collect_type_params_inner(value, &mut seen, &mut params);
+	// A work list, last argument first, because arguments nest without limit.
+	let mut pending = vec![value];
+	while let Some(value) = pending.pop() {
+		if is_typevar(value) {
+			if seen.insert(value as usize) {
+				params.push(value);
+			}
+		} else if is_generic_alias(value) {
+			let alias = unsafe { &*value.cast::<PyGenericAlias>() };
+			pending.extend(alias.args.iter().rev());
+		} else if is_union_type(value) {
+			pending.extend(union_args(value).iter().rev());
+		}
+	}
 	params
 }
 
-fn collect_type_params_inner(
-	value: *mut PyObject,
-	seen: &mut HashSet<usize>,
-	out: &mut Vec<*mut PyObject>,
-) {
-	if is_typevar(value) {
-		if seen.insert(value as usize) {
-			out.push(value);
-		}
-		return;
-	}
-	if is_generic_alias(value) {
-		let alias = unsafe { &*value.cast::<PyGenericAlias>() };
-		for &arg in &alias.args {
-			collect_type_params_inner(arg, seen, out);
-		}
-		return;
-	}
-	if is_union_type(value) {
-		for &arg in union_args(value) {
-			collect_type_params_inner(arg, seen, out);
-		}
-	}
-}
-
+/// Returns NULL with a `RecursionError` pending when `value` nests too deeply.
 fn substitute_type_params(
 	value: *mut PyObject,
 	bindings: &HashMap<usize, *mut PyObject>,
@@ -348,25 +337,29 @@ fn substitute_type_params(
 	if let Some(bound) = bindings.get(&(value as usize)).copied() {
 		return bound;
 	}
+	let nested = if is_generic_alias(value) {
+		unsafe { &*value.cast::<PyGenericAlias>() }.args.as_slice()
+	} else if is_union_type(value) {
+		union_args(value)
+	} else {
+		return value;
+	};
+	if crate::stack_guard::native_stack_exhausted("") {
+		return ptr::null_mut();
+	}
+	let mut args = Vec::with_capacity(nested.len());
+	for &arg in nested {
+		let arg = substitute_type_params(arg, bindings);
+		if arg.is_null() {
+			return ptr::null_mut();
+		}
+		args.push(arg);
+	}
 	if is_generic_alias(value) {
-		let alias = unsafe { &*value.cast::<PyGenericAlias>() };
-		let args = alias
-			.args
-			.iter()
-			.copied()
-			.map(|arg| substitute_type_params(arg, bindings))
-			.collect();
-		return new_generic_alias(alias.origin, args);
+		new_generic_alias(unsafe { &*value.cast::<PyGenericAlias>() }.origin, args)
+	} else {
+		new_union_type(args)
 	}
-	if is_union_type(value) {
-		let args = union_args(value)
-			.iter()
-			.copied()
-			.map(|arg| substitute_type_params(arg, bindings))
-			.collect();
-		return new_union_type(args);
-	}
-	value
 }
 
 fn install_union_or_slots(ty: &mut PyType) {
@@ -393,6 +386,33 @@ unsafe extern "C" fn union_or_slot(left: *mut PyObject, right: *mut PyObject) ->
 		Some(value) => value,
 		None => unsafe { crate::abi::pon_not_implemented() },
 	}
+}
+
+/// `X | Y` for operands without their own `__or__`: classes with a custom
+/// metaclass (ABCs, enums, protocols) and generic aliases inherit the operator
+/// from `type` and `GenericAlias`, unless the metaclass overrides it. `None`
+/// alone supports no `|`.
+pub(crate) fn union_fallback(left: *mut PyObject, right: *mut PyObject) -> Option<*mut PyObject> {
+	let same_type = unsafe { (*left).ob_type == (*right).ob_type };
+	if !inherits_union_operator(left, "__or__")
+		&& (same_type || !inherits_union_operator(right, "__ror__"))
+	{
+		return None;
+	}
+	union_from_operands(left, right)
+}
+
+/// Whether `object | ...`, or `... | object` for `__ror__`, builds a union.
+fn inherits_union_operator(object: *mut PyObject, dunder: &str) -> bool {
+	if is_none_object(object) {
+		return false;
+	}
+	// `type` itself defines neither name, so any hit is an override.
+	!is_type_object(object)
+		|| unsafe {
+			crate::descr::lookup_in_type((*object).ob_type.cast_mut(), crate::intern::intern(dunder))
+		}
+		.is_null()
 }
 
 fn union_from_operands(left: *mut PyObject, right: *mut PyObject) -> Option<*mut PyObject> {
@@ -435,6 +455,7 @@ fn normalized_union_arg(object: *mut PyObject) -> Option<*mut PyObject> {
 	}
 	if is_type_object(object)
 		|| is_generic_alias(object)
+		|| unsafe { crate::mro::is_subtype((*object).ob_type.cast_mut(), generic_alias_type()) }
 		|| is_type_alias(object)
 		|| is_typevar(object)
 	{
@@ -477,19 +498,20 @@ pub fn union_args(object: *mut PyObject) -> &'static [*mut PyObject] {
 }
 
 /// Repr for PEP 604 unions, e.g. `int | str` and `int | None`.
-#[must_use]
-pub fn union_repr(object: *mut PyObject) -> String {
-	union_args(object)
+///
+/// `Err(())` leaves an exception pending, here and in the helpers below.
+pub fn union_repr(object: *mut PyObject) -> Result<String, ()> {
+	Ok(union_args(object)
 		.iter()
 		.copied()
 		.map(union_arg_text)
-		.collect::<Vec<_>>()
-		.join(" | ")
+		.collect::<Result<Vec<_>, ()>>()?
+		.join(" | "))
 }
 
-fn union_arg_text(arg: *mut PyObject) -> String {
+fn union_arg_text(arg: *mut PyObject) -> Result<String, ()> {
 	if is_none_type_object(arg) {
-		"None".to_owned()
+		Ok("None".to_owned())
 	} else {
 		generic_arg_text(arg)
 	}
@@ -508,30 +530,29 @@ pub fn union_equal(left: *mut PyObject, right: *mut PyObject) -> bool {
 }
 
 /// Order-insensitive stable hash for `hash(types.UnionType)`.
-#[must_use]
-pub fn union_hash(object: *mut PyObject) -> isize {
+pub fn union_hash(object: *mut PyObject) -> Result<isize, String> {
 	let mut acc = 0x3456_789a_bcde_f012_u64 ^ (union_args(object).len() as u64);
 	for arg in union_args(object) {
-		let lane = union_arg_hash(*arg) as u64;
+		let lane = union_arg_hash(*arg).map_err(|()| "union argument repr raised".to_owned())? as u64;
 		acc ^= lane.wrapping_add(0x9e37_79b9_7f4a_7c15).rotate_left(13);
 	}
 	let hash = acc as isize;
-	if hash == -1 { -2 } else { hash }
+	Ok(if hash == -1 { -2 } else { hash })
 }
 
-fn union_arg_hash(arg: *mut PyObject) -> isize {
-	let text = union_arg_text(arg);
+fn union_arg_hash(arg: *mut PyObject) -> Result<isize, ()> {
+	let text = union_arg_text(arg)?;
 	let mut hash = 0xcbf2_9ce4_8422_2325_u64;
 	for byte in text.as_bytes() {
 		hash ^= u64::from(*byte);
 		hash = hash.wrapping_mul(0x100_0000_01b3);
 	}
 	let hash = hash as isize;
-	if hash == -1 { -2 } else { hash }
+	Ok(if hash == -1 { -2 } else { hash })
 }
 
 unsafe extern "C" fn union_hash_slot(object: *mut PyObject) -> isize {
-	union_hash(object)
+	union_hash(object).unwrap_or(-1)
 }
 
 unsafe extern "C" fn union_richcmp(
@@ -688,32 +709,35 @@ pub fn typevar_repr(object: *mut PyObject) -> String {
 
 /// `origin[arg, ...]` repr matching CPython's `types.GenericAlias`
 /// (`repr(list[int]) == 'list[int]'`: type-ish args render as bare names).
-#[must_use]
-pub fn generic_alias_repr(object: *mut PyObject) -> String {
+pub fn generic_alias_repr(object: *mut PyObject) -> Result<String, ()> {
 	let alias = unsafe { &*object.cast::<PyGenericAlias>() };
 	let args = alias
 		.args
 		.iter()
 		.copied()
 		.map(generic_arg_text)
-		.collect::<Vec<_>>()
+		.collect::<Result<Vec<_>, ()>>()?
 		.join(", ");
-	format!("{}[{args}]", generic_arg_text(alias.origin))
+	Ok(format!("{}[{args}]", generic_arg_text(alias.origin)?))
 }
 
 /// Formats one subscript argument the way CPython prints generic parameters:
 /// classes and constructor functions as bare names, everything else as repr.
-fn generic_arg_text(arg: *mut PyObject) -> String {
+fn generic_arg_text(arg: *mut PyObject) -> Result<String, ()> {
 	if arg.is_null() {
-		return "<NULL>".to_owned();
+		return Ok("<NULL>".to_owned());
 	}
 	if is_typevar(arg) {
-		return typevar_repr(arg);
+		return Ok(typevar_repr(arg));
 	}
 	if is_type_alias(arg) {
-		return type_alias_repr(arg);
+		return Ok(type_alias_repr(arg));
 	}
 	if is_generic_alias(arg) {
+		// The one step of this family that does not go through `try_repr_text`.
+		if crate::stack_guard::native_stack_exhausted(" while getting the repr of an object") {
+			return Err(());
+		}
 		return generic_alias_repr(arg);
 	}
 	unsafe {
@@ -721,17 +745,17 @@ fn generic_arg_text(arg: *mut PyObject) -> String {
 		if !ty.is_null() {
 			let ty_name = (*ty).name();
 			if ty_name == "type" {
-				return (*arg.cast::<PyType>()).name().to_owned();
+				return Ok((*arg.cast::<PyType>()).name().to_owned());
 			}
 			if ty_name == "function" {
 				// pon builtin constructors (`int`, `str`, `list`, ...) are
 				// native functions; render their bare name like a class.
 				let function = &*arg.cast::<PyFunction>();
-				return resolved_name(function.name_interned);
+				return Ok(resolved_name(function.name_interned));
 			}
 		}
 	}
-	crate::native::builtins_mod::repr_text(arg)
+	crate::native::builtins_mod::try_repr_text(arg)
 }
 
 /// Constructor names accepted by the builtin subscript fallback

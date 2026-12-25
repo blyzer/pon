@@ -100,6 +100,7 @@ typedef struct PyPonCapiErr {
     PyObject *exc_generator_exit;
     PyObject *exc_stop_async_iteration;
     PyObject *exc_unbound_local_error;
+    int (*enter_recursive_call)(const char *);
     /* Family expansion point: append fields only; never reorder. */
 } PyPonCapiErr;
 

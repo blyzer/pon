@@ -240,6 +240,34 @@ pub unsafe extern "C" fn pon_thread_detach() -> i32 {
 	}
 }
 
+/// Stack of a Python thread unless `threading.stack_size()` chose another.
+/// Rust's 2 MiB default is a quarter of the main thread's usual stack, and a
+/// thread should recurse about as deeply. Pages are committed when touched.
+const DEFAULT_STACK_SIZE: usize = if cfg!(debug_assertions) {
+	32 << 20
+} else {
+	8 << 20
+};
+
+/// Smaller requests are rounded up to this, since runtime frames are larger
+/// than CPython's, which accepts 32 KiB.
+const MINIMUM_STACK_SIZE: usize = if cfg!(debug_assertions) {
+	4 << 20
+} else {
+	1 << 20
+};
+
+/// `threading.stack_size()`; 0 selects the default.
+pub(crate) static REQUESTED_STACK_SIZE: std::sync::atomic::AtomicUsize =
+	std::sync::atomic::AtomicUsize::new(0);
+
+fn new_thread_stack_size() -> usize {
+	match REQUESTED_STACK_SIZE.load(Ordering::Relaxed) {
+		0 => DEFAULT_STACK_SIZE,
+		size => size.max(MINIMUM_STACK_SIZE),
+	}
+}
+
 /// Starts a new attached OS thread running `entry(arg)`.
 ///
 /// The new thread attaches before invoking the callback and detaches after the
@@ -258,6 +286,7 @@ pub unsafe extern "C" fn pon_thread_start_new(entry: *const u8, arg: *mut PyObje
 			let arg_addr = arg as usize;
 			match os_thread::Builder::new()
 				.name("pon-runtime".to_string())
+				.stack_size(new_thread_stack_size())
 				.spawn(move || {
 					let mut stack_base_marker = 0usize;
 					let _state = thread_registry().attach_current();
@@ -273,8 +302,11 @@ pub unsafe extern "C" fn pon_thread_start_new(entry: *const u8, arg: *mut PyObje
 					let _ = thread_registry().detach_current();
 				}) {
 				Ok(_handle) => 0,
-				Err(error) => {
-					pon_err_set(format!("failed to start thread: {error}"));
+				Err(_) => {
+					let _ = crate::abi::exc::raise_kind_error_text(
+						crate::types::exc::ExceptionKind::RuntimeError,
+						"can't start new thread",
+					);
 					-1
 				},
 			}

@@ -268,10 +268,13 @@ pub unsafe extern "C" fn pon_import_name(
 		Err(message) => return raise_import_error_text(&message),
 	};
 
-	let imported = import_module_by_name(&name);
-	let module = match imported {
+	if crate::stack_guard::native_stack_exhausted("") {
+		return ptr::null_mut();
+	}
+	let module = match import_or_recursion_error(&name) {
 		Ok(module) => module,
-		Err(message) => return raise_import_error_text(&message),
+		Err(None) => return ptr::null_mut(),
+		Err(Some(message)) => return raise_import_error_text(&message),
 	};
 
 	if requested_fromlist.is_empty() {
@@ -324,14 +327,15 @@ pub unsafe extern "C" fn pon_import_from(
 	let module_ref = unsafe { &*module_ptr };
 	if module_is_package(module_ref) {
 		let child_name = format!("{module_name}.{attr}");
-		match import_module_by_name(&child_name) {
+		match import_or_recursion_error(&child_name) {
 			Ok(child) => return child,
+			Err(None) => return ptr::null_mut(),
 			// A missing submodule falls through to the historical
 			// cannot-import-name diagnostic; every other failure propagates
 			// (CPython `_handle_fromlist` swallows only a ModuleNotFoundError
 			// naming the child itself, so a deeper missing module raised
 			// while executing the child's body must surface verbatim).
-			Err(message) if message != format!("No module named '{child_name}'") => {
+			Err(Some(message)) if message != format!("No module named '{child_name}'") => {
 				return raise_import_error_text(&message);
 			},
 			Err(_) => {},
@@ -421,9 +425,12 @@ pub unsafe extern "C" fn pon_import_star(module: *mut PyObject) -> *mut PyObject
 				// `from pkg import *` and swallows only the child's own
 				// ModuleNotFoundError (deeper failures surface verbatim).
 				let child_name = format!("{module_name}.{text}");
-				match (is_package, import_module_by_name(&child_name)) {
+				match (is_package, import_or_recursion_error(&child_name)) {
 					(true, Ok(child)) => child,
-					(true, Err(message)) if message != format!("No module named '{child_name}'") => {
+					(true, Err(None)) => return ptr::null_mut(),
+					(true, Err(Some(message)))
+						if message != format!("No module named '{child_name}'") =>
+					{
 						return raise_import_error_text(&message);
 					},
 					_ => {
@@ -578,6 +585,31 @@ pub fn install_module(
 	attrs: impl IntoIterator<Item = (u32, *mut PyObject)>,
 ) -> Result<*mut PyObject, String> {
 	create_module(name, false, attrs)
+}
+
+/// Imports a module on behalf of Python code. `Err(None)` means that the import
+/// raised the pending `RecursionError`; the caller reports any other failure,
+/// given as a message, as an `ImportError`.
+///
+/// Inside an `except RecursionError` block, the exception being handled is
+/// pending too, and so is one that a parent package's body has handled. Neither
+/// must be mistaken for a new one.
+fn import_or_recursion_error(name: &str) -> Result<*mut PyObject, Option<String>> {
+	use crate::abi::exc::{pending_exception_is, pending_exception_object};
+
+	let handled = pending_exception_object();
+	import_module_by_name(name).map_err(|message| {
+		let raised = !message.starts_with("No module named ")
+			&& pending_exception_is("RecursionError")
+			&& pending_exception_object() != handled;
+		(!raised).then_some(message)
+	})
+}
+
+/// Whether `module` is a package.
+pub(crate) fn is_package(module: *mut PyObject) -> bool {
+	// SAFETY: `as_module` proves the layout.
+	as_module(module).is_some_and(|module| module_is_package(unsafe { &*module }))
 }
 
 fn import_module_by_name(name: &str) -> Result<*mut PyObject, String> {
@@ -850,6 +882,12 @@ fn resolve_module_by_name(name: &str) -> Result<*mut PyObject, String> {
 			crate::abi::bump_namespace_version();
 		},
 		(None, None) => {},
+	}
+
+	// The module is not loaded yet. Running its body parses and compiles the
+	// source, which needs more room than a call.
+	if crate::stack_guard::native_stack_exhausted_for_compile("") {
+		return Err("native stack exhausted".to_owned());
 	}
 
 	if let Some(module) = resolve_source_importlib_alias_request(name)? {
@@ -2123,9 +2161,10 @@ pub(crate) fn source_module_file_path(name: &str) -> Option<PathBuf> {
 /// `importlib._bootstrap._load` the named module itself, not its package
 /// root.
 pub(crate) fn import_named_module_raw(name: &str) -> *mut PyObject {
-	match import_module_by_name(name) {
+	match import_or_recursion_error(name) {
 		Ok(module) => module,
-		Err(message) => raise_import_error_text(&message),
+		Err(None) => ptr::null_mut(),
+		Err(Some(message)) => raise_import_error_text(&message),
 	}
 }
 

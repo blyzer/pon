@@ -422,15 +422,44 @@ unsafe extern "C" fn native_shutdown(_argv: *mut *mut PyObject, _argc: usize) ->
 	unsafe { pon_none() }
 }
 
-/// `_thread.stack_size([size])`: pon never adjusts stack sizes; 0 means
-/// "platform default" like CPython.
-unsafe extern "C" fn native_stack_size(_argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+/// `_thread.stack_size([size])`: returns the size set for new threads, 0
+/// meaning the default, and optionally sets it.
+unsafe extern "C" fn native_stack_size(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	const MINIMUM: i64 = 32 << 10;
 	if argc > 1 {
 		pon_err_set(format!("stack_size() takes at most 1 argument ({argc} given)"));
 		return ptr::null_mut();
 	}
-	unsafe { pon_const_int(0) }
+	let previous = crate::thread::REQUESTED_STACK_SIZE.load(Ordering::Relaxed);
+	if argc == 1 {
+		// SAFETY: The caller passes `argc` live argument slots.
+		let size = crate::tag::untag_arg(unsafe { *argv });
+		// SAFETY: Conversion type-checks any live object.
+		let Some(size) = (unsafe { crate::types::int::to_bigint_including_bool(size) }) else {
+			let message = "stack_size() argument must be an integer";
+			// SAFETY: Live message bytes.
+			return unsafe { crate::abi::exc::pon_raise_type_error(message.as_ptr(), message.len()) };
+		};
+		let message = match i64::try_from(size) {
+			Ok(size) if size == 0 || (MINIMUM..=MAXIMUM_STACK_SIZE).contains(&size) => {
+				crate::thread::REQUESTED_STACK_SIZE.store(size as usize, Ordering::Relaxed);
+				None
+			},
+			Ok(size) if size < 0 => Some("size must be 0 or a positive value".to_owned()),
+			Ok(size) => Some(format!("size not valid: {size} bytes")),
+			Err(_) => Some("size not valid: too large".to_owned()),
+		};
+		if let Some(message) = message {
+			// SAFETY: Live message bytes.
+			return unsafe { crate::abi::exc::pon_raise_value_error(message.as_ptr(), message.len()) };
+		}
+	}
+	// SAFETY: Integer allocation follows the NULL-sentinel contract.
+	unsafe { pon_const_int(previous as i64) }
 }
+
+/// Largest stack `stack_size()` accepts.
+const MAXIMUM_STACK_SIZE: i64 = 1 << 40;
 
 unsafe extern "C" fn native_exit(_argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
 	if argc != 0 {

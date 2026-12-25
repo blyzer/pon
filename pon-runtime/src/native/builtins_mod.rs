@@ -1019,7 +1019,10 @@ unsafe extern "C" fn native_bool_slot(object: *mut PyObject) -> i32 {
 }
 
 unsafe extern "C" fn native_hash_slot(object: *mut PyObject) -> isize {
-	stable_hash(&repr_text(object)) as isize
+	match try_repr_text(object) {
+		Ok(text) => stable_hash(&text) as isize,
+		Err(()) => -1,
+	}
 }
 
 pub unsafe extern "C" fn builtin_print(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
@@ -1296,8 +1299,7 @@ pub unsafe extern "C" fn builtin_getattr(argv: *mut *mut PyObject, argc: usize) 
 		return fail("getattr() attribute name must be str");
 	};
 	let result = unsafe { abi::pon_get_attr(args[0], intern(&name), ptr::null_mut()) };
-	if result.is_null() && args.len() == 3 {
-		pon_err_clear();
+	if result.is_null() && args.len() == 3 && crate::abi::exc::clear_attribute_error() {
 		args[2]
 	} else {
 		result
@@ -1343,8 +1345,8 @@ pub unsafe extern "C" fn builtin_hasattr(argv: *mut *mut PyObject, argc: usize) 
 	};
 	let result = unsafe { abi::pon_get_attr(args[0], intern(&name), ptr::null_mut()) };
 	let has_attr = !result.is_null();
-	if !has_attr {
-		pon_err_clear();
+	if !has_attr && !crate::abi::exc::clear_attribute_error() {
+		return ptr::null_mut();
 	}
 	unsafe { abi::number::pon_const_bool(i32::from(has_attr)) }
 }
@@ -1456,7 +1458,7 @@ unsafe fn builtin_hash_value(object: *mut PyObject) -> Result<i64, String> {
 	} else if let Some((real, imag)) = unsafe { crate::types::complex_::to_f64s(object) } {
 		crate::types::complex_::hash_complex(real, imag) as i64
 	} else if crate::types::typealias::is_union_type(object) {
-		crate::types::typealias::union_hash(object) as i64
+		crate::types::typealias::union_hash(object)? as i64
 	} else if unsafe { crate::types::frozenset::is_frozenset(object) } {
 		unsafe { crate::types::frozenset::frozenset_hash_value(object)? as i64 }
 	} else if unsafe { crate::types::set_::is_set(object) } {
@@ -1496,7 +1498,8 @@ unsafe fn builtin_hash_value(object: *mut PyObject) -> Result<i64, String> {
 		// identity default — `hash(obj)` and `d[obj]` can never disagree.
 		unsafe { crate::types::dict::hash_object(object)? as i64 }
 	} else {
-		stable_hash(&repr_text(object))
+		let text = try_repr_text(object).map_err(|()| "repr raised an exception".to_owned())?;
+		stable_hash(&text)
 	};
 	Ok(value)
 }
@@ -1773,6 +1776,9 @@ pub unsafe extern "C" fn builtin_issubclass(
 /// metaclass `__subclasscheck__` semantics; bare native shims keep the
 /// historical name comparison.  Returns 1/0 and -1 with a pending exception.
 unsafe fn class_is_subclass(cls: *mut PyObject, classinfo: *mut PyObject) -> c_int {
+	if crate::stack_guard::native_stack_exhausted(" in __subclasscheck__") {
+		return -1;
+	}
 	let cls = crate::capi::twin::registered_native_of_foreign(
 		cls.cast::<crate::capi::twin::ForeignTypeObject>(),
 	)
@@ -1784,6 +1790,15 @@ unsafe fn class_is_subclass(cls: *mut PyObject, classinfo: *mut PyObject) -> c_i
 	if let Some(entries) = unsafe { exact_tuple_entries(classinfo) } {
 		for entry in entries.iter().copied() {
 			let result = unsafe { class_is_subclass(cls, entry) };
+			if result != 0 {
+				return result;
+			}
+		}
+		return 0;
+	}
+	if crate::types::typealias::is_union_type(classinfo) {
+		for arg in crate::types::typealias::union_args(classinfo) {
+			let result = unsafe { class_is_subclass(cls, *arg) };
 			if result != 0 {
 				return result;
 			}
@@ -1896,16 +1911,25 @@ pub(crate) unsafe fn collect_dict_update_pairs(
 	if unsafe { collect_mapping_pairs(source, pairs) }? {
 		return Ok(());
 	}
-	let Ok(elements) = collect_iterable(source) else {
-		let name = unsafe { crate::types::dict::type_name(source) }.unwrap_or("object");
-		let message = format!("'{name}' object is not iterable");
-		let _ = unsafe { crate::abi::exc::pon_raise_type_error(message.as_ptr(), message.len()) };
+	// Reports `'X' object is not iterable` itself.
+	let iterator = unsafe { abi::pon_get_iter(source, ptr::null_mut()) };
+	if iterator.is_null() {
 		return Err(());
-	};
-	let elements_guard = abi::scoped_roots(&elements as *const _);
-	pairs.reserve(elements.len() * 2);
-	for (index, element) in elements.iter().copied().enumerate() {
+	}
+	let _stop_guard = crate::abi::exc::suppress_stop_iteration_traceback();
+	for index in 0_usize.. {
+		let element = unsafe { abi::pon_iter_next(iterator, ptr::null_mut()) };
+		if element.is_null() {
+			return if crate::abi::exc::iteration_finished() {
+				Ok(())
+			} else {
+				Err(())
+			};
+		}
 		let Ok(pair) = collect_iterable(element) else {
+			if !crate::abi::exc::clear_type_error() {
+				return Err(());
+			}
 			// CPython 3.14 surfaces the bare iteration failure here (no
 			// element index): `dict([42])` -> TypeError: object is not iterable
 			let message = "object is not iterable";
@@ -1922,7 +1946,6 @@ pub(crate) unsafe fn collect_dict_update_pairs(
 		}
 		pairs.extend(pair);
 	}
-	drop(elements_guard);
 	Ok(())
 }
 
@@ -2257,6 +2280,7 @@ pub fn str_text(object: *mut PyObject) -> String {
 /// instances (CPython `PyObject_Str`).  `Err(())` leaves a Python exception
 /// pending.
 pub fn try_str_text(object: *mut PyObject) -> Result<String, ()> {
+	check_repr_stack(" while getting the str of an object")?;
 	if let Some(result) =
 		dispatch_str_dunder(object, "__str__", crate::abi::object_dunder_str_carrier())
 	{
@@ -2267,8 +2291,8 @@ pub fn try_str_text(object: *mut PyObject) -> Result<String, ()> {
 	{
 		return result;
 	}
-	if let Some(text) = object_to_string(object) {
-		return Ok(text);
+	if let Some(result) = canonical_text(object) {
+		return result;
 	}
 	if let Some(result) = dispatch_text_slot(object, "__str__", |ty| ty.tp_str.or(ty.tp_repr)) {
 		return result;
@@ -2283,9 +2307,17 @@ pub fn repr_text(object: *mut PyObject) -> String {
 	})
 }
 
+fn check_repr_stack(activity: &str) -> Result<(), ()> {
+	if crate::stack_guard::native_stack_exhausted(activity) {
+		return Err(());
+	}
+	Ok(())
+}
+
 /// `repr(object)` with Python-level `__repr__` dispatch for heap instances
 /// (CPython `PyObject_Repr`).  `Err(())` leaves a Python exception pending.
 pub fn try_repr_text(object: *mut PyObject) -> Result<String, ()> {
+	check_repr_stack(" while getting the repr of an object")?;
 	if let Some(result) =
 		dispatch_str_dunder(object, "__repr__", crate::abi::object_dunder_repr_carrier())
 	{
@@ -2301,6 +2333,15 @@ pub fn try_repr_text(object: *mut PyObject) -> Result<String, ()> {
 /// MRO resolves `name` past object's default carrier calls the hook through
 /// the descriptor protocol.  `None` keeps the native fallback text; builtin
 /// receivers never dispatch (their reprs are the native branches below).
+fn raise_non_string_result(name: &str, result: *mut PyObject) {
+	let result = crate::tag::untag_arg(result);
+	let kind = unsafe { crate::types::dict::type_name(result) }.unwrap_or("object");
+	let _ = abi::exc::raise_kind_error_text(
+		crate::types::exc::ExceptionKind::TypeError,
+		&format!("{name} returned non-string (type {kind})"),
+	);
+}
+
 fn dispatch_str_dunder(
 	object: *mut PyObject,
 	name: &str,
@@ -2326,7 +2367,7 @@ fn dispatch_str_dunder(
 		return Some(Err(()));
 	}
 	let Some(text) = object_to_string(result) else {
-		let _ = fail(format!("{name} returned non-string"));
+		raise_non_string_result(name, result);
 		return Some(Err(()));
 	};
 	Some(Ok(text))
@@ -2359,7 +2400,7 @@ fn dispatch_text_slot(
 		return Some(Err(()));
 	}
 	let Some(text) = object_to_string(result) else {
-		let _ = fail(format!("{name} returned non-string"));
+		raise_non_string_result(name, result);
 		return Some(Err(()));
 	};
 	Some(Ok(text))
@@ -2465,10 +2506,10 @@ pub(crate) fn repr_text_no_dispatch(object: *mut PyObject) -> Result<String, ()>
 		return Ok(crate::types::typealias::typevar_repr(object));
 	}
 	if crate::types::typealias::is_generic_alias(object) {
-		return Ok(crate::types::typealias::generic_alias_repr(object));
+		return crate::types::typealias::generic_alias_repr(object);
 	}
 	if crate::types::typealias::is_union_type(object) {
-		return Ok(crate::types::typealias::union_repr(object));
+		return crate::types::typealias::union_repr(object);
 	}
 	unsafe {
 		if let Some(native) = as_native(object) {
@@ -2688,6 +2729,17 @@ fn object_to_f64(object: *mut PyObject) -> Option<f64> {
 }
 
 fn object_to_string(object: *mut PyObject) -> Option<String> {
+	canonical_text(object).map(|text| {
+		text.unwrap_or_else(|()| {
+			pon_err_clear();
+			"<object>".to_owned()
+		})
+	})
+}
+
+/// Text of a `str` or of an exception's arguments; `Some(Err(()))` leaves the
+/// exception raised by an argument's `__str__`/`__repr__` pending.
+fn canonical_text(object: *mut PyObject) -> Option<Result<String, ()>> {
 	if object.is_null() || !crate::tag::is_heap(object) {
 		return None;
 	}
@@ -2699,7 +2751,7 @@ fn object_to_string(object: *mut PyObject) -> Option<String> {
 		// Exact str and str subclasses read through the canonical payload
 		// (e.g. cython's EncodedString returned from __str__/__repr__ hooks).
 		if let Some(text) = crate::types::type_::unicode_text(object) {
-			return Some(text.to_owned());
+			return Some(Ok(text.to_owned()));
 		}
 		// C-extension instances carry foreign `PyTypeObject` headers with no
 		// pon exception layout; leave them to the tp_str/tp_repr slot
@@ -2711,7 +2763,10 @@ fn object_to_string(object: *mut PyObject) -> Option<String> {
 	}
 }
 
-unsafe fn exception_message_text(object: *mut PyObject, mut ty: *const PyType) -> Option<String> {
+unsafe fn exception_message_text(
+	object: *mut PyObject,
+	mut ty: *const PyType,
+) -> Option<Result<String, ()>> {
 	let original_name = unsafe { (*ty).name() };
 	let mut derives_os_error = false;
 	while !ty.is_null() {
@@ -2732,16 +2787,16 @@ unsafe fn exception_message_text(object: *mut PyObject, mut ty: *const PyType) -
 						return Some(text);
 					}
 				}
-				return Some(repr_text(exception.args));
+				return Some(try_repr_text(exception.args));
 			}
 			let message = exception.message;
 			if message.is_null() {
-				return Some(String::new());
+				return Some(Ok(String::new()));
 			}
 			if original_name == "KeyError" {
-				return Some(repr_text(message));
+				return Some(try_repr_text(message));
 			}
-			return Some(str_text(message));
+			return Some(try_str_text(message));
 		}
 		// SAFETY: `ty` is a live type object from an object header.
 		ty = unsafe { (*ty).tp_base.cast_const() };
@@ -2781,13 +2836,16 @@ unsafe fn exception_repr_text(object: *mut PyObject) -> Result<String, ()> {
 /// (`: 'src' -> 'dst'`); filename2 only prints alongside filename, exactly
 /// the C `oserror_str` branch order.  `None` falls back to
 /// `BaseException.__str__`'s args-tuple repr.
-unsafe fn os_error_str(args: *mut PyObject) -> Option<String> {
+unsafe fn os_error_str(args: *mut PyObject) -> Option<Result<String, ()>> {
 	let items = unsafe { exact_tuple_entries(args) }?;
-	if !(2..=5).contains(&items.len()) {
-		return None;
-	}
-	let errno_text = str_text(items[0]);
-	let strerror_text = str_text(items[1]);
+	(2..=5)
+		.contains(&items.len())
+		.then(|| errno_error_text(items))
+}
+
+fn errno_error_text(items: &[*mut PyObject]) -> Result<String, ()> {
+	let errno_text = try_str_text(items[0])?;
+	let strerror_text = try_str_text(items[1])?;
 	// pon spells None as a NULL slot (post-untag), so "filename is not None"
 	// reads as a non-NULL check.
 	let filename = items
@@ -2797,15 +2855,17 @@ unsafe fn os_error_str(args: *mut PyObject) -> Option<String> {
 	let filename2 = (items.len() == 5)
 		.then(|| items[4])
 		.filter(|&slot| !crate::tag::untag_arg(slot).is_null());
-	Some(match (filename, filename2) {
+	Ok(match (filename, filename2) {
 		(Some(name), Some(name2)) => {
 			format!(
 				"[Errno {errno_text}] {strerror_text}: {} -> {}",
-				repr_text(name),
-				repr_text(name2)
+				try_repr_text(name)?,
+				try_repr_text(name2)?
 			)
 		},
-		(Some(name), None) => format!("[Errno {errno_text}] {strerror_text}: {}", repr_text(name)),
+		(Some(name), None) => {
+			format!("[Errno {errno_text}] {strerror_text}: {}", try_repr_text(name)?)
+		},
 		(None, _) => format!("[Errno {errno_text}] {strerror_text}"),
 	})
 }
@@ -3414,6 +3474,9 @@ unsafe fn object_is_instance(object: *mut PyObject, classinfo: *mut PyObject) ->
 	// Tuple of classes: first hit short-circuits, before later entries are
 	// even validated (CPython parity).
 	if let Some(entries) = unsafe { exact_tuple_entries(classinfo) } {
+		if crate::stack_guard::native_stack_exhausted(" in __instancecheck__") {
+			return -1;
+		}
 		for entry in entries.iter().copied() {
 			let result = unsafe { object_is_instance(object, entry) };
 			if result != 0 {
@@ -3423,6 +3486,9 @@ unsafe fn object_is_instance(object: *mut PyObject, classinfo: *mut PyObject) ->
 		return 0;
 	}
 	if crate::types::typealias::is_union_type(classinfo) {
+		if crate::stack_guard::native_stack_exhausted(" in __instancecheck__") {
+			return -1;
+		}
 		for arg in crate::types::typealias::union_args(classinfo)
 			.iter()
 			.copied()

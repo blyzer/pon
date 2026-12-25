@@ -453,12 +453,21 @@ unsafe extern "C" fn deque_repr(object: *mut PyObject) -> *mut PyObject {
 	let Some(deque) = (unsafe { as_deque(object) }) else {
 		return fail("deque receiver is invalid");
 	};
+	let Some(_guard) = super::builtins_mod::ReprGuard::enter(object) else {
+		return alloc_str_object("[...]");
+	};
 	let mut out = String::from("deque([");
-	for (index, &entry) in deque.entries.iter().enumerate() {
+	// A snapshot: an element's `__repr__` may change the deque.
+	let entries = deque.entries.iter().copied().collect::<Vec<_>>();
+	let _entries_guard = abi::scoped_roots(&entries as *const _);
+	for (index, &entry) in entries.iter().enumerate() {
 		if index > 0 {
 			out.push_str(", ");
 		}
-		out.push_str(&super::builtins_mod::repr_text(entry));
+		match super::builtins_mod::try_repr_text(entry) {
+			Ok(text) => out.push_str(&text),
+			Err(()) => return ptr::null_mut(),
+		}
 	}
 	out.push_str("])");
 	if let Some(maxlen) = deque.maxlen {
@@ -1017,8 +1026,13 @@ unsafe extern "C" fn defaultdict_repr_method(
 	let factory = unsafe { defaultdict_factory(receiver) };
 	let factory_repr = if factory.is_null() {
 		"None".to_owned()
+	} else if let Some(_guard) = super::builtins_mod::ReprGuard::enter(factory) {
+		match super::builtins_mod::try_repr_text(factory) {
+			Ok(text) => text,
+			Err(()) => return ptr::null_mut(),
+		}
 	} else {
-		super::builtins_mod::repr_text(factory)
+		"...".to_owned()
 	};
 	// No-dispatch repr renders the embedded dict storage as `{...}` without
 	// re-entering this `__repr__`.

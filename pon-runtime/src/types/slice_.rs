@@ -97,7 +97,9 @@ unsafe extern "C" fn slice_getattro(object: *mut PyObject, name: *mut PyObject) 
 		"stop" => slice.stop,
 		"step" => slice.step,
 		"indices" => bound_indices_method(object),
-		_ => raise_type_error(&format!("'slice' object has no attribute '{name}'")),
+		_ => crate::abi::exc::raise_attribute_error_text(&format!(
+			"'slice' object has no attribute '{name}'"
+		)),
 	}
 }
 
