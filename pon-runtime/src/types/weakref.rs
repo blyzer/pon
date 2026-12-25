@@ -6,7 +6,7 @@ use std::{
 	sync::{LazyLock, Mutex},
 };
 
-use pon_gc::TypeId;
+use pon_gc::{CodeFinalizer, TypeId};
 
 use crate::{
 	abstract_op::{RICH_EQ, RICH_NE},
@@ -712,11 +712,56 @@ pub unsafe extern "C" fn trace_heap_instance(object: *mut u8, visitor: &mut dyn 
 	}
 }
 
-/// Finalizes a heap instance: weakrefs, `__del__`, and Rust-owned side storage.
-pub unsafe extern "C" fn finalize_heap_instance(object: *mut u8) {
-	if object.is_null() {
-		return;
+/// Classes whose instances have a `__del__`, own or inherited. Rebuilt by
+/// [`snapshot_del_classes`] because the collector asks about dead instances
+/// while the heap is locked, where a method lookup is not allowed.
+static DEL_CLASSES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Records which classes define or inherit `__del__` for the next collection.
+pub(crate) fn snapshot_del_classes() {
+	let name = intern::intern("__del__");
+	let types = crate::sync::namespaced_types();
+	let defining: Vec<*mut PyType> = types
+		.iter()
+		.copied()
+		.filter(|&ty| {
+			// SAFETY: Registered types are immortal and own a class namespace.
+			let dict = unsafe { (*ty).tp_dict.cast::<type_::PyClassDict>() };
+			!dict.is_null() && unsafe { (*dict).get(name) }.is_some()
+		})
+		.collect();
+	let mut classes: Vec<usize> = Vec::new();
+	if !defining.is_empty() {
+		classes.extend(types.iter().filter_map(|&ty| {
+			// SAFETY: as above.
+			let mro = unsafe { crate::mro::mro_entries(ty) };
+			mro.iter().any(|cls| defining.contains(cls)).then_some(ty as usize)
+		}));
+		classes.sort_unstable();
 	}
+	*DEL_CLASSES.lock().unwrap_or_else(|poison| poison.into_inner()) = classes;
+}
+
+/// `__del__` step of every heap-instance layout. It runs before anything the
+/// method can reach is finalized, and an instance it stores somewhere live
+/// keeps its attributes; the finalizers below release the rest once the
+/// instance is found dead again.
+pub(crate) const DEL_FINALIZER: CodeFinalizer =
+	CodeFinalizer { needs: needs_del, run: run_del, releases: false };
+
+unsafe fn needs_del(object: *mut u8) -> bool {
+	// SAFETY: Registered only for layouts with the `PyHeapInstance` prefix.
+	let instance = unsafe { &*object.cast::<PyHeapInstance>() };
+	!instance.finalized
+		&& DEL_CLASSES
+			.lock()
+			.unwrap_or_else(|poison| poison.into_inner())
+			.binary_search(&(instance.ob_base.ob_type as usize))
+			.is_ok()
+}
+
+unsafe extern "C" fn run_del(object: *mut u8) {
+	// SAFETY: as in `needs_del`; the collector keeps the instance alive.
 	let instance = unsafe { &mut *object.cast::<PyHeapInstance>() };
 	if !instance.finalized {
 		instance.finalized = true;
@@ -742,6 +787,17 @@ pub unsafe extern "C" fn finalize_heap_instance(object: *mut u8) {
 		}
 		clear_weakrefs(object);
 	}
+}
+
+/// Releases a dead heap instance: its weakrefs and Rust-owned side storage.
+/// Any `__del__` has already run ([`DEL_FINALIZER`]).
+pub unsafe extern "C" fn finalize_heap_instance(object: *mut u8) {
+	if object.is_null() {
+		return;
+	}
+	let instance = unsafe { &mut *object.cast::<PyHeapInstance>() };
+	instance.finalized = true;
+	clear_weakrefs(object.cast::<PyObject>());
 	if !instance.dict.is_null() {
 		unsafe { drop(Box::from_raw(instance.dict)) };
 		instance.dict = ptr::null_mut();

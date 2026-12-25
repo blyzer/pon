@@ -225,6 +225,22 @@ pub fn is_memoryview_type(object_type: *const PyType) -> bool {
 	object_type == memoryview_type().cast_const()
 }
 
+impl crate::gcroot::HeldRoots for PyMemoryView {
+	unsafe fn held_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
+		push(self.base);
+	}
+}
+
+/// Views that own a C `Py_buffer`. Its release callback runs foreign code, so
+/// it is called only by `memoryview.release()` and never from a finalizer;
+/// the view itself stays leaked.
+static FOREIGN_VIEWS: crate::gcroot::RootRegistry =
+	crate::gcroot::RootRegistry::named("memoryview over C buffer");
+
+pub(crate) fn gc_held_roots() -> Vec<*mut PyObject> {
+	FOREIGN_VIEWS.held_roots()
+}
+
 /// Allocates a memoryview from an already-normalized contiguous byte window.
 #[must_use]
 pub fn boxed_memoryview_from_raw(
@@ -250,7 +266,7 @@ pub fn boxed_memoryview_from_exporter(
 	foreign_buffer: *mut c_void,
 	foreign_release: Option<unsafe extern "C" fn(*mut PyObject, *mut c_void)>,
 ) -> *mut PyMemoryView {
-	Box::into_raw(Box::new(PyMemoryView {
+	let view = PyMemoryView {
 		ob_base: PyObjectHeader::new(memoryview_type()),
 		base,
 		data,
@@ -260,7 +276,14 @@ pub fn boxed_memoryview_from_exporter(
 		foreign_buffer,
 		foreign_release,
 		released: false,
-	}))
+	};
+	if view.foreign_release.is_some() {
+		let view = Box::into_raw(Box::new(view)).cast::<PyObject>();
+		return FOREIGN_VIEWS
+			.register::<PyMemoryView>(view)
+			.cast::<PyMemoryView>();
+	}
+	crate::gcroot::alloc_traced(view).cast::<PyMemoryView>()
 }
 
 /// Constructs a memoryview over bytes, bytearray, or another memoryview.

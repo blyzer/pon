@@ -23,7 +23,7 @@ Level 1 looks like:
 - **holders** is how many leaked boxes a registry family has ever registered. It never shrinks.
 - **pin** is how many distinct GC objects those boxes currently reference. A holder count that tracks your loop counter, with the same number of pinned objects, means each iteration leaves a permanent root behind.
 - The pinned figures are a **lower bound**. Only registries created with `RootRegistry::named` are counted. Leaked boxes that are rooted some other way, or not at all, do not appear.
-- Floats, complex numbers and most native iterators (`range`, `map`, `filter`, `zip`, `enumerate`, `itertools`, `str` iterators, `cmp_to_key` keys, `os.walk`, t-strings) and `collections.deque` are **GC allocations**, not registered leaked boxes. They show up in the `heap by type` table (layout names such as `PyItertoolsChain`, `PyStrIter`, `deque`), are reclaimed once unreferenced, and add no registry holders. The registry table is empty unless something still allocates a leaked box and registers it.
+- Floats, complex numbers, bytes, wide integers, memoryviews and most native iterators (`range`, `map`, `filter`, `zip`, `enumerate`, `itertools`, `str` iterators, `cmp_to_key` keys, `os.walk`, t-strings) and `collections.deque` are **GC allocations**, not registered leaked boxes. They show up in the `heap by type` table (layout names such as `PyItertoolsChain`, `PyStrIter`, `deque`), are reclaimed once unreferenced, and add no registry holders. The registry table is empty unless something still allocates a leaked box and registers it.
 
 ## Cost
 

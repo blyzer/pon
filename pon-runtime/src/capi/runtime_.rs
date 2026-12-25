@@ -1858,6 +1858,19 @@ unsafe extern "C" fn capi_capsule_new(
 
 unsafe extern "C" fn trace_capsule(_object: *mut u8, _visitor: &mut dyn FnMut(*mut u8)) {}
 
+/// The destructor may read any Python object, so it runs in the user-code step.
+pub(crate) const CAPSULE_FINALIZER: (TypeId, pon_gc::CodeFinalizer) =
+	(TYPE_ID_CAPI_CAPSULE, pon_gc::CodeFinalizer {
+		needs:    capsule_has_destructor,
+		run:      finalize_capsule,
+		releases: true,
+	});
+
+unsafe fn capsule_has_destructor(object: *mut u8) -> bool {
+	// SAFETY: Registered only for the capsule layout.
+	unsafe { (*object.cast::<PyCapsule>()).destructor.is_some() }
+}
+
 unsafe extern "C" fn finalize_capsule(object: *mut u8) {
 	if object.is_null() {
 		return;

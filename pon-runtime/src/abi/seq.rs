@@ -49,11 +49,11 @@ const TYPE_ID_SEQ_ITER: TypeId = TypeId(25);
 /// Heap-class instances embedding list storage (`PyListSubclassInstance`);
 /// class-instance family next to the dict-subclass id 107 (abi/map.rs) and
 /// the payload-subclass id 108 (types/type_.rs).
-const TYPE_ID_LIST_SUBCLASS_INSTANCE: TypeId = TypeId(109);
+pub(crate) const TYPE_ID_LIST_SUBCLASS_INSTANCE: TypeId = TypeId(109);
 /// Heap-class instances embedding tuple storage (`PyTupleSubclassInstance`,
 /// the `collections.namedtuple` substrate); next free id after the
 /// list-subclass id 109.
-const TYPE_ID_TUPLE_SUBCLASS_INSTANCE: TypeId = TypeId(110);
+pub(crate) const TYPE_ID_TUPLE_SUBCLASS_INSTANCE: TypeId = TypeId(110);
 
 static LIST_TYPE: OnceLock<usize> = OnceLock::new();
 static TUPLE_TYPE: OnceLock<usize> = OnceLock::new();

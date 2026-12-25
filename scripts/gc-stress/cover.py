@@ -428,6 +428,82 @@ def c_floats():
     keyed = sorted([3, 1, 2], key=lambda v: (churn(), v * -1.5)[1])
     return (f(), g(), held, keyed, (3 * 0.5) + R(), [0.5 * 3, len(str(churn())), 0.5 * 5])
 
+def twice(text): return (text + "-" + text).encode()
+
+def wide(k): return (1 << 70) + k
+
+def c_bytes_ints_join():
+    def g():
+        for i in range(4): churn(); yield twice(str(i))
+    r=(b"|".join(g()), twice("s").join([twice("a"),twice("b")]), bytearray(b",").join(g()))
+    return r
+
+def c_bytes_ints_it():
+    it=iter(twice("abc")); churn(); a=[next(it)]; churn(); a+=list(it)
+    bt=iter(bytearray(twice("xy"))); churn(); b=[]
+    for v in bt: churn(); b.append(v)
+    r=(a,b,[x for x in twice("q") if churn() is None])
+    return r
+
+def c_bytes_ints_mv():
+    m=memoryview(twice("hello")); churn(); churn()
+    s=m[1:4]; del m; churn(); churn()
+    c=memoryview(twice("abcdefg")+b"8"*1).cast("H"); churn(); churn()
+    r=(bytes(s),s.tolist(),len(c),bytes(c)); s.release()
+    w=memoryview(bytearray(twice("zz"))); churn(); w[0]=65; churn(); r+=(bytes(w),)
+    return r
+
+def c_bytes_ints_sub():
+    class X(bytes): pass
+    class Y(int): pass
+    x=X(twice("sub")); y=Y(wide(3)); churn(); churn()
+    r=(bytes(x),x+twice("t"),y+1,int(y),{x:1}[twice("sub")],hash(y)==hash(wide(3)))
+    return r
+
+def c_bytes_ints_keys():
+    d={twice(str(i)):wide(i) for i in range(6)}; churn(); churn()
+    s={wide(i) for i in range(5)}; churn(); churn()
+    r=(sorted(d.items()),sorted(s),d[twice("3")],wide(2) in s,frozenset([twice("u")])=={twice("u")})
+    return r
+
+def c_bytes_ints_bigops():
+    class R:
+        def __radd__(s,o): churn(); return o
+        def __index__(s): churn(); return wide(9)
+    r=((wide(1)+R())+(wide(2)+R()), divmod(wide(5)**3,wide(7)), pow(wide(3),5,wide(1)+2), sum((churn(),wide(i))[1] for i in range(4)), max([wide(i) for i in range(5)],key=lambda v:(churn(),-v)[1]), sorted([wide(i%3) for i in range(5)],key=lambda v:(churn(),v)[1]), int(R()), -wide(4), ~wide(4), abs(-wide(4)), wide(1)<<9, wide(1)>>3, wide(5)//3, wide(5)%7, wide(2)/wide(1)>0, str(wide(1)), hex(wide(1)), f"{wide(1)}", [wide(1)]*2)
+    return r
+
+def c_bytes_ints_struct():
+    import struct
+    r=[]
+    for t in struct.iter_unpack("<Q",b"\xff"*8+twice("abcdefgh")[:8]): churn(); r.append(t)
+    p=struct.pack("<QQ",2**64-1,2**64-2); churn(); churn(); u=struct.unpack("<QQ",p); churn(); churn(); r+=[p,u]
+    s=struct.Struct("3s"); q=s.unpack(twice("k")); churn(); churn(); r.append(q)
+    return r
+
+def c_bytes_ints_code():
+    def f(a=twice("d"),*,b=wide(1)): return a,b,b"const",1180591620717411303425
+    churn(); churn(); x=f(); churn(); churn()
+    class K:
+        v=twice("cls"); n=wide(4)
+        def __init__(s): s.b=twice("inst")
+    k=K(); churn(); churn()
+    def gen():
+        y=twice("g"); z=wide(6); churn(); yield y; churn(); yield z
+    def clo():
+        y=twice("c"); z=wide(7)
+        return lambda:(y,z)
+    c=clo(); churn(); churn(); r=(x,K.v,K.n,k.b,list(gen()),c())
+    return r
+
+def c_bytes_ints_meth():
+    class S:
+        def __bytes__(s): churn(); return twice("dunder")
+    class I:
+        def __index__(s): churn(); return 65
+    b=twice("abc"); r=(bytes(S()),bytes([I(),66]),b.split(b"-"),b.partition(b"-"),b.replace(twice("a")[:1],twice("r")),b"%s|%b|%d"%(twice("m"),S(),wide(1)),b[1:3],b*2,b+b,b.decode(),str(b,"ascii"),b.translate(bytes(range(256))),b.hex(),int.from_bytes(b*3,"big"),wide(3).to_bytes(12,"big"),twice("e").center(11),b"".join(map(bytes,[S(),S()])))
+    return r
+
 def c_ranges():
     it = iter(range(2, 40, 7))
     big = iter(range(2**70, 2**70 + 3))

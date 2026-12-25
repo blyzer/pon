@@ -443,6 +443,170 @@ fn run_reclaims_floats_and_complex_numbers() {
 	assert!(growth < 10 * 1024, "300,000 rounds of float arithmetic kept {growth} KiB");
 }
 
+/// `__del__` sees everything its object holds intact, may keep the object, and
+/// may collect. Every holder dies together with older and newer values, with
+/// and without a cycle.
+const DEL_CONTENTS: &str = r#"
+import gc
+
+bad = []
+ran = [0]
+kept = []
+
+class Child:
+    def __init__(self, i):
+        self.name = "child-%d" % i
+
+class Pair(tuple):
+    def __del__(self):
+        if self != (1, b"pair"):
+            bad.append("tuple subclass")
+
+class Holder:
+    def __init__(self, i, old):
+        self.i = i
+        self.old = old
+        self.child = Child(i)
+        self.text = "text-%d" % i
+        self.data = b"data-%d" % i
+        self.wide = (1 << 100) + i
+        self.items = [i, {"key": b"item-%d" % i}, {i}]
+        self.view = memoryview(self.data)
+
+    def intact(self):
+        i = self.i
+        return (
+            self.old == [b"old-%d" % i, "old"]
+            and self.child.name == "child-%d" % i
+            and self.text == "text-%d" % i
+            and self.data == b"data-%d" % i
+            and self.wide == (1 << 100) + i
+            and self.items == [i, {"key": b"item-%d" % i}, {i}]
+            and bytes(self.view) == b"data-%d" % i
+        )
+
+    def __del__(self):
+        ran[0] += 1
+        try:
+            if not self.intact():
+                bad.append(self.i)
+        except Exception as error:
+            bad.append(repr(error))
+        if self.i % 10 == 0:
+            kept.append(self)
+        gc.collect()
+
+def make(count):
+    olds = [[b"old-%d" % i, "old"] for i in range(count)]
+    gc.collect()
+    gc.collect()
+    for i in range(count):
+        holder = Holder(i, olds[i])
+        olds[i] = None
+        if i % 2:
+            holder.me = holder
+        Pair((1, b"pair"))
+
+make(100)
+for _ in range(5):
+    gc.collect()
+first = ran[0]
+print("ran", first >= 95, "bad", bad)
+print("kept", len(kept) >= 9, all(holder.intact() for holder in kept))
+kept.clear()
+for _ in range(5):
+    gc.collect()
+print("once", ran[0] <= 100)
+"#;
+
+/// Bytes, wide integers, their iterators and memoryviews used to be immortal.
+/// The large-payload loops never call `gc.collect()`: they check that memory
+/// owned outside the GC heap counts towards the next automatic collection.
+#[cfg(target_os = "linux")]
+const BYTES_INT_LOOPS: &str = r#"import gc
+
+def resident_kib():
+    with open("/proc/self/status") as status:
+        for line in status:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+
+def touch(value):
+    return value
+
+def small():
+    for i in range(10000):
+        touch(memoryview(b"abc" + b"def")[1:3])
+        touch(iter(b"xyz"))
+        touch((1 << 70) + i)
+    for _ in range(4):
+        gc.collect()
+
+def large(make):
+    for _ in range(300):
+        touch(make())
+
+loops = {
+    "small": small,
+    "bytes": lambda: large(lambda: b"ab" * 500 * 400),
+    "str": lambda: large(lambda: "ab" * 500 * 400),
+    "int": lambda: large(lambda: 1 << 3200000),
+}
+for name, loop in loops.items():
+    for _ in range(3):
+        loop()
+    before = resident_kib()
+    for _ in range(3):
+        loop()
+    print(name, resident_kib() - before)
+"#;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_keeps_contents_intact_for_del() {
+	let dir = TempDir::new("pon-run-del-contents");
+	let script = dir.path().join("del.py");
+	fs::write(&script, DEL_CONTENTS).expect("write __del__ fixture");
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(&script)
+		.output()
+		.expect("run pon __del__ fixture");
+	let stderr = String::from_utf8_lossy(&output.stderr);
+	assert!(output.status.success(), "{stderr}");
+	assert_eq!(
+		String::from_utf8_lossy(&output.stdout),
+		"ran True bad []\nkept True True\nonce True\n",
+		"{stderr}"
+	);
+}
+
+#[test]
+fn run_reclaims_bytes_wide_integers_and_large_payloads() {
+	let dir = TempDir::new("pon-run-reclaim-bytes");
+	let script = dir.path().join("bytes.py");
+	fs::write(&script, BYTES_INT_LOOPS).expect("write bytes fixture");
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(&script)
+		.output()
+		.expect("run pon bytes loops");
+	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+	let stdout = String::from_utf8_lossy(&output.stdout);
+	assert_eq!(stdout.lines().count(), 4, "{stdout}");
+	for line in stdout.lines() {
+		let (name, growth) = line.split_once(' ').expect("name and growth");
+		let growth: i64 = growth.parse().expect("growth in KiB");
+		// The payload loops allocate about 360 MB in the measured half.
+		let limit = if name == "small" {
+			10 * 1024
+		} else {
+			160 * 1024
+		};
+		assert!(growth < limit, "{name} loop kept {growth} KiB");
+	}
+}
+
 /// Deques and native iterators are GC allocations: thousands of short-lived
 /// ones must not stay in the heap (they used to be immortal leaked boxes that
 /// were pinned, with everything they referenced, for the life of the process).

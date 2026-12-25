@@ -242,6 +242,26 @@ pub struct GcTypeInfo {
 	pub finalize: Option<FinalizeFn>,
 }
 
+/// Teardown step of a type that calls back into user code (`__del__`, a C
+/// destructor), run before anything that code can reach is finalized.
+///
+/// A plain [`GcTypeInfo::finalize`] only releases what its own object owns, so
+/// a batch of them may run in any order. User code reads other objects, and
+/// those often die in the same cycle. [`Heap::collect`] therefore runs these
+/// steps first and leaves every object they can reach, including ones they
+/// store somewhere live, untouched until a later cycle finds it dead again.
+#[derive(Clone, Copy)]
+pub struct CodeFinalizer {
+	/// Whether this dead object still has code to run. Called with the heap
+	/// locked, so it must not allocate or take a lock held across allocation.
+	pub needs:    unsafe fn(object: *mut u8) -> bool,
+	/// Runs the code. `needs` must return `false` for the object afterwards.
+	pub run:      FinalizeFn,
+	/// `run` also releases the object, so [`GcTypeInfo::finalize`] must not be
+	/// called for it later.
+	pub releases: bool,
+}
+
 /// Compatibility name for the Phase-A object layout contract.
 pub type TypeInfo = GcTypeInfo;
 
@@ -557,6 +577,17 @@ impl Heap {
 		state.types[slot] = Some(info);
 	}
 
+	/// Registers the user-code teardown step of `type_id`.
+	pub fn register_code_finalizer(&self, type_id: TypeId, finalizer: CodeFinalizer) {
+		assert!(type_id.0 < MAX_TYPE_ID, "GC type id {} is out of range", type_id.0);
+		let slot = type_id.0 as usize;
+		let mut state = self.lock_state();
+		if state.code_finalizers.len() <= slot {
+			state.code_finalizers.resize(slot + 1, None);
+		}
+		state.code_finalizers[slot] = Some(finalizer);
+	}
+
 	/// Bytes allocated since the last collection (lock-free).
 	///
 	/// Consumed by the runtime's allocation-pressure trigger; reset by
@@ -564,6 +595,17 @@ impl Heap {
 	#[must_use]
 	pub fn allocation_debt(&self) -> usize {
 		self.bytes_since_collect.load(Ordering::Relaxed)
+	}
+
+	/// Adds memory a new object owns outside the heap (a string's text, a wide
+	/// integer's digits) to [`Heap::allocation_debt`] (lock-free).
+	///
+	/// Without it only headers count, and a loop over large strings allocates
+	/// gigabytes before a collection is due. Such memory is left out of
+	/// [`Heap::live_bytes`] and [`Heap::reachable_bytes`]: those bound the work
+	/// of a collection, which never reads payloads.
+	pub fn account_external(&self, bytes: usize) {
+		self.bytes_since_collect.fetch_add(bytes, Ordering::Relaxed);
 	}
 
 	/// Estimated live bytes on the heap (lock-free; allocation adds,
@@ -719,14 +761,28 @@ impl Heap {
 		// last collection are age-gated: they may still be referenced by
 		// suspended Rust helper frames (heap-backed buffers the conservative
 		// scan cannot see) and are neither finalized nor swept this cycle.
-		let pending = state.collect_pending_finalizers();
+		//
+		// Objects with user code to run go first: marking them reaches
+		// everything that code can see, which the second pass then skips (see
+		// [`CodeFinalizer`]). Age-gated ones are marked as well: their code
+		// runs in a later cycle, and what they hold may be old enough to be
+		// finalized in this one.
+		let mut pending = state.collect_pending_finalizers(true);
+		for entry in &pending {
+			mark_pointer(&mut state, entry.start.as_ptr());
+		}
+		drain_marks(&mut state);
+		pending.retain(|entry| !entry.young);
+		pending.append(&mut state.collect_pending_finalizers(false));
 		if !pending.is_empty() {
 			for entry in &pending {
 				mark_pointer(&mut state, entry.start.as_ptr());
 			}
 			drain_marks(&mut state);
 			for entry in &pending {
-				state.set_finalized(entry.location);
+				if entry.last {
+					state.set_finalized(entry.location);
+				}
 			}
 			// Root the pending set across the unlocked callback window below.
 			state
@@ -936,11 +992,17 @@ struct PendingFinalizer {
 	start:    NonNull<u8>,
 	finalize: FinalizeFn,
 	location: ObjectLocation,
+	/// No finalizer is left to run after this one.
+	last:     bool,
+	/// Allocated since the last collection, so not due yet.
+	young:    bool,
 }
 
 struct HeapState {
 	/// Dense type registry indexed by `TypeId.0`; see [`Heap::register_type`].
 	types:                   Vec<Option<GcTypeInfo>>,
+	/// User-code teardown steps, indexed like `types`.
+	code_finalizers:         Vec<Option<CodeFinalizer>>,
 	/// Slot arena of spans; freed entries become `None` and their indices are
 	/// recycled, so span indices stay stable across sweeps.
 	spans:                   Vec<Option<Span>>,
@@ -974,6 +1036,7 @@ impl HeapState {
 	fn new() -> Self {
 		Self {
 			types:                   Vec::new(),
+			code_finalizers:         Vec::new(),
 			spans:                   Vec::new(),
 			span_slots_free:         Vec::new(),
 			span_base_index:         Vec::new(),
@@ -1158,51 +1221,73 @@ impl HeapState {
 		(address - start < large.size).then_some(large.start.as_ptr())
 	}
 
-	/// Gathers every unreached, aged, unfinalized object with a registered
-	/// finalizer.  Runs after the mark phase reached fixpoint.
-	fn collect_pending_finalizers(&self) -> Vec<PendingFinalizer> {
+	/// Finalizer that is due for the dead object at `start`, and whether it is
+	/// the object's last one: its user code (`code`), or its release.
+	fn due_finalizer(
+		&self,
+		type_id: TypeId,
+		start: NonNull<u8>,
+		code: bool,
+	) -> Option<(FinalizeFn, bool)> {
+		if !code {
+			return Some((self.type_info(type_id)?.finalize?, true));
+		}
+		let step = self.code_finalizers.get(type_id.0 as usize)?.as_ref()?;
+		// SAFETY: `start` is a live, unfinalized object of `type_id`.
+		unsafe { (step.needs)(start.as_ptr()) }.then_some((step.run, step.releases))
+	}
+
+	/// Gathers every unreached, unfinalized object with user code to run
+	/// (`code`), or every aged one with a registered finalizer.  Runs after
+	/// the mark phase reached fixpoint.
+	fn collect_pending_finalizers(&self, code: bool) -> Vec<PendingFinalizer> {
 		let mut pending = Vec::new();
 		for (span_index, span) in self.spans.iter().enumerate() {
 			let Some(span) = span.as_ref() else {
 				continue;
 			};
 			for word_index in 0..span.alloc_bits.len() {
+				let young = span.young_bits[word_index];
 				let mut dead = span.alloc_bits[word_index]
 					& !span.mark_bits[word_index]
-					& !span.young_bits[word_index]
 					& !span.finalized_bits[word_index];
+				if !code {
+					dead &= !young;
+				}
 				while dead != 0 {
 					let bit = dead.trailing_zeros();
 					dead &= dead - 1;
 					let slot = (word_index as u32) * 64 + bit;
 					let type_id = TypeId(u32::from(span.type_ids[slot as usize]));
-					let Some(finalize) = self.type_info(type_id).and_then(|info| info.finalize) else {
-						continue;
-					};
 					// SAFETY: Slot addresses inside a live span are non-null.
 					let start = unsafe { NonNull::new_unchecked(span.slot_address(slot) as *mut u8) };
+					let Some((finalize, last)) = self.due_finalizer(type_id, start, code) else {
+						continue;
+					};
 					pending.push(PendingFinalizer {
 						start,
 						finalize,
 						location: ObjectLocation::Span { span: span_index as u32, slot },
+						last,
+						young: young & (1 << bit) != 0,
 					});
 				}
 			}
 		}
 		for (index, large) in self.large.iter().enumerate() {
-			if large.color.is_reached() || large.young || large.finalized {
+			if large.color.is_reached() || (large.young && !code) || large.finalized {
 				continue;
 			}
-			let Some(finalize) = self
-				.type_info(TypeId(u32::from(large.type_id)))
-				.and_then(|info| info.finalize)
-			else {
+			let type_id = TypeId(u32::from(large.type_id));
+			let Some((finalize, last)) = self.due_finalizer(type_id, large.start, code) else {
 				continue;
 			};
 			pending.push(PendingFinalizer {
 				start: large.start,
 				finalize,
 				location: ObjectLocation::Large { index: index as u32 },
+				last,
+				young: large.young,
 			});
 		}
 		pending
@@ -2046,6 +2131,63 @@ mod tests {
 		heap.collect(&mut Roots(Vec::new()));
 
 		assert_eq!(FINALIZED.load(Ordering::SeqCst), 1);
+	}
+
+	#[test]
+	fn user_code_runs_before_anything_it_reaches_is_finalized() {
+		const HOLDER: TypeId = TypeId(2);
+		const PAYLOAD: TypeId = TypeId(3);
+		static SEEN: AtomicUsize = AtomicUsize::new(0);
+		static RELEASED: AtomicUsize = AtomicUsize::new(0);
+
+		// A holder is `[payload pointer, code has run]`; a payload is one word
+		// that its finalizer clears.
+		unsafe extern "C" fn trace(object: *mut u8, visitor: &mut dyn FnMut(*mut u8)) {
+			visitor(unsafe { *object.cast::<*mut u8>() });
+		}
+		unsafe fn needs(object: *mut u8) -> bool {
+			unsafe { *object.cast::<usize>().add(1) == 0 }
+		}
+		unsafe extern "C" fn run(object: *mut u8) {
+			unsafe {
+				*object.cast::<usize>().add(1) = 1;
+				SEEN.store(**object.cast::<*mut usize>(), Ordering::SeqCst);
+			}
+		}
+		unsafe extern "C" fn release(object: *mut u8) {
+			unsafe { *object.cast::<usize>() = 0 };
+			RELEASED.fetch_add(1, Ordering::SeqCst);
+		}
+
+		let heap = Heap::new();
+		heap.register_type(HOLDER, GcTypeInfo { size: 16, trace, finalize: Some(release) });
+		heap.register_type(PAYLOAD, type_info(8, Some(release)));
+		heap.register_code_finalizer(HOLDER, CodeFinalizer { needs, run, releases: false });
+		// The payload is older than its holder: it must outlive the cycle in
+		// which the holder is dead but still too young for its code to run.
+		let payload = heap.alloc(8, PAYLOAD);
+		heap.collect(&mut Roots(vec![payload]));
+		let holder = heap.alloc(16, HOLDER);
+		unsafe {
+			*payload.cast::<usize>() = 42;
+			*holder.cast::<*mut u8>() = payload;
+		}
+
+		heap.collect(&mut Roots(Vec::new()));
+		assert_eq!(SEEN.load(Ordering::SeqCst), 0, "young garbage is age-gated for one cycle");
+		heap.collect(&mut Roots(Vec::new()));
+		assert_eq!(SEEN.load(Ordering::SeqCst), 42, "the payload is intact while the code runs");
+		// The code stored both objects somewhere live: they stay whole.
+		heap.collect(&mut Roots(vec![holder]));
+		assert_eq!(RELEASED.load(Ordering::SeqCst), 0);
+		assert_eq!(unsafe { *payload.cast::<usize>() }, 42);
+		// Dead again: released without running the code a second time.
+		SEEN.store(0, Ordering::SeqCst);
+		heap.collect(&mut Roots(Vec::new()));
+		assert_eq!(RELEASED.load(Ordering::SeqCst), 2);
+		assert_eq!(SEEN.load(Ordering::SeqCst), 0);
+		heap.collect(&mut Roots(Vec::new()));
+		assert_eq!(heap.lock_state().live_object_count(), 0);
 	}
 
 	#[test]

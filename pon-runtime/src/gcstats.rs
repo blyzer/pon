@@ -342,6 +342,7 @@ const TYPE_NAMES: &[(u32, &str)] = &[
 	(44, "method"),
 	(47, "float"),
 	(48, "complex"),
+	(49, "bytes"),
 	(101, "dict"),
 	(102, "dict_iter"),
 	(104, "set"),

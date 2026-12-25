@@ -11,7 +11,7 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 
 use crate::{
 	abi,
-	object::{PyLong, PyNumberMethods, PyObject, PyObjectHeader, PyType},
+	object::{PyLong, PyNumberMethods, PyObject, PyType},
 };
 
 static BIG_INTS: LazyLock<Mutex<HashMap<usize, BigInt>>> =
@@ -152,13 +152,12 @@ pub fn from_bigint(value: BigInt) -> *mut PyObject {
 	if let Some(inline) = value.to_i64() {
 		return unsafe { abi::pon_const_int(inline) };
 	}
-	let template = crate::abi::boxed_const_int(0);
-	if template.is_null() {
-		return template;
+	// A GC-heap shell: `finalize_bigint_shell` drops the payload with it.
+	let object = crate::abi::boxed_const_int(0);
+	if object.is_null() {
+		return object;
 	}
-	let ty = unsafe { (*template).ob_type };
-	let object = Box::into_raw(Box::new(PyLong { ob_base: PyObjectHeader::new(ty), value: 0 }))
-		as *mut PyObject;
+	crate::abi::account_external(value.bits() as usize / 8);
 	BIG_INTS
 		.lock()
 		.unwrap_or_else(|poison| poison.into_inner())
