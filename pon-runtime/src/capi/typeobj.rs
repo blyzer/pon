@@ -1563,6 +1563,19 @@ unsafe extern "C" fn trace_capi_instance(object: *mut u8, visitor: &mut dyn FnMu
 	};
 }
 
+/// The foreign `tp_dealloc` may read any Python object, so it runs in the
+/// collector's user-code step.
+pub(crate) const INSTANCE_FINALIZER: (TypeId, pon_gc::CodeFinalizer) =
+	(TYPE_ID_CAPI_INSTANCE, pon_gc::CodeFinalizer {
+		needs:    capi_instance_needs_dealloc,
+		run:      finalize_capi_instance,
+		releases: true,
+	});
+
+unsafe fn capi_instance_needs_dealloc(_object: *mut u8) -> bool {
+	true
+}
+
 /// GC finalizer: bridges the foreign `tp_dealloc`. Runs on a fully valid
 /// object (deferred-free protocol); the block is reclaimed next cycle.
 ///

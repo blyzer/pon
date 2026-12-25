@@ -309,6 +309,10 @@ static C_FUNCTION_TYPE: LazyLock<usize> = LazyLock::new(|| {
 	Box::into_raw(Box::new(ty)) as usize
 });
 
+/// Collector user-code steps of the C-API object layouts.
+pub(crate) const CODE_FINALIZERS: [(pon_gc::TypeId, pon_gc::CodeFinalizer); 2] =
+	[typeobj::INSTANCE_FINALIZER, runtime_::CAPSULE_FINALIZER];
+
 static CAPI_PINS: LazyLock<Mutex<HashMap<usize, usize>>> =
 	LazyLock::new(|| Mutex::new(HashMap::new()));
 static EXTENSION_HANDLES: LazyLock<Mutex<Vec<usize>>> = LazyLock::new(|| Mutex::new(Vec::new()));

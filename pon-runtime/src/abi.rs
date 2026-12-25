@@ -27,7 +27,7 @@ pub mod seq;
 pub mod str_;
 pub(crate) mod surrogate;
 use std::{
-	cell::RefCell,
+	cell::{Cell, RefCell},
 	collections::HashMap,
 	ffi::c_void,
 	io::{self, Write},
@@ -2336,6 +2336,18 @@ fn register_gc_types(heap: &Heap) {
 		trace:    crate::types::weakref::trace_weakref,
 		finalize: Some(crate::types::weakref::finalize_weakref),
 	});
+	for type_id in [
+		type_::TYPE_ID_HEAP_INSTANCE,
+		type_::TYPE_ID_PAYLOAD_SUBCLASS_INSTANCE,
+		map::TYPE_ID_DICT_SUBCLASS_INSTANCE,
+		seq::TYPE_ID_LIST_SUBCLASS_INSTANCE,
+		seq::TYPE_ID_TUPLE_SUBCLASS_INSTANCE,
+	] {
+		heap.register_code_finalizer(type_id, crate::types::weakref::DEL_FINALIZER);
+	}
+	for (type_id, finalizer) in crate::capi::CODE_FINALIZERS {
+		heap.register_code_finalizer(type_id, finalizer);
+	}
 	heap.register_type(TYPE_ID_FLOAT, GcTypeInfo {
 		size:     mem::size_of::<float::PyFloat>(),
 		trace:    trace_no_refs,
@@ -6982,9 +6994,37 @@ pub fn collect() -> Result<(), String> {
 }
 
 #[inline(never)]
+thread_local! {
+	/// Set while this thread is inside [`collect_impl`], which holds
+	/// [`COLLECT_MUTEX`] while finalizers run Python code.
+	static COLLECTING: Cell<bool> = const { Cell::new(false) };
+}
+
+struct CollectingGuard;
+
+impl CollectingGuard {
+	/// `None` when this thread is already collecting.
+	fn enter() -> Option<Self> {
+		// Built lazily: a guard dropped on the refusing path would clear the flag.
+		(!COLLECTING.replace(true)).then(|| Self)
+	}
+}
+
+impl Drop for CollectingGuard {
+	fn drop(&mut self) {
+		COLLECTING.set(false);
+	}
+}
+
 fn collect_impl() -> Result<(), String> {
+	// A `__del__` that collects, directly or by allocating, would wait for the
+	// lock its own thread holds. As in CPython, the inner request does nothing.
+	let Some(_collecting) = CollectingGuard::enter() else {
+		return Ok(());
+	};
 	let _collect_lock = lock_collect_mutex();
 	let _stop = GcStopGuard::request();
+	crate::types::weakref::snapshot_del_classes();
 	let mut slot = runtime_lock();
 	let Some(runtime) = slot.as_mut() else {
 		return Err("runtime is not initialized".to_owned());

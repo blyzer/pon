@@ -27,7 +27,7 @@ const TYPE_ID_SET_ITER: TypeId = TypeId(105);
 const TYPE_ID_FROZENSET: TypeId = TypeId(106);
 /// Heap-class instances embedding dict storage (`PyDictSubclassInstance`).
 /// 103 is retired (former `PyDictItem`); 107 avoids any resurrection clash.
-const TYPE_ID_DICT_SUBCLASS_INSTANCE: TypeId = TypeId(107);
+pub(crate) const TYPE_ID_DICT_SUBCLASS_INSTANCE: TypeId = TypeId(107);
 
 fn register_map_types(runtime: &super::Runtime) {
 	runtime.heap.register_type(TYPE_ID_DICT, GcTypeInfo {
