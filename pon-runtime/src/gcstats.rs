@@ -309,6 +309,7 @@ fn human(bytes: usize) -> String {
 const TYPE_NAMES: &[(u32, &str)] = &[
 	(1, "type"),
 	(2, "long"),
+	(113, "wide_long"),
 	(3, "unicode"),
 	(4, "function"),
 	(5, "none"),

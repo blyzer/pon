@@ -233,6 +233,8 @@ pub struct HelperRefs {
 	pub deopt_note:            FuncId,
 	/// `pon_safepoint_poll()`.
 	pub safepoint_poll:        FuncId,
+	/// `pon_loop_poll()`.
+	pub loop_poll:             FuncId,
 	/// `pon_gc_write_barrier(slot, value)`.
 	pub gc_write_barrier:      FuncId,
 	/// `pon_gc_write_barrier_range(slots, count)`.
@@ -1287,6 +1289,12 @@ pub fn declare_helpers<M: Module>(module: &mut M) -> ModuleResult<HelperRefs> {
 		safepoint_poll: declare_threading_helper(
 			module,
 			crate::FT_SAFEPOINT_POLL,
+			&[],
+			Some(ir::types::I32),
+		)?,
+		loop_poll: declare_threading_helper(
+			module,
+			crate::FT_LOOP_POLL,
 			&[],
 			Some(ir::types::I32),
 		)?,

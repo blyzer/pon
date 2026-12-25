@@ -24,6 +24,10 @@ pub const AOT_INTERN_NAME: &str = "pon_aot_intern_name";
 /// Generated-code safepoint helper.
 pub const FT_SAFEPOINT_POLL: &str = "pon_safepoint_poll";
 
+/// The poll at a loop back-edge: [`FT_SAFEPOINT_POLL`], plus an automatic
+/// garbage collection when one is due.
+pub const FT_LOOP_POLL: &str = "pon_loop_poll";
+
 /// Generated-code write-barrier helper.
 pub const FT_GC_WRITE_BARRIER: &str = "pon_gc_write_barrier";
 
@@ -226,6 +230,7 @@ mod tests {
 		}
 
 		builder.symbol(FT_SAFEPOINT_POLL, safepoint_poll as *const u8);
+		builder.symbol(FT_LOOP_POLL, safepoint_poll as *const u8);
 		builder.symbol(FT_GC_WRITE_BARRIER, write_barrier as *const u8);
 		builder.symbol(FT_GC_STOP_REQUESTED, stop_requested as *const u8);
 	}

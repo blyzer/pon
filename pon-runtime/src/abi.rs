@@ -566,6 +566,9 @@ pub(crate) fn namespace_identity_for_tests() -> usize {
 	namespace_identity()
 }
 const TYPE_ID_LONG: TypeId = TypeId(2);
+/// An `int` whose payload lives in the wide-integer table. Kept apart from
+/// [`TYPE_ID_LONG`] so that ordinary integers are freed without a finalizer.
+const TYPE_ID_WIDE_LONG: TypeId = TypeId(113);
 const TYPE_ID_UNICODE: TypeId = TypeId(3);
 const TYPE_ID_FUNCTION: TypeId = TypeId(4);
 const TYPE_ID_NONE: TypeId = TypeId(5);
@@ -2282,6 +2285,11 @@ fn register_gc_types(heap: &Heap) {
 		finalize: None,
 	});
 	heap.register_type(TYPE_ID_LONG, GcTypeInfo {
+		size:     mem::size_of::<PyLong>(),
+		trace:    trace_no_refs,
+		finalize: None,
+	});
+	heap.register_type(TYPE_ID_WIDE_LONG, GcTypeInfo {
 		size:     mem::size_of::<PyLong>(),
 		trace:    trace_no_refs,
 		finalize: Some(crate::types::int::finalize_bigint_shell),
@@ -4459,16 +4467,32 @@ unsafe extern "C" fn builtin_staticmethod_new(
 }
 
 fn alloc_long(runtime: &Runtime, value: i64) -> Result<*mut PyObject, String> {
+	Ok(alloc_long_as(runtime, value, TYPE_ID_LONG))
+}
+
+fn alloc_long_as(runtime: &Runtime, value: i64, type_id: TypeId) -> *mut PyObject {
 	let object = runtime
 		.heap
-		.alloc(mem::size_of::<PyLong>(), TYPE_ID_LONG)
+		.alloc(mem::size_of::<PyLong>(), type_id)
 		.cast::<PyLong>();
 	// SAFETY: `object` points to a freshly allocated zeroed block of the right
 	// size.
 	unsafe {
 		ptr::write(object, PyLong { ob_base: PyObjectHeader::new(runtime.long_type), value });
 	}
-	Ok(as_object_ptr(object))
+	as_object_ptr(object)
+}
+
+/// Allocates the object for an integer too wide for `PyLong::value`. The caller
+/// records its payload; `finalize_bigint_shell` drops it.
+pub(crate) fn boxed_wide_int_shell() -> *mut PyObject {
+	catch_object_helper(|| {
+		if let Err(message) = ensure_runtime_initialized() {
+			return return_null_with_error(message);
+		}
+		with_runtime(|runtime| alloc_long_as(runtime, 0, TYPE_ID_WIDE_LONG))
+			.unwrap_or_else(|| return_null_with_error("runtime is not initialized"))
+	})
 }
 
 fn boxed_const_int_uncaught(value: i64) -> *mut PyObject {
@@ -4962,7 +4986,7 @@ fn auto_collection_due(debt: usize, reachable_bytes: usize) -> bool {
 	debt >= AUTO_COLLECT_MIN_DEBT && debt >= reachable_bytes
 }
 
-/// `PON_GC_STRESS=N`: force a collection on every N-th call dispatch, whether
+/// `PON_GC_STRESS=N`: force a collection on every N-th call or loop iteration, whether
 /// or not the allocation-debt trigger fired. A value needed by running code
 /// but invisible to the collector (a missing root) is then freed within N
 /// calls and shows up as a wrong value or a crash, instead of waiting for
@@ -4985,14 +5009,15 @@ fn gc_stress_tick() -> bool {
 }
 
 /// Allocation-pressure automatic collection (CPython's GC-on-allocation
-/// analogue). Runs at the `pon_call` boundary: no runtime or thread-state
+/// analogue). Runs at the `pon_call` boundary and at loop back-edges
+/// ([`crate::sync::pon_loop_poll`]): no runtime or thread-state
 /// locks are held there; in-flight call operands are rooted via
 /// [`ACTIVE_CALL_OPERANDS`] at every level; helper-held buffers register
 /// through [`scoped_roots`]; blocks younger than one collection epoch are
 /// never reclaimed (see pon-gc's age gate). Policy: collect when the debt
 /// since the last collection reaches max(64 MiB, reachable bytes) — the classic
 /// doubling bound.
-fn maybe_auto_collect() {
+pub(crate) fn maybe_auto_collect() {
 	let mut heap = AUTO_COLLECT_HEAP.load(Ordering::Acquire);
 	if heap.is_null() {
 		let Some(resolved) = with_runtime(|runtime| (&runtime.heap) as *const Heap as *mut Heap)

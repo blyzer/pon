@@ -153,7 +153,7 @@ pub fn from_bigint(value: BigInt) -> *mut PyObject {
 		return unsafe { abi::pon_const_int(inline) };
 	}
 	// A GC-heap shell: `finalize_bigint_shell` drops the payload with it.
-	let object = crate::abi::boxed_const_int(0);
+	let object = crate::abi::boxed_wide_int_shell();
 	if object.is_null() {
 		return object;
 	}
