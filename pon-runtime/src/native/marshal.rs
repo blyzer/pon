@@ -1810,6 +1810,8 @@ fn marshal_function_attr(
 
 #[cfg(test)]
 mod tests {
+	use proptest::{num::f64::ANY, prelude::*};
+
 	use super::*;
 
 	#[test]
@@ -1876,6 +1878,62 @@ mod tests {
 		let data = b"[\x80\x96\x98\x00".repeat(MAX_DEPTH - 1);
 		let mut decoder = Decoder::from_bytes(&data, true);
 		assert!(matches!(decoder.value(0), Err(DecodeError::Eof)));
+	}
+
+	fn any_value() -> impl Strategy<Value = MarshalValue> {
+		let leaf = prop_oneof![
+			Just(MarshalValue::None),
+			Just(MarshalValue::StopIteration),
+			any::<bool>().prop_map(MarshalValue::Bool),
+			proptest::collection::vec(any::<u8>(), 0..24)
+				.prop_map(|bytes| MarshalValue::Int(BigInt::from_signed_bytes_le(&bytes))),
+			ANY.prop_map(MarshalValue::Float),
+			(ANY, ANY).prop_map(|(real, imag)| MarshalValue::Complex(real, imag)),
+			proptest::collection::vec(any::<u8>(), 0..300).prop_map(MarshalValue::Bytes),
+			any::<String>().prop_map(MarshalValue::Str),
+			// Tuples of 256 and more items have another form.
+			(250usize..260).prop_map(|len| MarshalValue::Tuple(vec![MarshalValue::None; len])),
+		];
+		leaf.prop_recursive(4, 40, 6, |value| {
+			let items = proptest::collection::vec(value.clone(), 0..6);
+			prop_oneof![
+				items.clone().prop_map(MarshalValue::Tuple),
+				items.prop_map(MarshalValue::List),
+				proptest::collection::vec((value.clone(), value.clone()), 0..4)
+					.prop_map(MarshalValue::Dict),
+				[value.clone(), value.clone(), value]
+					.prop_map(|bounds| MarshalValue::Slice(Box::new(bounds))),
+			]
+		})
+	}
+
+	proptest! {
+		#[test]
+		fn any_data_value_round_trips(value in any_value()) {
+			let encoded = encode(&value, 5).expect("encode");
+			let mut decoder = Decoder::from_bytes(&encoded, true);
+			let decoded = decoder.value(0).expect("decode");
+			prop_assert_eq!(decoder.offset, encoded.len());
+			prop_assert_eq!(encode(&decoded, 5).expect("encode again"), encoded);
+			// NaN differs from itself, but not in its debug format.
+			prop_assert_eq!(format!("{decoded:?}"), format!("{value:?}"));
+		}
+
+		/// Damaged data gives a value or an error, never a crash.
+		#[test]
+		fn damaged_data_is_handled(
+			value in any_value(),
+			changes in proptest::collection::vec((any::<usize>(), any::<u8>()), 0..6),
+			cut in any::<usize>(),
+		) {
+			let mut data = encode(&value, 5).expect("encode");
+			for (at, byte) in changes {
+				let len = data.len();
+				data[at % len] = byte;
+			}
+			data.truncate(1 + cut % (2 * data.len()));
+			let _ = Decoder::from_bytes(&data, true).value(0);
+		}
 	}
 
 	#[test]

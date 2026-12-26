@@ -1564,7 +1564,7 @@ unsafe extern "C" fn capi_slice_adjust_indices(
 		}
 		if step < 0 {
 			if stop_value < start_value {
-				(start_value - stop_value - 1) / (-step) + 1
+				((start_value - stop_value - 1) as usize / step.unsigned_abs()) as isize + 1
 			} else {
 				0
 			}
