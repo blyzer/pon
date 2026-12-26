@@ -1022,6 +1022,7 @@ fn writerow(writer: &mut CsvWriter, row: *mut PyObject) -> *mut PyObject {
 	};
 	let record = match render_record(&writer.dialect, &fields) {
 		Ok(record) => record,
+		Err(_) if abi::exc::pending_exception_object().is_some() => return ptr::null_mut(),
 		Err(message) => return raise_csv_error(&message),
 	};
 	let text = alloc_str_object(&record);
@@ -1179,6 +1180,7 @@ unsafe extern "C" fn reader_next_slot(object: *mut PyObject) -> *mut PyObject {
 			alloc_list(objects)
 		},
 		Ok(None) => unsafe { abi::pon_raise_stop_iteration(ptr::null_mut()) },
+		Err(_) if abi::exc::pending_exception_object().is_some() => ptr::null_mut(),
 		Err(message) => raise_csv_error(&message),
 	}
 }

@@ -220,7 +220,7 @@ pub(crate) unsafe fn format_template(
 ) -> Result<String, String> {
 	let mut state =
 		TemplateFormatState { args, mapping, auto_index: 0, numbering: NumberingMode::None };
-	unsafe { render_template(template, &mut state) }
+	unsafe { render_template(template, &mut state, MAX_TEMPLATE_DEPTH) }
 }
 
 /// Builds a Python 3.14 template-string object from raw codegen parts.
@@ -806,10 +806,19 @@ struct TemplateFormatState<'a> {
 	numbering:  NumberingMode,
 }
 
+/// Levels of `{...}` in a template, the format specs of its fields included.
+const MAX_TEMPLATE_DEPTH: usize = 2;
+
 unsafe fn render_template(
 	template: &str,
 	state: &mut TemplateFormatState<'_>,
+	depth: usize,
 ) -> Result<String, String> {
+	if depth == 0 {
+		let message = "Max string recursion exceeded";
+		super::exc::raise_kind_error_text(crate::types::exc::ExceptionKind::ValueError, message);
+		return Err(message.to_owned());
+	}
 	let mut out = String::new();
 	let mut index = 0usize;
 	while index < template.len() {
@@ -822,7 +831,7 @@ unsafe fn render_template(
 			index += 2;
 		} else if rest.starts_with('{') {
 			let (field, next) = find_replacement_field(template, index + 1)?;
-			out.push_str(&unsafe { render_field(field, state)? });
+			out.push_str(&unsafe { render_field(field, state, depth)? });
 			index = next;
 		} else if rest.starts_with('}') {
 			return Err("Single '}' encountered in format string".to_owned());
@@ -857,13 +866,18 @@ fn find_replacement_field(template: &str, mut index: usize) -> Result<(&str, usi
 	Err("expected '}' before end of string".to_owned())
 }
 
-unsafe fn render_field(field: &str, state: &mut TemplateFormatState<'_>) -> Result<String, String> {
+unsafe fn render_field(
+	field: &str,
+	state: &mut TemplateFormatState<'_>,
+	depth: usize,
+) -> Result<String, String> {
 	let (field_name, conversion, format_spec) = split_field(field)?;
 	let value = unsafe { resolve_field(field_name, state)? };
-	let spec = if let Some(spec) = format_spec {
-		unsafe { render_template(spec, state)? }
-	} else {
-		String::new()
+	let spec = match format_spec {
+		// Only a spec with replacement fields counts as another level.
+		Some(spec) if spec.contains('{') => unsafe { render_template(spec, state, depth - 1)? },
+		Some(spec) => spec.to_owned(),
+		None => String::new(),
 	};
 	format_value_with_spec_text(value, conversion.unwrap_or(0), &spec, format_spec.is_some())
 }
@@ -1378,6 +1392,10 @@ fn percent_args_is_mapping(args: *mut PyObject) -> bool {
 }
 
 fn raise_percent_type_error(message: &str) -> *mut PyObject {
+	// An operand's `__str__`/`__repr__` may already have raised.
+	if super::exc::pending_exception_object().is_some() {
+		return core::ptr::null_mut();
+	}
 	unsafe { super::exc::pon_raise_type_error(message.as_ptr(), message.len()) }
 }
 

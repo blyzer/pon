@@ -364,13 +364,21 @@ unsafe extern "C" fn view_repr(object: *mut PyObject) -> *mut PyObject {
 	let Some(view) = (unsafe { as_view(object) }) else {
 		return fail("instance __dict__ receiver is invalid");
 	};
+	// Views are created per access, so the storage identifies a cycle.
+	let storage = unsafe { (*view.instance).dict };
+	let Some(_guard) = crate::native::builtins_mod::ReprGuard::enter(storage.cast()) else {
+		return alloc_str("{...}");
+	};
 	let mut out = String::from("{");
 	for (index, (key, value)) in unsafe { entries_snapshot(view) }.into_iter().enumerate() {
 		if index > 0 {
 			out.push_str(", ");
 		}
 		out.push_str(&format!("'{}': ", key_spelling(key)));
-		out.push_str(&crate::native::builtins_mod::repr_text(value));
+		match crate::native::builtins_mod::try_repr_text(value) {
+			Ok(text) => out.push_str(&text),
+			Err(()) => return ptr::null_mut(),
+		}
 	}
 	out.push('}');
 	alloc_str(&out)

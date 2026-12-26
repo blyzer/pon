@@ -75,6 +75,9 @@ fn ensure_runtime_for_map() -> Result<(), String> {
 
 fn null_error(message: impl Into<String>) -> *mut PyObject {
 	let message = message.into();
+	if super::exc::pending_exception_object().is_some() {
+		return ptr::null_mut();
+	}
 	// Hash failures and iterable coercion failures must surface as catchable
 	// TypeError objects, not opaque diagnostics.
 	if message.starts_with("unhashable type")
@@ -1283,6 +1286,10 @@ pub unsafe extern "C" fn pon_dict_view_repr(view: *mut PyObject) -> *mut PyObjec
 			Ok(entries) => entries,
 			Err(message) => return null_error(message),
 		};
+		// CPython marks the view itself, so a cycle needs a stored view.
+		let Some(_guard) = crate::native::builtins_mod::ReprGuard::enter(view) else {
+			return unsafe { super::pon_const_str("...".as_ptr(), 3) };
+		};
 		let mut out = String::new();
 		out.push_str(dict_view_type_name(view_ref.kind));
 		out.push_str("([");
@@ -1445,10 +1452,12 @@ fn dict_view_set_op(
 				Ok(entries) => entries,
 				Err(message) => return null_error(message),
 			};
+			let left_guard = super::scoped_roots(&left as *const _);
 			let right = match set_argument_entries(other) {
 				Ok(entries) => entries,
 				Err(message) => return null_error(message),
 			};
+			drop(left_guard);
 			(left, right)
 		};
 		let left_entries = match unsafe { frozenset::unique_entries(&left_values) } {
@@ -1625,15 +1634,10 @@ pub unsafe extern "C" fn pon_dict_view_richcompare(
 }
 
 fn dict_view_is_disjoint(view: *mut PyObject, other: *mut PyObject) -> Result<bool, String> {
-	let left_entries = dict_view_set_entries(view)?;
-	let left_entries = unsafe { frozenset::unique_entries(&left_entries)? };
-	let right_entries = set_argument_entries(other)?;
-	for item in right_entries {
-		if unsafe { set_::find_element_index(&left_entries, item)? }.is_some() {
-			return Ok(false);
-		}
-	}
-	Ok(true)
+	let view_entries = dict_view_set_entries(view)?;
+	let _guard = super::scoped_roots(&view_entries as *const _);
+	let left_entries = unsafe { frozenset::unique_entries(&view_entries)? };
+	Ok(!argument_has_member(&left_entries, other, true)?)
 }
 
 unsafe extern "C" fn dict_view_isdisjoint_method_trampoline(
@@ -1695,8 +1699,8 @@ pub unsafe extern "C" fn pon_set_update(
 	if iter.is_null() {
 		// Mirror `sequence_to_vec`: iterables without `tp_iter` (indexed
 		// sequences such as str) fall back to materialized indexing.
-		if crate::thread_state::pon_err_occurred() {
-			crate::thread_state::pon_err_clear();
+		if !super::exc::clear_type_error() {
+			return ptr::null_mut();
 		}
 		let values = match super::seq::sequence_to_vec(iterable) {
 			Ok(values) => values,
@@ -1714,12 +1718,11 @@ pub unsafe extern "C" fn pon_set_update(
 	loop {
 		let item = unsafe { super::iter::pon_iter_next(iter, ptr::null_mut()) };
 		if item.is_null() {
-			// Exhaustion convention shared with `sequence_to_vec`: a NULL from
-			// `pon_iter_next` ends iteration and clears any pending marker.
-			if crate::thread_state::pon_err_occurred() {
-				crate::thread_state::pon_err_clear();
-			}
-			return set;
+			return if super::exc::iteration_finished() {
+				set
+			} else {
+				ptr::null_mut()
+			};
 		}
 		// Delegates per-element semantics (untag, critical section, error
 		// path) to the existing SetAdd helper.
@@ -1776,7 +1779,9 @@ pub unsafe extern "C" fn pon_contains(container: *mut PyObject, item: *mut PyObj
 			// (including the legacy `__getitem__` sequence protocol).
 			let iter = unsafe { super::iter::pon_get_iter(container, ptr::null_mut()) };
 			if iter.is_null() {
-				crate::thread_state::pon_err_clear();
+				if !super::exc::clear_type_error() {
+					return -1;
+				}
 				let message = format!("argument of type '{}' is not a container or iterable", unsafe {
 					(*container_type).name()
 				});
@@ -2037,54 +2042,116 @@ pub unsafe extern "C" fn pon_set_symmetric_difference(
 	})
 }
 
-fn set_iterable_type_error(object: *mut PyObject) -> String {
-	let type_name = unsafe { dict::type_name(object) }.unwrap_or("object");
-	format!("'{type_name}' object is not iterable")
+/// Passes the elements of a set-method argument to `visit` until it returns
+/// `true`: set flavors from a snapshot, any other iterable as it advances
+/// (CPython coerces arbitrary iterables, `str` included, and reads no further
+/// than the answer needs). The second argument tells whether the element comes
+/// from an iterable and may be unhashable.
+fn visit_set_argument(
+	object: *mut PyObject,
+	visit: &mut dyn FnMut(*mut PyObject, bool) -> Result<bool, String>,
+) -> Result<(), String> {
+	let snapshot = unsafe { set_::entries_snapshot(object) };
+	let from_iterable = snapshot.is_err();
+	let entries = match snapshot {
+		Ok(entries) => entries,
+		Err(_) => {
+			let iter = unsafe { super::iter::pon_get_iter(object, ptr::null_mut()) };
+			if !iter.is_null() {
+				loop {
+					let item = unsafe { super::iter::pon_iter_next(iter, ptr::null_mut()) };
+					if item.is_null() {
+						return if super::exc::iteration_finished() {
+							Ok(())
+						} else {
+							Err("iteration raised an exception".to_owned())
+						};
+					}
+					if visit(item, true)? {
+						return Ok(());
+					}
+				}
+			}
+			// Mirror `pon_set_update`: iterables without `tp_iter` (indexed
+			// sequences such as str) fall back to materialized indexing.
+			if !super::exc::clear_type_error() {
+				return Err("iteration raised an exception".to_owned());
+			}
+			super::seq::sequence_to_vec(object)?
+		},
+	};
+	let _guard = super::scoped_roots(&entries as *const _);
+	for &item in &entries {
+		if visit(item, from_iterable)? {
+			break;
+		}
+	}
+	Ok(())
 }
 
-/// Materializes a set-method argument's elements: set flavors snapshot
-/// directly, any other iterable advances like `pon_set_update` (CPython
-/// `issubset`/`issuperset` coerce arbitrary iterables, `str` included).
-///
-/// GC note: the accumulated `Vec` is registered while arbitrary iterator
-/// `next` calls can re-enter pon, so entries already drained from an
-/// adversarial iterable remain roots.
+/// Collects every element of a set-method argument. The accumulated `Vec` is
+/// registered as a root, because advancing an iterator can re-enter pon.
 fn set_argument_entries(object: *mut PyObject) -> Result<Vec<*mut PyObject>, String> {
-	if let Ok(entries) = unsafe { set_::entries_snapshot(object) } {
-		return Ok(entries);
-	}
-	let iter = unsafe { super::iter::pon_get_iter(object, ptr::null_mut()) };
-	if iter.is_null() {
-		// Mirror `pon_set_update`: iterables without `tp_iter` (indexed
-		// sequences such as str) fall back to materialized indexing.
-		if crate::thread_state::pon_err_occurred() {
-			crate::thread_state::pon_err_clear();
-		}
-		return super::seq::sequence_to_vec(object).map_err(|message| {
-			if message
-				== format!("object of type {} is not a sequence", unsafe {
-					dict::type_name(object).unwrap_or("object")
-				}) {
-				set_iterable_type_error(object)
-			} else {
-				message
-			}
-		});
-	}
 	let mut entries = Vec::new();
 	let guard = super::scoped_roots(&entries as *const _);
-	loop {
-		let item = unsafe { super::iter::pon_iter_next(iter, ptr::null_mut()) };
-		if item.is_null() {
-			// Exhaustion convention shared with `pon_set_update`.
-			if crate::thread_state::pon_err_occurred() {
-				crate::thread_state::pon_err_clear();
-			}
-			drop(guard);
-			return Ok(entries);
-		}
-		entries.push(item);
+	// SAFETY: Only the closure touches the vector while it runs; the root
+	// registration reads it through its address.
+	let target = &raw mut entries;
+	visit_set_argument(object, &mut |item, _| {
+		unsafe { (*target).push(item) };
+		Ok(false)
+	})?;
+	drop(guard);
+	Ok(entries)
+}
+
+/// Position in `entries` of an element read from a set-method argument.
+fn argument_position(
+	entries: &[*mut PyObject],
+	item: *mut PyObject,
+	from_iterable: bool,
+) -> Result<Option<usize>, String> {
+	if from_iterable {
+		unsafe { set_::hash_set_element(item)? };
 	}
+	unsafe { set_::find_element_index(entries, item) }
+}
+
+/// Marks which of the distinct `entries` occur in a set-method argument.
+fn members_in_argument(
+	entries: &[*mut PyObject],
+	object: *mut PyObject,
+) -> Result<Vec<bool>, String> {
+	// The argument may run code that drops the receiver's elements.
+	let _guard = super::scoped_roots(&entries as *const _);
+	let mut found = vec![false; entries.len()];
+	let mut missing = entries.len();
+	visit_set_argument(object, &mut |item, from_iterable| {
+		let Some(index) = argument_position(entries, item, from_iterable)? else {
+			return Ok(false);
+		};
+		if !std::mem::replace(&mut found[index], true) {
+			missing -= 1;
+		}
+		Ok(missing == 0)
+	})?;
+	Ok(found)
+}
+
+/// Whether some element of a set-method argument is (`present`) or is not
+/// among `entries`.
+fn argument_has_member(
+	entries: &[*mut PyObject],
+	object: *mut PyObject,
+	present: bool,
+) -> Result<bool, String> {
+	let _guard = super::scoped_roots(&entries as *const _);
+	let mut decided = false;
+	visit_set_argument(object, &mut |item, from_iterable| {
+		decided = argument_position(entries, item, from_iterable)?.is_some() == present;
+		Ok(decided)
+	})?;
+	Ok(decided)
 }
 
 fn set_is_subset(left: *mut PyObject, right: *mut PyObject) -> *mut PyObject {
@@ -2092,8 +2159,9 @@ fn set_is_subset(left: *mut PyObject, right: *mut PyObject) -> *mut PyObject {
 	// argument): every receiver element must appear in the argument.
 	let result = unsafe {
 		set_::entries_snapshot(left).and_then(|left_entries| {
-			let right_entries = set_argument_entries(right)?;
-			set_::entries_subset(&left_entries, &right_entries)
+			Ok(members_in_argument(&left_entries, right)?
+				.into_iter()
+				.all(|found| found))
 		})
 	};
 	match result {
@@ -2107,10 +2175,8 @@ fn set_is_subset(left: *mut PyObject, right: *mut PyObject) -> *mut PyObject {
 /// `_HEX_DIGITS.issuperset(hextet_str)` during `_IPv6Constants` module exec.
 fn set_is_superset(left: *mut PyObject, right: *mut PyObject) -> *mut PyObject {
 	let result = unsafe {
-		set_::entries_snapshot(left).and_then(|left_entries| {
-			let right_entries = set_argument_entries(right)?;
-			set_::entries_subset(&right_entries, &left_entries)
-		})
+		set_::entries_snapshot(left)
+			.and_then(|left_entries| Ok(!argument_has_member(&left_entries, right, false)?))
 	};
 	match result {
 		Ok(value) => unsafe { super::number::pon_const_bool(c_int::from(value)) },
@@ -2120,15 +2186,8 @@ fn set_is_superset(left: *mut PyObject, right: *mut PyObject) -> *mut PyObject {
 
 fn set_is_disjoint(left: *mut PyObject, right: *mut PyObject) -> *mut PyObject {
 	let result = unsafe {
-		set_::entries_snapshot(left).and_then(|left_entries| {
-			let right_entries = set_argument_entries(right)?;
-			for item in &right_entries {
-				if set_::find_element_index(&left_entries, *item)?.is_some() {
-					return Ok(false);
-				}
-			}
-			Ok(true)
-		})
+		set_::entries_snapshot(left)
+			.and_then(|left_entries| Ok(!argument_has_member(&left_entries, right, true)?))
 	};
 	match result {
 		Ok(value) => unsafe { super::number::pon_const_bool(c_int::from(value)) },
@@ -2200,7 +2259,13 @@ fn fold_set_op_entries(
 ) -> Result<Vec<*mut PyObject>, String> {
 	let left_values = unsafe { set_::entries_snapshot(receiver) }?;
 	let mut entries = unsafe { frozenset::unique_entries(&left_values) }?;
+	let _guard = super::scoped_roots(&entries as *const _);
 	for other in others {
+		if matches!(op, DictViewSetOp::Intersection) {
+			let mut found = members_in_argument(&entries, *other)?.into_iter();
+			entries.retain(|_| found.next() == Some(true));
+			continue;
+		}
 		let right_values = set_argument_entries(*other)?;
 		let right_entries = unsafe { frozenset::unique_entries(&right_values) }?;
 		entries = set_op_entries(&entries, &right_entries, op)?;
@@ -2306,29 +2371,10 @@ unsafe extern "C" fn set_difference_update_method_trampoline(
 			"set.difference_update() expected at least 1 argument".to_owned(),
 		);
 	}
-	let mut entries = match unsafe { set_::entries_snapshot(args[0]) } {
+	let entries = match fold_set_op_entries(args[0], &args[1..], DictViewSetOp::Difference) {
 		Ok(entries) => entries,
 		Err(message) => return null_error(message),
 	};
-	for iterable in &args[1..] {
-		let values = match set_argument_entries(*iterable) {
-			Ok(values) => values,
-			Err(message) => return null_error(message),
-		};
-		let right_entries = match unsafe { frozenset::unique_entries(&values) } {
-			Ok(entries) => entries,
-			Err(message) => return null_error(message),
-		};
-		let mut kept = Vec::with_capacity(entries.len());
-		for item in entries {
-			match unsafe { set_::find_element_index(&right_entries, item) } {
-				Ok(Some(_)) => {},
-				Ok(None) => kept.push(item),
-				Err(message) => return null_error(message),
-			}
-		}
-		entries = kept;
-	}
 	let _guard = crate::sync::begin_critical_section(args[0]);
 	let set = match unsafe { set_::set_mut(args[0]) } {
 		Ok(set) => set,
@@ -2357,6 +2403,7 @@ unsafe extern "C" fn set_symmetric_difference_method_trampoline(
 		Ok(entries) => entries,
 		Err(message) => return null_error(message),
 	};
+	let _left_guard = super::scoped_roots(&left_entries as *const _);
 	let right_values = match set_argument_entries(args[1]) {
 		Ok(entries) => entries,
 		Err(message) => return null_error(message),
@@ -2389,6 +2436,7 @@ unsafe extern "C" fn set_symmetric_difference_update_method_trampoline(
 		Ok(entries) => entries,
 		Err(message) => return null_error(message),
 	};
+	let _left_guard = super::scoped_roots(&left_entries as *const _);
 	let right_values = match set_argument_entries(args[1]) {
 		Ok(entries) => entries,
 		Err(message) => return null_error(message),

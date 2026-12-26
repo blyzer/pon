@@ -103,12 +103,14 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Build Pon and run the native sysconf and pathconf regression
+      # Selectors and the bounds of a thread's stack are platform-specific.
+      - name: Build Pon and run the native sysconf, pathconf and stack-limit regressions
         shell: bash
         run: |
           cargo test --locked -p pon --test run_cli \
-            run_sysconf_accepts_native_names_and_checked_integers -- --exact | tee selector-test.log
-          grep -F 'test result: ok. 1 passed' selector-test.log
+            run_sysconf_accepts_native_names_and_checked_integers -- --exact \
+            deep_native_recursion_raises_recursion_error | tee selector-test.log
+          grep -F 'test result: ok. 2 passed' selector-test.log
 
   unix-selector-tables:
     runs-on: ubuntu-24.04

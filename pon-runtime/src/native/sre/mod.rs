@@ -26,7 +26,7 @@ use crate::{
 	gcroot::HeldRoots,
 	intern::intern,
 	object::{PyMappingMethods, PyObject, PyObjectHeader, PyType},
-	thread_state::{pon_err_clear, pon_err_occurred, pon_err_set},
+	thread_state::pon_err_set,
 	types::{bool_, bytes_, type_::unicode_text},
 };
 
@@ -356,8 +356,8 @@ fn collect_iterable(object: *mut PyObject) -> Result<Vec<*mut PyObject>, String>
 		// SAFETY: `iter` is the live iterator obtained above.
 		let value = unsafe { pon_iter_next(iter, ptr::null_mut()) };
 		if value.is_null() {
-			if pon_err_occurred() {
-				pon_err_clear();
+			if !crate::abi::exc::iteration_finished() {
+				return Err("iteration raised an exception".to_owned());
 			}
 			break;
 		}
@@ -1508,7 +1508,7 @@ mod tests {
 
 	fn init_runtime() {
 		assert_eq!(unsafe { abi::pon_runtime_init() }, 0);
-		pon_err_clear();
+		crate::thread_state::pon_err_clear();
 	}
 
 	fn compiled_a_plus() -> vm::Pattern {

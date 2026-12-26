@@ -279,6 +279,8 @@ pub unsafe fn weakref_container_hash(object: *mut PyObject) -> Result<isize, Str
 	if weakref.referent.is_null() {
 		return Err("weak object has gone away".to_owned());
 	}
+	// A weak reference may refer to another one.
+	crate::stack_guard::check_native_stack("")?;
 	let hash = unsafe { crate::types::dict::hash_object(weakref.referent)? };
 	weakref.hash = hash;
 	weakref.hash_valid = true;
@@ -319,8 +321,9 @@ unsafe extern "C" fn weakref_richcmp(
 		let left_ref = unsafe { &*left.cast::<PyWeakRef>() };
 		let right_ref = unsafe { &*right.cast::<PyWeakRef>() };
 		equal = if !left_ref.referent.is_null() && !right_ref.referent.is_null() {
-			unsafe {
-				crate::types::dict::object_equal(left_ref.referent, right_ref.referent).unwrap_or(false)
+			match unsafe { crate::types::dict::object_equal(left_ref.referent, right_ref.referent) } {
+				Ok(equal) => equal,
+				Err(message) => return crate::abi::return_null_with_error(message),
 			}
 		} else {
 			left == right

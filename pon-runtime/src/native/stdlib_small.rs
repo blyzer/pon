@@ -128,12 +128,20 @@ fn truth_arg(object: *mut PyObject, what: &str) -> Result<bool, *mut PyObject> {
 	}
 }
 
+/// Reports a failed [`import_module_attr`]; the import's own exception wins.
+fn import_failure(message: String) -> *mut PyObject {
+	if abi::exc::pending_exception_object().is_some() {
+		return ptr::null_mut();
+	}
+	abi::return_null_with_error(message)
+}
+
 fn import_module_attr(module: &str, attr: &str) -> Result<*mut PyObject, String> {
 	let module_name = intern(module);
 	let imported = unsafe { crate::import::pon_import_name(module_name, ptr::null(), 0, 0) };
 	if imported.is_null() {
+		// The exception stays pending; see `import_failure`.
 		let detail = pon_err_message().unwrap_or_else(|| "unknown import error".to_owned());
-		pon_err_clear();
 		return Err(format!("failed to import {module}: {detail}"));
 	}
 	crate::import::module_attr(module_name, intern(attr))
@@ -447,7 +455,7 @@ unsafe extern "C" fn functools_getattr(argv: *mut *mut PyObject, argc: usize) ->
 	}
 	let value = match import_module_attr("functools", &name) {
 		Ok(value) => value,
-		Err(message) => return abi::return_null_with_error(message),
+		Err(message) => return import_failure(message),
 	};
 	let _ = crate::import::store_module_attr(intern("_functools"), intern(&name), value);
 	value
@@ -482,7 +490,9 @@ pub(super) fn make_datetime_module() -> Result<*mut PyObject, String> {
 	let module = unsafe { crate::import::pon_import_name(pydatetime_name, ptr::null(), 0, 0) };
 	if module.is_null() {
 		let detail = pon_err_message().unwrap_or_else(|| "unknown import error".to_owned());
-		pon_err_clear();
+		if !abi::exc::pending_exception_is("RecursionError") {
+			pon_err_clear();
+		}
 		return Err(format!("failed to import _pydatetime fallback: {detail}"));
 	}
 
@@ -792,7 +802,7 @@ unsafe extern "C" fn json_make_scanner(argv: *mut *mut PyObject, argc: usize) ->
 	}
 	let py_make_scanner = match import_module_attr("json.scanner", "py_make_scanner") {
 		Ok(function) => function,
-		Err(message) => return abi::return_null_with_error(message),
+		Err(message) => return import_failure(message),
 	};
 	let mut call_args = [crate::tag::untag_arg(args[0])];
 	unsafe { pon_call(py_make_scanner, call_args.as_mut_ptr(), call_args.len()) }
@@ -812,7 +822,7 @@ unsafe extern "C" fn json_make_encoder(argv: *mut *mut PyObject, argc: usize) ->
 	};
 	let make_iterencode = match import_module_attr("json.encoder", "_make_iterencode") {
 		Ok(function) => function,
-		Err(message) => return abi::return_null_with_error(message),
+		Err(message) => return import_failure(message),
 	};
 	let floatstr = alloc_json_floatstr(allow_nan);
 	if floatstr.is_null() {

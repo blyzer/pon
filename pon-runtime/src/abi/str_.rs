@@ -4418,8 +4418,8 @@ fn bytearray_resize_method(receiver: *mut PyObject, args: &[*mut PyObject]) -> *
 fn bytes_items_from_iterable(iterable: *mut PyObject) -> Option<Vec<u8>> {
 	let iter = unsafe { super::iter::pon_get_iter(iterable, ptr::null_mut()) };
 	if iter.is_null() {
-		if crate::thread_state::pon_err_occurred() {
-			crate::thread_state::pon_err_clear();
+		if !super::exc::clear_type_error() {
+			return None;
 		}
 		let type_name = unsafe { crate::types::dict::type_name(iterable) }.unwrap_or("object");
 		let message = format!("cannot convert '{type_name}' object to bytes");
@@ -4430,14 +4430,12 @@ fn bytes_items_from_iterable(iterable: *mut PyObject) -> Option<Vec<u8>> {
 	loop {
 		let item = unsafe { super::iter::pon_iter_next(iter, ptr::null_mut()) };
 		if item.is_null() {
-			// Exhaustion convention shared with `pon_set_update`: a NULL from
-			// `pon_iter_next` ends iteration and clears the pending marker.
-			if crate::thread_state::pon_err_occurred() {
-				crate::thread_state::pon_err_clear();
-			}
-			return Some(out);
+			return super::exc::iteration_finished().then_some(out);
 		}
 		let Some(value) = byte_item_index(item) else {
+			if super::exc::pending_exception_object().is_some() {
+				return None;
+			}
 			let type_name = unsafe { crate::types::dict::type_name(item) }.unwrap_or("object");
 			let message = format!("'{type_name}' object cannot be interpreted as an integer");
 			unsafe { super::exc::pon_raise_type_error(message.as_ptr(), message.len()) };
@@ -4455,7 +4453,8 @@ fn bytes_items_from_iterable(iterable: *mut PyObject) -> Option<Vec<u8>> {
 /// Integer payload of one iterable byte item: bool/int payloads read
 /// directly, then the `__index__` protocol (nb_index slot, then the
 /// Python-level dunder) — CPython's `_PyBytes_FromIterator` accepts any
-/// index-carrying item, not just exact ints.
+/// index-carrying item, not just exact ints.  `None` with an exception pending
+/// means `__index__` raised.
 fn byte_item_index(item: *mut PyObject) -> Option<i64> {
 	if let Some(value) = object_to_i64(item) {
 		return Some(value);
@@ -4470,27 +4469,18 @@ fn byte_item_index(item: *mut PyObject) -> Option<i64> {
 		// SAFETY: Slot dispatch on the item's own type table.
 		let result = unsafe { slot(item) };
 		if result.is_null() {
-			if crate::thread_state::pon_err_occurred() {
-				crate::thread_state::pon_err_clear();
-			}
 			return None;
 		}
 		return object_to_i64(crate::tag::untag_arg(result));
 	}
-	// SAFETY: Generic attribute lookup tolerates any live object.
-	let index = unsafe { crate::abstract_op::get_attr(item, crate::intern::intern("__index__")) };
+	// SAFETY: Method lookup tolerates any live object.
+	let index = unsafe { crate::abstract_op::conversion_method(item, "__index__") }?;
 	if index.is_null() {
-		if crate::thread_state::pon_err_occurred() {
-			crate::thread_state::pon_err_clear();
-		}
 		return None;
 	}
 	// SAFETY: Bound method invoked with zero arguments.
 	let result = unsafe { super::pon_call(index, ptr::null_mut(), 0) };
 	if result.is_null() {
-		if crate::thread_state::pon_err_occurred() {
-			crate::thread_state::pon_err_clear();
-		}
 		return None;
 	}
 	object_to_i64(crate::tag::untag_arg(result))

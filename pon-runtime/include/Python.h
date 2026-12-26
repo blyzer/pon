@@ -895,9 +895,11 @@ typedef uint32_t digit;
 /* Release-mode CPython Py_SAFE_DOWNCAST: plain cast, no assertion. */
 #define Py_SAFE_DOWNCAST(VALUE, WIDE, NARROW) ((NARROW)(VALUE))
 
-/* Recursion depth is guarded by Pon's own call machinery; the C-level
- * bookkeeping is a no-op that always grants entry. */
-static inline int Py_EnterRecursiveCall(const char *where) { (void)where; return 0; }
+/* Fails with a RecursionError when the native stack is nearly used up. Nothing
+ * is counted, so leaving is a no-op. */
+static inline int Py_EnterRecursiveCall(const char *where) {
+    return PyPon_Capi()->err->enter_recursive_call(where);
+}
 static inline void Py_LeaveRecursiveCall(void) {}
 
 #define PyExceptionInstance_Class(x) ((PyObject *)Py_TYPE(x))

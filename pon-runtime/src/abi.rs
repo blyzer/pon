@@ -5018,6 +5018,11 @@ fn gc_stress_tick() -> bool {
 /// since the last collection reaches max(64 MiB, reachable bytes) — the classic
 /// doubling bound.
 pub(crate) fn maybe_auto_collect() {
+	// A collection needs far more stack than the call that triggers it; the debt
+	// stays due and is paid once the stack is shallower.
+	if crate::stack_guard::stack_too_low_for_collection() {
+		return;
+	}
 	let mut heap = AUTO_COLLECT_HEAP.load(Ordering::Acquire);
 	if heap.is_null() {
 		let Some(resolved) = with_runtime(|runtime| (&runtime.heap) as *const Heap as *mut Heap)
@@ -5082,6 +5087,11 @@ unsafe extern "C" fn pon_call_dispatch(
 ) -> *mut PyObject {
 	crate::untag_prelude!(callee);
 	catch_object_helper(|| {
+		// Every native recursion through a callable (`__repr__`, `__eq__`, key
+		// functions, callbacks) passes here.
+		if crate::stack_guard::native_stack_exhausted("") {
+			return ptr::null_mut();
+		}
 		let _operands = CallOperandsGuard::push(callee, argv, argc, caller_sp);
 		maybe_auto_collect();
 		if let Err(message) = ensure_runtime_initialized() {
@@ -5262,10 +5272,11 @@ unsafe fn call_bound_code_pointer(
 /// runaway Python recursion into the catchable CPython error instead of a
 /// fatal host stack overflow (meson's feature-implication walks were the
 /// first consumer; the `sys.setrecursionlimit` section comment names this
-/// hook).
+/// hook).  A limit raised beyond what the stack can hold ends at the stack
+/// check instead.
 pub(crate) fn guard_recursion_limit() -> Option<*mut PyObject> {
 	if current_function_stack_depth() < crate::native::sys::recursion_limit() {
-		return None;
+		return crate::stack_guard::native_stack_exhausted("").then_some(ptr::null_mut());
 	}
 	Some(exc::raise_kind_error_text(
 		crate::types::exc::ExceptionKind::RecursionError,
@@ -8077,6 +8088,12 @@ unsafe extern "C" fn data_type_dunder_format_native(
 		const MESSAGE: &str = "unsupported format specifier on surrogate string";
 		return unsafe { crate::abi::exc::pon_raise_value_error(MESSAGE.as_ptr(), MESSAGE.len()) };
 	}
+	if spec.is_empty() && unsafe { type_::is_payload_subclass_instance(receiver) } {
+		let mut args = [receiver];
+		return unsafe { crate::native::builtins_mod::builtin_str(args.as_mut_ptr(), 1) };
+	}
+	// An instance of a subclass would only lead back to this method.
+	let receiver = unsafe { type_::payload_subclass_value(receiver) }.unwrap_or(receiver);
 	match str_::format_object_with_spec(receiver, spec) {
 		Ok(text) => unsafe { pon_const_str(text.as_ptr(), text.len()) },
 		Err(message) => unsafe { exc::pon_raise_value_error(message.as_ptr(), message.len()) },

@@ -1031,11 +1031,21 @@ pub(crate) fn sequence_to_vec(object: *mut PyObject) -> Result<Vec<*mut PyObject
 		drop(guard);
 		return Ok(out);
 	}
-	if pon_err_occurred() {
-		pon_err_clear();
+	let not_iterable = super::exc::pending_exception_object();
+	if !super::exc::clear_type_error() {
+		return Err("iteration raised an exception".to_owned());
 	}
 
-	let len = sequence_len_raw(object)?;
+	let len = match sequence_len_raw(object) {
+		Ok(len) => len,
+		Err(message) => {
+			// Not a sequence either: the first error describes it best.
+			if let Some(error) = not_iterable.filter(|_| !pon_err_occurred()) {
+				super::exc::restore_exception(error);
+			}
+			return Err(message);
+		},
+	};
 	let mut out = Vec::new();
 	out.try_reserve_exact(len)
 		.map_err(|_| "sequence unpack allocation failed".to_owned())?;
@@ -1975,62 +1985,20 @@ unsafe extern "C" fn tuple_index_method(argv: *mut *mut PyObject, argc: usize) -
 	})
 }
 
-fn py_hash(object: *mut PyObject) -> Result<isize, String> {
-	if object.is_null() {
-		return Err("cannot hash NULL".to_owned());
-	}
-	if let Some(value) = unsafe { crate::types::int::to_bigint_including_bool(object) } {
-		return Ok(crate::types::int::hash_bigint(&value));
-	}
-	with_runtime(|runtime| unsafe {
-		if is_exact_type(object, runtime.unicode_type) {
-			let unicode = &*object.cast::<PyUnicode>();
-			let text = unicode
-				.as_str()
-				.ok_or_else(|| "unicode object contains invalid UTF-8".to_owned())?;
-			// CPython seed-0 value parity, shared with the dict/set paths
-			// (`crate::pyhash`): keeps tuple hashes containing str lanes
-			// bit-identical to CPython.
-			if unicode.has_surrogates {
-				return Ok(crate::pyhash::unicode_hash(text, unicode.canonical_bytes()) as isize);
-			}
-			return Ok(crate::pyhash::str_hash(text) as isize);
-		}
-		if is_exact_type(object, runtime.none_type) {
-			return Ok(0x9e3779b97f4a7c15_u64 as isize);
-		}
-		if has_tuple_storage(object) {
-			let hash = tuple_hash_impl(object)?;
-			return Ok(hash);
-		}
-		let ty = (*object).ob_type;
-		if !ty.is_null() {
-			if let Some(slot) = (*ty).tp_hash {
-				let hash = slot(object);
-				if hash == -1 && pon_err_occurred() {
-					return Err("hash slot failed".to_owned());
-				}
-				return Ok(hash);
-			}
-		}
-		Err(format!("unhashable type: '{}'", object_type_name(object)))
-	})
-	.unwrap_or_else(|| Err("runtime is not initialized".to_owned()))
-}
-
+/// `tuple.__hash__`, in the same domain as `hash()` and dictionary keys.
 fn tuple_hash_impl(object: *mut PyObject) -> Result<isize, String> {
 	let items = unsafe { tuple_storage_slice(object) }
 		.ok_or_else(|| format!("tuple hash expected tuple, got {}", object_type_name(object)))?;
-	let mut acc = 0x27d4eb2f165667c5_u64;
-	for item in items {
-		let lane = py_hash(*item)? as u64;
-		acc = acc.wrapping_add(lane.wrapping_mul(0xc2b2ae3d27d4eb4f));
-		acc = acc.rotate_left(31);
-		acc = acc.wrapping_mul(0x9e3779b185ebca87);
+	crate::types::dict::structural_tuple_hash(items)
+}
+
+/// Raises the TypeError for an unhashable item. An exception raised by the
+/// item's own `__hash__` stays as it is.
+fn raise_hash_error(message: &str) -> *mut PyObject {
+	if super::exc::pending_exception_object().is_some() {
+		return ptr::null_mut();
 	}
-	acc = acc.wrapping_add((items.len() as u64) ^ (0x27d4eb2f165667c5_u64 ^ 3527539));
-	let hash = acc as isize;
-	Ok(if hash == -1 { 1546275796 } else { hash })
+	super::exc::raise_kind_error_text(crate::types::exc::ExceptionKind::TypeError, message)
 }
 
 unsafe extern "C" fn list_len_slot(object: *mut PyObject) -> isize {
@@ -2646,7 +2614,7 @@ unsafe extern "C" fn tuple_dunder_hash(argv: *mut *mut PyObject, argc: usize) ->
 		};
 		match tuple_hash_impl(receiver) {
 			Ok(hash) => unsafe { super::pon_const_int(hash as i64) },
-			Err(message) => return_null_with_error(message),
+			Err(message) => raise_hash_error(&message),
 		}
 	})
 }
@@ -3272,7 +3240,10 @@ unsafe extern "C" fn list_ass_subscript_slot(
 unsafe extern "C" fn tuple_hash_slot(object: *mut PyObject) -> isize {
 	match tuple_hash_impl(object) {
 		Ok(hash) => hash,
-		Err(message) => return_minus_one_with_error(message) as isize,
+		Err(message) => {
+			raise_hash_error(&message);
+			-1
+		},
 	}
 }
 

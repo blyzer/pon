@@ -224,6 +224,7 @@ unsafe extern "C" fn object_dunder_hash_native(
 		}
 		match unsafe { crate::types::dict::hash_object(receiver) } {
 			Ok(hash) => return unsafe { abi::pon_const_int(hash as i64) },
+			Err(_) if abi::exc::pending_exception_object().is_some() => return ptr::null_mut(),
 			Err(message) => message,
 		}
 	};
@@ -1684,9 +1685,13 @@ pub unsafe fn isinstance(obj: *mut PyObject, cls: *mut PyObject) -> c_int {
 		return 1;
 	}
 	if typealias::is_union_type(cls) {
+		if crate::stack_guard::native_stack_exhausted(" in __instancecheck__") {
+			return -1;
+		}
 		for arg in typealias::union_args(cls) {
-			if unsafe { isinstance(obj, *arg) } > 0 {
-				return 1;
+			let result = unsafe { isinstance(obj, *arg) };
+			if result != 0 {
+				return result;
 			}
 		}
 		return 0;

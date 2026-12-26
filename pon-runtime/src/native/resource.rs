@@ -204,6 +204,9 @@ unsafe extern "C" fn resource_setrlimit(argv: *mut *mut PyObject, argc: usize) -
 	if unsafe { libc::setrlimit(resource as _, &limit) } != 0 {
 		return raise_errno();
 	}
+	if resource as i64 == libc::RLIMIT_STACK as i64 {
+		crate::stack_guard::reset_bounds();
+	}
 	unsafe { abi::pon_none() }
 }
 

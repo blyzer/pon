@@ -14,7 +14,7 @@ use crate::{
 	abi, abstract_op,
 	intern::{intern, resolve},
 	object::{PyObject, PyType, is_exact_type},
-	thread_state::{pon_err_clear, pon_err_occurred, thread_state_lock},
+	thread_state::{pon_err_clear, pon_err_occurred},
 	types::{
 		bool_, dict, float, int, lazy_iter, type_,
 		type_::{PyClassDict, PyHeapInstance},
@@ -161,8 +161,23 @@ pub unsafe extern "C" fn builtin_pow(argv: *mut *mut PyObject, argc: usize) -> *
 		return pow_int_mod(&base, &exp, &modulus);
 	}
 
-	if let Some(result) = unsafe { call_pow_dunder(args[0], args[1], ptr::null_mut()) } {
-		return result;
+	// `**` computes with the value of an `int` subclass and ignores its methods,
+	// which cannot call `int.__pow__` either: that is not implemented.
+	if unsafe { crate::types::type_::is_payload_subclass_instance(args[0]) }
+		&& let Some(method) = unsafe { crate::abstract_op::conversion_method(args[0], "__pow__") }
+	{
+		let result = if method.is_null() {
+			method
+		} else {
+			unsafe { abi::pon_call(method, [args[1]].as_mut_ptr(), 1) }
+		};
+		if result.is_null() {
+			if !abi::exc::clear_attribute_error() && !abi::exc::clear_type_error() {
+				return ptr::null_mut();
+			}
+		} else if !unsafe { abstract_op::is_not_implemented(result) } {
+			return result;
+		}
 	}
 	unsafe { abi::number::pon_binary_op(abstract_op::BINARY_POW, args[0], args[1], ptr::null_mut()) }
 }
@@ -183,7 +198,7 @@ pub unsafe extern "C" fn builtin_round(argv: *mut *mut PyObject, argc: usize) ->
 		return match ndigits {
 			Some(ndigits) => match unsafe { index_bigint(ndigits) }.and_then(|n| n.to_i64()) {
 				Some(n) => int::from_bigint(round_bigint(value, n)),
-				None => raise_type_error(&index_type_error(ndigits)),
+				None => raise_unless_pending(&index_type_error(ndigits)),
 			},
 			None => int::from_bigint(value),
 		};
@@ -192,7 +207,7 @@ pub unsafe extern "C" fn builtin_round(argv: *mut *mut PyObject, argc: usize) ->
 		return match ndigits {
 			Some(ndigits) => match unsafe { index_bigint(ndigits) }.and_then(|n| n.to_i64()) {
 				Some(n) => float::from_f64(round_float_ndigits(value, n)),
-				None => raise_type_error(&index_type_error(ndigits)),
+				None => raise_unless_pending(&index_type_error(ndigits)),
 			},
 			None => match round_float_to_bigint(value) {
 				Some(value) => int::from_bigint(value),
@@ -261,7 +276,7 @@ pub unsafe extern "C" fn builtin_format(argv: *mut *mut PyObject, argc: usize) -
 
 	match abi::str_::format_object_with_spec(args[0], &spec) {
 		Ok(text) => alloc_str(&text),
-		Err(message) => raise_type_error(&message),
+		Err(message) => raise_unless_pending(&message),
 	}
 }
 
@@ -270,7 +285,7 @@ pub unsafe extern "C" fn builtin_chr(argv: *mut *mut PyObject, argc: usize) -> *
 		return ptr::null_mut();
 	};
 	let Some(value) = (unsafe { index_bigint(args[0]) }) else {
-		return raise_type_error(&index_type_error(args[0]));
+		return raise_unless_pending(&index_type_error(args[0]));
 	};
 	let Some(code) = value.to_u32() else {
 		return raise_value_error("chr() arg not in range(0x110000)");
@@ -383,7 +398,7 @@ pub unsafe extern "C" fn builtin_sum(argv: *mut *mut PyObject, argc: usize) -> *
 	}
 	let items = match collect_iterable(args[0]) {
 		Ok(items) => items,
-		Err(message) => return raise_type_error(&message),
+		Err(message) => return raise_unless_pending(&message),
 	};
 	let mut items = items.into_iter().map(crate::tag::untag_arg);
 
@@ -515,7 +530,7 @@ pub unsafe extern "C" fn builtin_sorted(argv: *mut *mut PyObject, argc: usize) -
 	};
 	let mut items = match collect_iterable(iterable) {
 		Ok(items) => items,
-		Err(message) => return raise_type_error(&message),
+		Err(message) => return raise_unless_pending(&message),
 	};
 	match stable_sort(&mut items, key, reverse) {
 		Ok(()) => build_list(items),
@@ -648,7 +663,7 @@ unsafe fn min_max(argv: *mut *mut PyObject, argc: usize, max_mode: bool) -> *mut
 	let items = if positional.len() == 1 {
 		match collect_iterable(positional[0]) {
 			Ok(items) => items,
-			Err(message) => return raise_type_error(&message),
+			Err(message) => return raise_unless_pending(&message),
 		}
 	} else {
 		positional.to_vec()
@@ -819,7 +834,7 @@ unsafe fn radix_builtin(
 		return ptr::null_mut();
 	};
 	let Some(value) = (unsafe { index_bigint(args[0]) }) else {
-		return raise_type_error(&index_type_error(args[0]));
+		return raise_unless_pending(&index_type_error(args[0]));
 	};
 	let sign = if value.is_negative() { "-" } else { "" };
 	let digits = value.abs().to_str_radix(radix);
@@ -1003,7 +1018,11 @@ unsafe fn index_bigint(object: *mut PyObject) -> Option<BigInt> {
 		}
 		return unsafe { object_to_integer(result) };
 	}
-	if let Some(index_method) = unsafe { try_get_attr(object, "__index__") } {
+	if let Some(index_method) = unsafe { crate::abstract_op::conversion_method(object, "__index__") }
+	{
+		if index_method.is_null() {
+			return None;
+		}
 		let result = unsafe { abi::pon_call(index_method, ptr::null_mut(), 0) };
 		if result.is_null() {
 			return None;
@@ -1025,24 +1044,10 @@ unsafe fn call_binary_dunder(
 	let method = unsafe { try_get_attr(left, name)? };
 	let mut args = [right];
 	let result = unsafe { abi::pon_call(method, args.as_mut_ptr(), 1) };
-	(!result.is_null()).then_some(result)
-}
-
-unsafe fn call_pow_dunder(
-	base: *mut PyObject,
-	exp: *mut PyObject,
-	modulo: *mut PyObject,
-) -> Option<*mut PyObject> {
-	let method = unsafe { try_get_attr(base, "__pow__")? };
-	let none;
-	let mut args = if modulo.is_null() {
-		vec![exp]
-	} else {
-		none = unsafe { abi::pon_none() };
-		vec![exp, if modulo.is_null() { none } else { modulo }]
-	};
-	let result = unsafe { abi::pon_call(method, args.as_mut_ptr(), args.len()) };
-	(!result.is_null()).then_some(result)
+	if result.is_null() && abi::exc::clear_type_error() {
+		return None;
+	}
+	Some(result)
 }
 
 pub(super) unsafe fn try_get_attr(object: *mut PyObject, name: &str) -> Option<*mut PyObject> {
@@ -1068,7 +1073,7 @@ pub(super) fn collect_iterable(object: *mut PyObject) -> Result<Vec<*mut PyObjec
 	loop {
 		let value = unsafe { abi::pon_iter_next(iter, ptr::null_mut()) };
 		if value.is_null() {
-			if unsafe { current_exception_is("StopIteration") } {
+			if abi::exc::pending_exception_is("StopIteration") {
 				pon_err_clear();
 				break;
 			}
@@ -1080,15 +1085,6 @@ pub(super) fn collect_iterable(object: *mut PyObject) -> Result<Vec<*mut PyObjec
 	}
 	drop(guard);
 	Ok(items)
-}
-
-unsafe fn current_exception_is(name: &str) -> bool {
-	let current = thread_state_lock().current_exc;
-	if current.is_null() || current == core::ptr::NonNull::<PyObject>::dangling().as_ptr() {
-		return false;
-	}
-	let ty = unsafe { (*current).ob_type };
-	!ty.is_null() && unsafe { (*ty).name() == name }
 }
 
 fn materialize_namespace(object: *mut PyObject) -> Result<*mut PyObject, String> {
@@ -1270,6 +1266,14 @@ unsafe fn exact_args<'a>(
 unsafe fn is_none(object: *mut PyObject) -> bool {
 	let none_type = abi::runtime_none_type();
 	!none_type.is_null() && unsafe { is_exact_type(object, none_type) }
+}
+
+/// `TypeError(message)`, unless the failed operation already raised.
+fn raise_unless_pending(message: &str) -> *mut PyObject {
+	if abi::exc::pending_exception_object().is_some() {
+		return ptr::null_mut();
+	}
+	raise_type_error(message)
 }
 
 fn raise_type_error(message: &str) -> *mut PyObject {

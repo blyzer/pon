@@ -1391,37 +1391,47 @@ pub unsafe extern "C" fn builtin_dunder_import(
 		},
 		_ => 0,
 	};
-	let mut fromlist_names = Vec::new();
-	if let Some(&fromlist) = args.get(3) {
-		if unsafe { !is_none(fromlist) } {
-			collect_fromlist_names(fromlist, &mut fromlist_names);
-		}
-	}
+	let fromlist = args
+		.get(3)
+		.copied()
+		.filter(|&fromlist| !fromlist.is_null() && unsafe { !is_none(fromlist) });
+	let wants_leaf = match fromlist.map(|fromlist| unsafe { abi::pon_is_true(fromlist) }) {
+		None | Some(0) => false,
+		Some(truth) if truth < 0 => return ptr::null_mut(),
+		Some(_) => true,
+	};
 	let name_id = intern(&name);
-	unsafe {
-		crate::import::pon_import_name(name_id, fromlist_names.as_ptr(), fromlist_names.len(), level)
+	// `pon_import_name` only asks whether there are names.
+	let names = [name_id];
+	let names = if wants_leaf { &names[..] } else { &[] };
+	let module =
+		unsafe { crate::import::pon_import_name(name_id, names.as_ptr(), names.len(), level) };
+	// As in CPython, only a package's `fromlist` is read.
+	match fromlist {
+		Some(fromlist)
+			if wants_leaf
+				&& !module.is_null()
+				&& crate::import::is_package(module)
+				&& !exhaust_fromlist(fromlist) =>
+		{
+			ptr::null_mut()
+		},
+		_ => module,
 	}
 }
 
-fn collect_fromlist_names(fromlist: *mut PyObject, out: &mut Vec<u32>) {
-	if fromlist.is_null() {
-		return;
-	}
-	if let Some(text) = unsafe { str_text(fromlist) } {
-		out.push(intern(&text));
-		return;
+/// Returns `false` with an exception pending when iterating `fromlist` fails.
+fn exhaust_fromlist(fromlist: *mut PyObject) -> bool {
+	if unsafe { str_text(fromlist) }.is_some() {
+		return true;
 	}
 	let iter = unsafe { abi::pon_get_iter(fromlist, ptr::null_mut()) };
 	if iter.is_null() {
-		return;
+		return abi::exc::clear_type_error();
 	}
 	loop {
-		let item = unsafe { abi::pon_iter_next(iter, ptr::null_mut()) };
-		if item.is_null() {
-			break;
-		}
-		if let Some(text) = unsafe { str_text(item) } {
-			out.push(intern(&text));
+		if unsafe { abi::pon_iter_next(iter, ptr::null_mut()) }.is_null() {
+			return abi::exc::iteration_finished();
 		}
 	}
 }

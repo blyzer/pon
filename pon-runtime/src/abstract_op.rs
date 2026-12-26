@@ -200,6 +200,12 @@ pub(crate) unsafe fn binary_op_flavored(
 		}
 	}
 
+	if op == BINARY_OR {
+		if let Some(union) = crate::types::typealias::union_fallback(a, b) {
+			return union;
+		}
+	}
+
 	// Payload-subclass terminus: `int`/`str`-subclass instances without a
 	// Python-level override compute through their canonical payload (CPython
 	// inherits the base's number/sequence slots; results are the plain base
@@ -307,6 +313,10 @@ pub unsafe fn rich_compare(op: u8, a: *mut PyObject, b: *mut PyObject) -> *mut P
 			_ => return raise_type_error("unknown rich comparison operation"),
 		};
 		return const_bool_object(result);
+	}
+
+	if crate::stack_guard::native_stack_exhausted(" in comparison") {
+		return ptr::null_mut();
 	}
 
 	let same_type = left_type == right_type;
@@ -817,6 +827,9 @@ pub unsafe fn del_attr(object: *mut PyObject, name: u32) -> i32 {
 /// Builds an iterator through `tp_iter`, falling back to the sequence iterator
 /// seam when present.
 pub unsafe fn get_iter(object: *mut PyObject) -> *mut PyObject {
+	if crate::stack_guard::native_stack_exhausted("") {
+		return ptr::null_mut();
+	}
 	let Some(ty) = (unsafe { object_type(object) }) else {
 		return raise_type_error("iterable operand is NULL or has no type");
 	};
@@ -858,6 +871,11 @@ pub unsafe fn get_iter(object: *mut PyObject) -> *mut PyObject {
 					(*ty).name()
 				}));
 			}
+			if hook == unsafe { abi::pon_none() } {
+				return raise_type_error(&format!("'{}' object is not iterable", unsafe {
+					(*ty).name()
+				}));
+			}
 			let bound = unsafe { crate::descr::descriptor_get(hook, object, ty) };
 			if bound.is_null() {
 				return ptr::null_mut();
@@ -867,10 +885,36 @@ pub unsafe fn get_iter(object: *mut PyObject) -> *mut PyObject {
 	}
 }
 
+/// Looks a conversion method such as `__index__` up for an implicit call.
+///
+/// Instances of Python classes are searched through their type only, so a
+/// user's `__getattr__` is not consulted. `None` means the method is missing;
+/// `Some(NULL)` means that binding it raised.
+pub(crate) unsafe fn conversion_method(object: *mut PyObject, name: &str) -> Option<*mut PyObject> {
+	let name = crate::intern::intern(name);
+	let ty = unsafe { object_type(object) }?;
+	// Likewise for a class, whose own attribute serves its instances.
+	if crate::types::type_::type_dispatches_python_dunders(ty)
+		|| unsafe { crate::types::type_::is_type_object(object) }
+	{
+		let hook = unsafe { crate::descr::lookup_in_type(ty, name) };
+		return (!hook.is_null()).then(|| unsafe { crate::descr::descriptor_get(hook, object, ty) });
+	}
+	let method = unsafe { get_attr(object, name) };
+	if method.is_null() && abi::exc::clear_attribute_error() {
+		return None;
+	}
+	Some(method)
+}
+
 /// Advances an iterator through `tp_iternext`, falling back to the sequence
 /// next seam when present.  A NULL slot result is preserved so iterator slots
 /// can signal either StopIteration or another current exception.
 pub unsafe fn iter_next(iterator: *mut PyObject) -> *mut PyObject {
+	// Lazy iterators nest: `map(f, map(f, ...))` recurses once per layer.
+	if crate::stack_guard::native_stack_exhausted("") {
+		return ptr::null_mut();
+	}
 	let Some(ty) = (unsafe { object_type(iterator) }) else {
 		return raise_type_error("iterator operand is NULL or has no type");
 	};
@@ -883,10 +927,16 @@ pub unsafe fn iter_next(iterator: *mut PyObject) -> *mut PyObject {
 				.and_then(|methods| methods.sq_iternext)
 		})
 	};
-	match unsafe { call_unary_slot(slot, iterator) } {
-		SlotOutcome::Value(value) => value,
-		SlotOutcome::Error => ptr::null_mut(),
-		SlotOutcome::Missing | SlotOutcome::NotImplemented => {
+	match slot {
+		// Any object is a valid item, `NotImplemented` included.
+		Some(slot) => {
+			let value = unsafe { slot(iterator) };
+			if value.is_null() {
+				ensure_exception("iterator slot returned NULL without setting an exception");
+			}
+			value
+		},
+		None => {
 			// Python-level `__next__` (heap instances, e.g. tempfile's
 			// `_RandomNameSequence`): heap classes carry the dunder in their
 			// namespace rather than tp_iternext, mirroring `get_iter`'s

@@ -273,9 +273,7 @@ pub unsafe fn set_remove(set: *mut PyObject, item: *mut PyObject) -> Result<bool
 	let hash = unsafe { hash_set_element(item)? };
 	ensure_set_buckets(unsafe { set_mut(set)? })?;
 	if let Some(index) = unsafe { find_set_index(set, item, hash)? } {
-		let storage = unsafe { set_mut(set)? };
-		storage.entries.remove(index);
-		rebuild_set_buckets(storage)?;
+		unsafe { remove_entry(set, index)? };
 		Ok(true)
 	} else {
 		Ok(false)
@@ -284,13 +282,57 @@ pub unsafe fn set_remove(set: *mut PyObject, item: *mut PyObject) -> Result<bool
 
 /// Removes and returns the first insertion-order element, if any.
 pub unsafe fn set_pop(set: *mut PyObject) -> Result<Option<*mut PyObject>, String> {
-	let set = unsafe { set_mut(set)? };
-	if set.entries.is_empty() {
+	if unsafe { set_ref(set)? }.entries.is_empty() {
 		return Ok(None);
 	}
-	let value = set.entries.remove(0);
-	rebuild_set_buckets(set)?;
-	Ok(Some(value))
+	unsafe { remove_entry(set, 0) }.map(Some)
+}
+
+/// Removes the entry at `index`, which the caller has just looked up.
+///
+/// No element is hashed, so no Python code runs and the removal cannot fail
+/// halfway. The bucket table is replaced, not edited, to change the set's
+/// [`set_witness`].
+unsafe fn remove_entry(set: *mut PyObject, index: usize) -> Result<*mut PyObject, String> {
+	let storage = unsafe { set_mut(set)? };
+	if index >= storage.entries.len() {
+		return Err("set entry index is out of range".to_owned());
+	}
+	let value = storage.entries.remove(index);
+	let mut buckets = storage.buckets.clone();
+	let mut used = 0;
+	let mut removed = None;
+	for (position, bucket) in buckets.iter_mut().enumerate() {
+		match bucket {
+			None => continue,
+			Some(DELETED) => {},
+			Some(entry) if *entry == index => {
+				*entry = DELETED;
+				removed = Some(position);
+			},
+			Some(entry) if *entry > index => *entry -= 1,
+			Some(_) => {},
+		}
+		used += 1;
+	}
+	if let Some(mut position) = removed {
+		// A marker at the end of a probe chain is not needed.
+		let mask = buckets.len() - 1;
+		if buckets[(position + 1) & mask].is_none() {
+			while buckets[position] == Some(DELETED) {
+				buckets[position] = None;
+				used -= 1;
+				position = position.wrapping_sub(1) & mask;
+			}
+		}
+	}
+	// With few free buckets left, probing slows down. The next lookup rebuilds
+	// an empty table.
+	if used * 4 > buckets.len() * 3 {
+		buckets = Vec::new();
+	}
+	storage.buckets = buckets;
+	Ok(value)
 }
 
 /// Removes every element from a mutable set.
@@ -445,6 +487,9 @@ unsafe fn find_set_index(
 	hash: isize,
 ) -> Result<Option<usize>, String> {
 	'restart: loop {
+		// Also on a restart: a comparison may have removed an element, which can
+		// empty the table.
+		ensure_set_buckets(unsafe { set_mut(set)? })?;
 		let mut candidates: Vec<(usize, *mut PyObject)> = Vec::new();
 		let witness;
 		{
@@ -458,7 +503,9 @@ unsafe fn find_set_index(
 				let Some(index) = storage.buckets[bucket] else {
 					break;
 				};
-				candidates.push((index, storage.entries[index]));
+				if index != DELETED {
+					candidates.push((index, storage.entries[index]));
+				}
 				bucket = (bucket + 1) & (storage.buckets.len() - 1);
 			}
 			if candidates.is_empty() {
@@ -536,7 +583,7 @@ fn insert_bucket_hashed(
 	}
 	let mut bucket = bucket_index(hash, buckets.len());
 	for _ in 0..buckets.len() {
-		if buckets[bucket].is_none() {
+		if matches!(buckets[bucket], None | Some(DELETED)) {
 			buckets[bucket] = Some(index);
 			return Ok(());
 		}
@@ -544,6 +591,9 @@ fn insert_bucket_hashed(
 	}
 	Err("set bucket table is full".to_owned())
 }
+
+/// Marks the bucket of a removed entry, so that probing goes on past it.
+const DELETED: usize = usize::MAX;
 
 fn bucket_capacity(len: usize) -> usize {
 	len.saturating_mul(2).max(8).next_power_of_two()

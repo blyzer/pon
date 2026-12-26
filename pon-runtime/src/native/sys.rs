@@ -1568,12 +1568,19 @@ unsafe extern "C" fn simple_namespace_repr(object: *mut PyObject) -> *mut PyObje
 		if dict.is_null() {
 			"namespace()".to_owned()
 		} else {
+			let Some(_guard) = super::builtins_mod::ReprGuard::enter(object) else {
+				return unsafe { pon_const_str("namespace(...)".as_ptr(), "namespace(...)".len()) };
+			};
 			let mut text = "namespace(".to_owned();
-			for (index, (name_id, value)) in unsafe { (&*dict).iter() }.enumerate() {
+			let entries = unsafe { (&*dict).iter() }.collect::<Vec<_>>();
+			for (index, (name_id, value)) in entries.into_iter().enumerate() {
 				let separator = if index == 0 { "" } else { ", " };
 				let name =
 					crate::intern::resolve(name_id).unwrap_or_else(|| format!("<interned:{name_id}>"));
-				let _ = write!(text, "{separator}{name}={}", super::builtins_mod::repr_text(value));
+				let Ok(value) = super::builtins_mod::try_repr_text(value) else {
+					return core::ptr::null_mut();
+				};
+				let _ = write!(text, "{separator}{name}={value}");
 			}
 			text.push(')');
 			text
@@ -1872,31 +1879,22 @@ unsafe extern "C" fn sys_excepthook(argv: *mut *mut PyObject, argc: usize) -> *m
 // ---------------------------------------------------------------------------
 // sys.getrecursionlimit / sys.setrecursionlimit
 //
-// CPython stores the recursion limit on the thread state and enforces it on
-// every interpreter frame push.  pon compiles calls natively and never
-// consults this value on its call paths, so the limit is STORED BUT NOT
-// ENFORCED (documented divergence): no depth of pon recursion raises
-// RecursionError from this limit.  The stored value exists because
-// `inspect.unwrap()` reads `sys.getrecursionlimit()` as a pure loop bound —
-// reached at import time by `import asyncio` (asyncio.graph's frozen
-// dataclasses resolve annotations through `annotationlib`/`functools`, which
-// import `inspect`) — and stdlib callers of `setrecursionlimit` expect the
-// next `getrecursionlimit` to reflect the write.  If a RecursionError
-// consumer ever appears, the enforcement hook is the compiled call-depth
-// tracking already counted by `crate::abi::current_function_stack_depth()`.
+// `abi::guard_recursion_limit` enforces the limit on compiled Python calls.
+// Recursion inside the runtime is not counted; it is bounded by the size of the
+// native stack (see `stack_guard`), which also ends Python recursion when the
+// limit is set too high.  `inspect.unwrap()` reads the value as a loop bound.
+//
 // CPython's second `setrecursionlimit` guard — RecursionError("cannot set
 // the recursion limit to N at the recursion depth D: the limit is too low")
-// when the new limit does not clear the current depth — is unimplemented
-// for the same reason.  Validation wording matches the host CPython 3.14.6
-// oracle exactly.
+// when the new limit does not clear the current depth — is unimplemented.
+// Validation wording matches the host CPython 3.14.6 oracle exactly.
 // ---------------------------------------------------------------------------
 
 /// CPython `Py_DEFAULT_RECURSION_LIMIT`.
 const DEFAULT_RECURSION_LIMIT: usize = 1000;
 
-/// The stored `sys.setrecursionlimit` value; see the section comment for
-/// the enforcement divergence.  Relaxed suffices: readers only need to
-/// observe a value some `setrecursionlimit` call stored, and the value
+/// The stored `sys.setrecursionlimit` value.  Relaxed suffices: readers only
+/// need to observe a value some `setrecursionlimit` call stored, and the value
 /// carries no happens-before payload.
 static RECURSION_LIMIT: AtomicUsize = AtomicUsize::new(DEFAULT_RECURSION_LIMIT);
 
@@ -2453,7 +2451,10 @@ unsafe extern "C" fn sys_displayhook(argv: *mut *mut PyObject, argc: usize) -> *
 		return unsafe { crate::abi::pon_none() };
 	}
 	crate::import::store_module_attr(intern("builtins"), intern("_"), value);
-	println!("{}", super::builtins_mod::repr_text(value));
+	let Ok(text) = super::builtins_mod::try_repr_text(value) else {
+		return core::ptr::null_mut();
+	};
+	println!("{text}");
 	unsafe { crate::abi::pon_none() }
 }
 

@@ -83,6 +83,7 @@ pub(crate) struct PyPonCapiErr {
 	exc_generator_exit: *mut PyObject,
 	exc_stop_async_iteration: *mut PyObject,
 	exc_unbound_local_error: *mut PyObject,
+	enter_recursive_call: unsafe extern "C" fn(*const c_char) -> c_int,
 }
 
 unsafe impl Send for PyPonCapiErr {}
@@ -128,7 +129,7 @@ pub(crate) fn build() -> PyPonCapiErr {
 		fetch: capi_err_fetch,
 		restore: capi_err_restore,
 		warn_ex: capi_err_warn_ex,
-		write_unraisable: capi_err_write_unraisable,
+		write_unraisable,
 		normalize_exception: capi_err_normalize_exception,
 		print: capi_err_print,
 		print_ex: capi_err_print_ex,
@@ -152,6 +153,7 @@ pub(crate) fn build() -> PyPonCapiErr {
 		exc_generator_exit: singleton(ExceptionKind::GeneratorExit),
 		exc_stop_async_iteration: singleton(ExceptionKind::StopAsyncIteration),
 		exc_unbound_local_error: singleton(ExceptionKind::UnboundLocalError),
+		enter_recursive_call: capi_enter_recursive_call,
 	}
 }
 
@@ -512,7 +514,8 @@ pub(super) unsafe extern "C" fn capi_err_warn_ex(
 	if result.is_null() { -1 } else { 0 }
 }
 
-unsafe extern "C" fn capi_err_write_unraisable(object: *mut PyObject) {
+/// `PyErr_WriteUnraisable(object)`: reports and clears the pending exception.
+pub(crate) unsafe extern "C" fn write_unraisable(object: *mut PyObject) {
 	let pending = abi::exc::pending_exception_object();
 	let diagnostic = pon_err_message().unwrap_or_else(|| "unraisable exception".to_owned());
 	let subject = if object.is_null() || !crate::tag::is_heap(object) {
@@ -919,6 +922,23 @@ unsafe extern "C" fn capi_err_new_exception(
 	})
 }
 
+/// `Py_EnterRecursiveCall(where)`.
+unsafe extern "C" fn capi_enter_recursive_call(activity: *const c_char) -> c_int {
+	if !crate::stack_guard::stack_low() {
+		return 0;
+	}
+	let activity = if activity.is_null() {
+		String::new()
+	} else {
+		// SAFETY: The caller passes a NUL-terminated string.
+		unsafe { core::ffi::CStr::from_ptr(activity) }
+			.to_string_lossy()
+			.into_owned()
+	};
+	crate::stack_guard::native_stack_exhausted(&activity);
+	-1
+}
+
 unsafe extern "C" fn capi_err_check_signals() -> c_int {
 	// Pon's native `_signal` module stores handler registrations but installs no
 	// asynchronous OS-signal trampoline; there is therefore no pending signal
@@ -967,7 +987,7 @@ mod tests {
 		assert!(!result.is_null(), "drive() returned NULL: {:?}", pon_err_message());
 		assert_eq!(
 			format_object_for_print(result).as_deref(),
-			Ok("131071"),
+			Ok("262143"),
 			"err C-API bitmask mismatch"
 		);
 	}
@@ -994,6 +1014,17 @@ static int check_pending_chain(PyObject *exc, PyObject *base1, PyObject *base2, 
     }
     PyErr_Clear();
     return matches;
+}
+
+static int descend(volatile long depth) {
+    volatile char frame[256];
+    frame[0] = (char)depth;
+    if (Py_EnterRecursiveCall(" in descend")) {
+        return -1;
+    }
+    int result = descend(depth + 1);
+    Py_LeaveRecursiveCall();
+    return frame[0] == (char)depth ? result : 1;
 }
 
 static PyObject *drive(PyObject *self, PyObject *args) {
@@ -1174,6 +1205,11 @@ static PyObject *drive(PyObject *self, PyObject *args) {
     } else if (PyErr_Occurred() != NULL) {
         PyErr_Clear();
     }
+
+    if (descend(0) == -1 && PyErr_ExceptionMatches(PyExc_RecursionError)) {
+        ok |= 1L << 17;
+    }
+    PyErr_Clear();
     return PyLong_FromLong(ok);
 }
 

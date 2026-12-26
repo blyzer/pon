@@ -68,14 +68,23 @@ unsafe extern "C" fn method_getattro(object: *mut PyObject, name: *mut PyObject)
 		let message = "attribute name must be str";
 		return unsafe { crate::abi::exc::pon_raise_type_error(message.as_ptr(), message.len()) };
 	};
-	let method = object.cast::<PyMethod>();
+	let mut method = object.cast::<PyMethod>();
 	if text == "__func__" {
 		return unsafe { (*method).function };
 	}
 	if text == "__self__" {
 		return unsafe { (*method).receiver };
 	}
-	unsafe { crate::abstract_op::get_attr((*method).function, crate::intern::intern(text)) }
+	// Methods can wrap methods; the innermost function has the attributes.
+	loop {
+		let function = unsafe { (*method).function };
+		if unsafe {
+			!crate::tag::is_heap(function) || (*function).ob_type != method_type().cast_const()
+		} {
+			return unsafe { crate::abstract_op::get_attr(function, crate::intern::intern(text)) };
+		}
+		method = function.cast::<PyMethod>();
+	}
 }
 
 /// Receiver/function pair produced by method loading.

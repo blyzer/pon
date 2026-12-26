@@ -1,5 +1,12 @@
 use std::collections::BTreeMap;
 
+/// `vm.rs` is compiled here without the rest of the runtime.
+mod stack_guard {
+	pub fn native_stack_exhausted(_activity: &str) -> bool {
+		false
+	}
+}
+
 // The VM keeps its full API for the in-crate `_sre` wrapper; this standalone
 // include only exercises the fixture-facing subset.
 #[allow(dead_code)]
