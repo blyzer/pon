@@ -1818,6 +1818,41 @@ assert released == released and released != other and released != b"ab"
 }
 
 #[cfg(unix)]
+/// An integer beyond 64 bits is true. The shortcut for exact ints read only the
+/// inline payload, which is 0 for one.
+#[test]
+fn run_treats_big_integers_as_true() {
+	assert_script_passes(
+		"pon-big-integer-truth",
+		r#"
+import operator
+
+def truths(value):
+    looped = 0
+    while value and looped < 3: looped += 1
+    return [
+        bool(value), not value, True if value else False, bool(value and 1), operator.truth(value),
+        any([value]), all([value]), list(filter(None, [value])) == [value], looped == 3,
+        [1 for _ in [0] if value] == [1],
+    ]
+
+for value in (1, 2**62, 2**63 - 1, -2**63, 2**63, -2**63 - 1, 2**64, -2**64, 10**30, -10**30):
+    for sign in (value, int(str(value))):
+        assert truths(sign) == [True, False] + [True] * 8, value
+for value in (0, 2**64 - 2**64, 0 * 10**30):
+    assert truths(value) == [False, True] + [False] * 8, value
+
+def count(value):
+    counted = 0
+    for _ in range(3000):
+        if value: counted += 1
+        if not value: counted += 10**6
+    return counted
+assert [count(value) for value in (5, 0, 2**64, -2**70)] == [3000, 3000 * 10**6, 3000, 3000]
+"#,
+	);
+}
+
 #[test]
 fn marshal_round_trips_large_values() {
 	assert_script_passes(
