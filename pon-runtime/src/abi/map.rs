@@ -1701,6 +1701,7 @@ pub unsafe extern "C" fn pon_set_update(
 	iterable: *mut PyObject,
 ) -> *mut PyObject {
 	crate::untag_prelude!(set, iterable);
+	let iterable = crate::native::collections::stable_iterable(iterable);
 	let iter = unsafe { super::iter::pon_get_iter(iterable, ptr::null_mut()) };
 	if iter.is_null() {
 		// Mirror `sequence_to_vec`: iterables without `tp_iter` (indexed
@@ -2057,6 +2058,7 @@ fn visit_set_argument(
 	object: *mut PyObject,
 	visit: &mut dyn FnMut(*mut PyObject, bool) -> Result<bool, String>,
 ) -> Result<(), String> {
+	let object = crate::native::collections::stable_iterable(object);
 	let snapshot = unsafe { set_::entries_snapshot(object) };
 	let from_iterable = snapshot.is_err();
 	let entries = match snapshot {

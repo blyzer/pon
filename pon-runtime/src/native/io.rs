@@ -1192,7 +1192,8 @@ unsafe extern "C" fn bytesio_writelines_method(
 	if bio.buffer.is_none() {
 		return raise_bio(closed_bio());
 	}
-	let iter = unsafe { abi::pon_get_iter(lines, ptr::null_mut()) };
+	let whole = crate::native::collections::stable_iterable(lines);
+	let iter = unsafe { abi::pon_get_iter(whole, ptr::null_mut()) };
 	if iter.is_null() {
 		return ptr::null_mut();
 	}
@@ -1989,8 +1990,9 @@ unsafe extern "C" fn stringio_writelines_method(
 		return raise_type_error("writelines() missing 1 required positional argument: 'lines'");
 	};
 	let receiver = args[0];
+	let whole = crate::native::collections::stable_iterable(lines);
 	// SAFETY: Iteration helpers follow the NULL-sentinel error contract.
-	let iterator = unsafe { crate::abstract_op::get_iter(lines) };
+	let iterator = unsafe { crate::abstract_op::get_iter(whole) };
 	if iterator.is_null() {
 		return ptr::null_mut();
 	}
@@ -2386,8 +2388,9 @@ unsafe extern "C" fn io_base_writelines_method(
 	if let Err(error) = ensure_generic_open(receiver) {
 		return error;
 	}
+	let whole = crate::native::collections::stable_iterable(args[1]);
 	// SAFETY: Iteration helpers follow the NULL-sentinel error contract.
-	let iterator = unsafe { crate::abstract_op::get_iter(args[1]) };
+	let iterator = unsafe { crate::abstract_op::get_iter(whole) };
 	if iterator.is_null() {
 		return ptr::null_mut();
 	}
@@ -2435,8 +2438,9 @@ unsafe extern "C" fn io_base_readlines_method(
 			Err(message) => return raise_type_error(&message),
 		},
 	};
+	let whole = crate::native::collections::stable_iterable(args[0]);
 	// SAFETY: Iteration helpers follow the NULL-sentinel error contract.
-	let iterator = unsafe { crate::abstract_op::get_iter(args[0]) };
+	let iterator = unsafe { crate::abstract_op::get_iter(whole) };
 	if iterator.is_null() {
 		return ptr::null_mut();
 	}
@@ -5429,7 +5433,8 @@ unsafe extern "C" fn file_writelines_method(
 	let Some(file) = (unsafe { as_file(args[0]) }) else {
 		return raise_type_error("writelines() receiver is not a native file");
 	};
-	let iter = unsafe { abi::pon_get_iter(args[1], ptr::null_mut()) };
+	let whole = crate::native::collections::stable_iterable(args[1]);
+	let iter = unsafe { abi::pon_get_iter(whole, ptr::null_mut()) };
 	if iter.is_null() {
 		return ptr::null_mut();
 	}

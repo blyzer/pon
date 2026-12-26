@@ -1911,8 +1911,9 @@ pub(crate) unsafe fn collect_dict_update_pairs(
 	if unsafe { collect_mapping_pairs(source, pairs) }? {
 		return Ok(());
 	}
+	let whole = crate::native::collections::stable_iterable(source);
 	// Reports `'X' object is not iterable` itself.
-	let iterator = unsafe { abi::pon_get_iter(source, ptr::null_mut()) };
+	let iterator = unsafe { abi::pon_get_iter(whole, ptr::null_mut()) };
 	if iterator.is_null() {
 		return Err(());
 	}
@@ -3250,6 +3251,10 @@ unsafe fn truth(object: *mut PyObject) -> Result<bool, String> {
 }
 
 fn collect_iterable(object: *mut PyObject) -> Result<Vec<*mut PyObject>, String> {
+	// `list(d)` must work while other threads change `d`.
+	if let Some(entries) = super::collections::deque_entries(object) {
+		return Ok(entries);
+	}
 	let iter = unsafe { pon_get_iter(object, ptr::null_mut()) };
 	if iter.is_null() {
 		return Err("object is not iterable".to_owned());

@@ -346,8 +346,9 @@ fn clipped_repr(object: *mut PyObject, limit: usize) -> String {
 }
 
 fn collect_iterable(object: *mut PyObject) -> Result<Vec<*mut PyObject>, String> {
+	let whole = crate::native::collections::stable_iterable(object);
 	// SAFETY: `pon_get_iter`/`pon_iter_next` self-normalize their arguments.
-	let iter = unsafe { pon_get_iter(object, ptr::null_mut()) };
+	let iter = unsafe { pon_get_iter(whole, ptr::null_mut()) };
 	if iter.is_null() {
 		return Err("object is not iterable".to_owned());
 	}

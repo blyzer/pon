@@ -1063,6 +1063,9 @@ pub(super) unsafe fn try_get_attr(object: *mut PyObject, name: &str) -> Option<*
 }
 
 pub(super) fn collect_iterable(object: *mut PyObject) -> Result<Vec<*mut PyObject>, String> {
+	if let Some(entries) = super::collections::deque_entries(object) {
+		return Ok(entries);
+	}
 	let iter = unsafe { abi::pon_get_iter(object, ptr::null_mut()) };
 	if iter.is_null() {
 		return Err(format!("'{}' object is not iterable", type_name(object)));

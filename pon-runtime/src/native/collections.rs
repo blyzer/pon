@@ -9,10 +9,10 @@
 //! `OrderedDict`/`_tuplegetter`/`_count_elements` accelerators stay absent —
 //! the except-ImportError arms in `collections/__init__.py` cover them.
 //!
-//! The deque is a correct simple model over `VecDeque`: `maxlen` discards
-//! from the opposite end on `append`/`appendleft` like CPython.  Instances
-//! are immortal leaked boxes (the `_contextvars` pattern); the Python values
-//! they hold are reported as GC roots through [`gc_held_roots`].
+//! The deque is a `VecDeque` behind a small lock of its own: `maxlen` discards
+//! from the opposite end on `append`/`appendleft`, and a change counter lets
+//! iteration and searches notice a deque that changed under them, both like
+//! CPython.
 //!
 //! `defaultdict` is a real dict-layout heap class built over the
 //! dict-subclass substrate (`PyDictSubclassInstance`): instances inherit the
@@ -20,11 +20,14 @@
 //! attribute dict, and the factory fires through the `__missing__` hook in
 //! `pon_dict_get_item`'s miss path (CPython `dict_subscript` parity).
 
-use core::ffi::c_int;
+use core::{cell::Cell, ffi::c_int};
 use std::{
 	collections::VecDeque,
 	mem, ptr,
-	sync::{LazyLock, Mutex},
+	sync::{
+		LazyLock, Mutex, MutexGuard, PoisonError,
+		atomic::{AtomicUsize, Ordering},
+	},
 };
 
 use pon_gc::{GcTypeInfo, TypeId};
@@ -52,16 +55,137 @@ pub const TYPE_ID_DEQUE_ITER: TypeId = TypeId(46);
 #[repr(C)]
 struct PyDeque {
 	ob_base: PyObjectHeader,
-	entries: VecDeque<*mut PyObject>,
+	state:   Mutex<DequeState>,
 	maxlen:  Option<usize>,
+}
+
+/// What a deque's lock protects.
+///
+/// Hold the lock only for plain memory work: never while calling Python,
+/// allocating an object or raising. Its holder then never waits for a
+/// collection, so the collector can take it to trace the entries.
+struct DequeState {
+	entries: VecDeque<*mut PyObject>,
+	/// Counts changes to which entries there are or to their order.
+	version: usize,
+}
+
+thread_local! {
+	/// Counts the changes this thread made to any deque.
+	static OWN_CHANGES: Cell<usize> = const { Cell::new(0) };
+}
+
+impl PyDeque {
+	fn lock(&self) -> MutexGuard<'_, DequeState> {
+		self.state.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
+	/// Appends on one side; a full deque drops an entry from the other.
+	fn push(&self, value: *mut PyObject, left: bool) {
+		self.lock().push(value, left, self.maxlen);
+	}
+}
+
+impl DequeState {
+	/// Every change to which entries there are, or to their order, calls this.
+	fn changed(&mut self) {
+		self.version = self.version.wrapping_add(1);
+		OWN_CHANGES.set(OWN_CHANGES.get().wrapping_add(1));
+	}
+
+	fn push(&mut self, value: *mut PyObject, left: bool, maxlen: Option<usize>) {
+		self.changed();
+		if maxlen == Some(0) {
+			return;
+		}
+		let full = maxlen.is_some_and(|maxlen| self.entries.len() >= maxlen);
+		if left {
+			if full {
+				self.entries.pop_back();
+			}
+			self.entries.push_front(value);
+		} else {
+			if full {
+				self.entries.pop_front();
+			}
+			self.entries.push_back(value);
+		}
+	}
+}
+
+/// The entries of a deque at one moment, for code that calls Python on them.
+///
+/// Changes by other threads do not disturb such a search, so it needs no
+/// retries. Only a comparison that itself changes the deque is an error, as in
+/// CPython.
+struct Snapshot<'a> {
+	/// Dropped before the entries it points at.
+	_roots:      abi::ScopedRootsGuard,
+	deque:       &'a PyDeque,
+	entries:     Box<Vec<*mut PyObject>>,
+	version:     usize,
+	own_changes: usize,
+}
+
+impl<'a> Snapshot<'a> {
+	fn new(deque: &'a PyDeque) -> Self {
+		let (entries, version) = {
+			let state = deque.lock();
+			(state.entries.iter().copied().collect::<Vec<_>>(), state.version)
+		};
+		// Boxed for the stable address that `scoped_roots` needs.
+		let entries = Box::new(entries);
+		let _roots = abi::scoped_roots(&raw const *entries);
+		Self { _roots, deque, entries, version, own_changes: OWN_CHANGES.get() }
+	}
+
+	/// Whether this thread has changed the deque since the snapshot. Another
+	/// thread's change counts as well if this thread changed any deque.
+	fn changed_here(&self) -> bool {
+		OWN_CHANGES.get() != self.own_changes && self.deque.lock().version != self.version
+	}
+}
+
+/// The entries of `object`, all from one moment, if it is a deque.
+pub(crate) fn deque_entries(object: *mut PyObject) -> Option<Vec<*mut PyObject>> {
+	// SAFETY: Callers pass a live object.
+	let deque = unsafe { as_deque(object) }?;
+	Some(deque.lock().entries.iter().copied().collect())
+}
+
+/// A private copy of `object` if it is a deque, otherwise `object`: for code
+/// that reads a whole iterable in one step while other threads may change it.
+pub(crate) fn stable_iterable(object: *mut PyObject) -> *mut PyObject {
+	// SAFETY: Callers pass a live object.
+	match unsafe { as_deque(object) } {
+		Some(deque) => copy_deque(deque),
+		None => object,
+	}
+}
+
+fn copy_deque(deque: &PyDeque) -> *mut PyObject {
+	let object = alloc_deque(deque.maxlen);
+	if let Some(copy) = unsafe { as_deque(object) } {
+		// One lock at a time: only this thread can reach the new deque.
+		let entries = deque.lock().entries.clone();
+		copy.lock().entries = entries;
+	}
+	object
+}
+
+fn raise_mutated() -> *mut PyObject {
+	abi::exc::raise_kind_error_text(ExceptionKind::RuntimeError, "deque mutated during iteration")
 }
 
 #[repr(C)]
 struct PyDequeIter {
-	ob_base: PyObjectHeader,
-	deque:   *mut PyDeque,
-	index:   usize,
-	reverse: bool,
+	ob_base:   PyObjectHeader,
+	deque:     *mut PyDeque,
+	/// Entries still to return. Changed only under the deque's lock.
+	remaining: AtomicUsize,
+	/// The deque's version when iteration began.
+	version:   usize,
+	reverse:   bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -99,6 +223,7 @@ static DEQUE_ITER_TYPE: LazyLock<usize> = LazyLock::new(|| {
 		"_collections._deque_iterator",
 		std::mem::size_of::<PyDequeIter>(),
 	);
+	ty.tp_new = Some(deque_iter_new);
 	ty.tp_iter = Some(identity_iter);
 	ty.tp_iternext = Some(deque_iter_next);
 	Box::into_raw(Box::new(ty)) as usize
@@ -110,6 +235,7 @@ static DEQUE_REVERSE_ITER_TYPE: LazyLock<usize> = LazyLock::new(|| {
 		"_collections._deque_reverse_iterator",
 		std::mem::size_of::<PyDequeIter>(),
 	);
+	ty.tp_new = Some(deque_iter_new);
 	ty.tp_iter = Some(identity_iter);
 	ty.tp_iternext = Some(deque_iter_next);
 	Box::into_raw(Box::new(ty)) as usize
@@ -140,7 +266,7 @@ pub(crate) fn gc_held_roots() -> Vec<*mut PyObject> {
 	for &object in registry.iter() {
 		let deque = object as *mut PyDeque;
 		// SAFETY: Registry members are live leaked boxes of PyDeque layout.
-		for &entry in unsafe { &(*deque).entries } {
+		for &entry in &unsafe { &*deque }.lock().entries {
 			if !entry.is_null() {
 				roots.push(entry);
 			}
@@ -163,7 +289,7 @@ unsafe extern "C" fn trace_deque(object: *mut u8, visitor: &mut dyn FnMut(*mut u
 	// SAFETY: Only called for live blocks of `TYPE_ID_DEQUE`, which
 	// `alloc_deque` initialized as a `PyDeque`.
 	let deque = unsafe { &*object.cast::<PyDeque>() };
-	for &entry in &deque.entries {
+	for &entry in &deque.lock().entries {
 		if !entry.is_null() && crate::tag::is_heap(entry) {
 			visitor(entry.cast::<u8>());
 		}
@@ -179,7 +305,7 @@ unsafe extern "C" fn finalize_deque(object: *mut u8) {
 	// buffer is never touched again, and clearing the type makes `trace_deque`
 	// and `as_deque` treat the block as torn down if a stale pointer reaches it.
 	unsafe {
-		ptr::drop_in_place(&raw mut (*object.cast::<PyDeque>()).entries);
+		ptr::drop_in_place(&raw mut (*object.cast::<PyDeque>()).state);
 		(*object.cast::<PyObject>()).ob_type = ptr::null();
 	}
 }
@@ -196,8 +322,11 @@ unsafe extern "C" fn trace_deque_iter(object: *mut u8, visitor: &mut dyn FnMut(*
 	}
 }
 
-fn alloc_deque(entries: VecDeque<*mut PyObject>, maxlen: Option<usize>) -> *mut PyObject {
-	let value = PyDeque { ob_base: PyObjectHeader::new(deque_type()), entries, maxlen };
+/// Allocates an empty deque. Entries are added afterwards, because the
+/// collector sees them only once they are in the object.
+fn alloc_deque(maxlen: Option<usize>) -> *mut PyObject {
+	let state = Mutex::new(DequeState { entries: VecDeque::new(), version: 0 });
+	let value = PyDeque { ob_base: PyObjectHeader::new(deque_type()), state, maxlen };
 	let info = GcTypeInfo {
 		size:     mem::size_of::<PyDeque>(),
 		trace:    trace_deque,
@@ -223,7 +352,13 @@ fn alloc_deque(entries: VecDeque<*mut PyObject>, maxlen: Option<usize>) -> *mut 
 
 /// Allocates a deque iterator on the GC heap (leaked box before startup).
 fn alloc_deque_iter(iter_type: *mut PyType, deque: *mut PyDeque, reverse: bool) -> *mut PyObject {
-	let value = PyDequeIter { ob_base: PyObjectHeader::new(iter_type), deque, index: 0, reverse };
+	let (remaining, version) = {
+		// SAFETY: Callers pass a live deque.
+		let state = unsafe { &*deque }.lock();
+		(AtomicUsize::new(state.entries.len()), state.version)
+	};
+	let value =
+		PyDequeIter { ob_base: PyObjectHeader::new(iter_type), deque, remaining, version, reverse };
 	let info = GcTypeInfo {
 		size:     mem::size_of::<PyDequeIter>(),
 		trace:    trace_deque_iter,
@@ -240,7 +375,7 @@ fn alloc_deque_iter(iter_type: *mut PyType, deque: *mut PyDeque, reverse: bool) 
 	}
 }
 
-unsafe fn as_deque<'a>(object: *mut PyObject) -> Option<&'a mut PyDeque> {
+unsafe fn as_deque<'a>(object: *mut PyObject) -> Option<&'a PyDeque> {
 	let object = untag(object);
 	if object.is_null() {
 		return None;
@@ -250,7 +385,7 @@ unsafe fn as_deque<'a>(object: *mut PyObject) -> Option<&'a mut PyDeque> {
 		return None;
 	}
 	// SAFETY: The type check above proved the layout.
-	Some(unsafe { &mut *object.cast::<PyDeque>() })
+	Some(unsafe { &*object.cast::<PyDeque>() })
 }
 
 // ---------------------------------------------------------------------------
@@ -308,44 +443,52 @@ fn bound_method(receiver: *mut PyObject, name: &str, entry: BuiltinFn) -> *mut P
 	}
 }
 
-/// Drains a Python iterable into a VecDeque of untagged entries.
+/// Appends every item of `iterable` to `deque`, on the left or the right.
 ///
-/// `pon_iter_next` signals exhaustion by RAISING a typed StopIteration
-/// (itertools convention); it is consumed here, while any other pending
-/// exception propagates to the caller as `Err`.
-fn collect_iterable(iterable: *mut PyObject) -> Result<VecDeque<*mut PyObject>, ()> {
+/// Items go in one at a time, as in CPython: the ones before an error stay, a
+/// full deque never holds more than `maxlen`, and the collector sees each one.
+/// `Err` leaves the exception pending.
+fn extend_deque(deque: &PyDeque, iterable: *mut PyObject, left: bool) -> Result<(), ()> {
+	if ptr::eq(iterable.cast::<PyDeque>(), deque) {
+		let mut state = deque.lock();
+		for entry in state.entries.clone() {
+			state.push(entry, left, deque.maxlen);
+		}
+		return Ok(());
+	}
+	// SAFETY: The caller passes a live object.
+	if let Some(source) = unsafe { as_deque(iterable) } {
+		// CPython does not count this as a change when nothing can be kept.
+		if deque.maxlen == Some(0) {
+			return Ok(());
+		}
+		let source = Snapshot::new(source);
+		let mut state = deque.lock();
+		for &entry in source.entries.iter() {
+			state.push(entry, left, deque.maxlen);
+		}
+		return Ok(());
+	}
 	// SAFETY: Iterator helpers follow the NULL-sentinel error contract.
 	let iterator = unsafe { abi::pon_get_iter(iterable, ptr::null_mut()) };
 	if iterator.is_null() {
 		return Err(());
 	}
-	let mut out = VecDeque::new();
 	loop {
 		// SAFETY: `iterator` is live; NULL signals exhaustion or error.
 		let item = unsafe { abi::pon_iter_next(iterator, ptr::null_mut()) };
 		if item.is_null() {
+			// `pon_iter_next` signals exhaustion by raising a StopIteration.
 			if abi::exc::pending_exception_is("StopIteration") {
 				pon_err_clear();
-				break;
-			}
-			if crate::thread_state::pon_err_occurred() {
+			} else if crate::thread_state::pon_err_occurred() {
 				return Err(());
 			}
-			break;
+			return Ok(());
 		}
-		out.push_back(untag(item));
-	}
-	Ok(out)
-}
-
-fn trim_to_maxlen(deque: &mut PyDeque, from_left: bool) {
-	if let Some(maxlen) = deque.maxlen {
-		while deque.entries.len() > maxlen {
-			if from_left {
-				deque.entries.pop_front();
-			} else {
-				deque.entries.pop_back();
-			}
+		// As above, nothing changes when nothing can be kept.
+		if deque.maxlen != Some(0) {
+			deque.push(untag(item), left);
 		}
 	}
 }
@@ -399,17 +542,12 @@ unsafe extern "C" fn deque_new(
 			None => return raise_type_error("an integer is required"),
 		},
 	};
-	let entries = match iterable {
-		None => VecDeque::new(),
-		Some(value) if value == none() => VecDeque::new(),
-		Some(value) => match collect_iterable(value) {
-			Ok(entries) => entries,
-			Err(()) => return ptr::null_mut(),
-		},
-	};
-	let object = alloc_deque(entries, maxlen);
-	if let Some(deque) = unsafe { as_deque(object) } {
-		trim_to_maxlen(deque, true);
+	let object = alloc_deque(maxlen);
+	if let (Some(deque), Some(iterable)) = (unsafe { as_deque(object) }, iterable)
+		&& iterable != none()
+		&& extend_deque(deque, iterable, false).is_err()
+	{
+		return ptr::null_mut();
 	}
 	object
 }
@@ -458,9 +596,8 @@ unsafe extern "C" fn deque_repr(object: *mut PyObject) -> *mut PyObject {
 	};
 	let mut out = String::from("deque([");
 	// A snapshot: an element's `__repr__` may change the deque.
-	let entries = deque.entries.iter().copied().collect::<Vec<_>>();
-	let _entries_guard = abi::scoped_roots(&entries as *const _);
-	for (index, &entry) in entries.iter().enumerate() {
+	let snapshot = Snapshot::new(deque);
+	for (index, &entry) in snapshot.entries.iter().enumerate() {
 		if index > 0 {
 			out.push_str(", ");
 		}
@@ -479,14 +616,14 @@ unsafe extern "C" fn deque_repr(object: *mut PyObject) -> *mut PyObject {
 
 unsafe extern "C" fn deque_bool(object: *mut PyObject) -> c_int {
 	match unsafe { as_deque(object) } {
-		Some(deque) => c_int::from(!deque.entries.is_empty()),
+		Some(deque) => c_int::from(!deque.lock().entries.is_empty()),
 		None => -1,
 	}
 }
 
 unsafe extern "C" fn deque_len_slot(object: *mut PyObject) -> isize {
 	match unsafe { as_deque(object) } {
-		Some(deque) => deque.entries.len() as isize,
+		Some(deque) => deque.lock().entries.len() as isize,
 		None => -1,
 	}
 }
@@ -495,12 +632,15 @@ unsafe extern "C" fn deque_item_slot(object: *mut PyObject, index: isize) -> *mu
 	let Some(deque) = (unsafe { as_deque(object) }) else {
 		return fail("deque receiver is invalid");
 	};
-	let len = deque.entries.len() as isize;
-	let index = if index < 0 { index + len } else { index };
-	if index < 0 || index >= len {
-		return raise_index_error("deque index out of range");
-	}
-	deque.entries[index as usize]
+	let entry = {
+		let state = deque.lock();
+		let len = state.entries.len() as isize;
+		let index = if index < 0 { index + len } else { index };
+		usize::try_from(index)
+			.ok()
+			.and_then(|index| state.entries.get(index).copied())
+	};
+	entry.unwrap_or_else(|| raise_index_error("deque index out of range"))
 }
 
 unsafe extern "C" fn deque_iter(object: *mut PyObject) -> *mut PyObject {
@@ -525,33 +665,77 @@ unsafe extern "C" fn identity_iter(object: *mut PyObject) -> *mut PyObject {
 	object
 }
 
+/// `type(iter(d))(d, index=0)`, which skips the first `index` entries. Without
+/// it, a call made an iterator without a deque, and advancing that crashed.
+unsafe extern "C" fn deque_iter_new(
+	cls: *mut PyType,
+	args: *mut PyObject,
+	_kwargs: *mut PyObject,
+) -> *mut PyObject {
+	let positional = match unsafe { crate::types::type_::positional_args_from_object(args) } {
+		Ok(positional) => positional,
+		Err(message) => return fail(message),
+	};
+	if positional.is_empty() || positional.len() > 2 {
+		return raise_type_error("a deque iterator takes a deque and an optional index");
+	}
+	let object = untag(positional[0]);
+	// SAFETY: Arguments are live objects.
+	if unsafe { as_deque(object) }.is_none() {
+		return raise_type_error("argument 1 must be collections.deque");
+	}
+	let skip = match positional.get(1) {
+		None => 0,
+		Some(&index) => match int_of(untag(index)) {
+			Some(index) => usize::try_from(index).unwrap_or(0),
+			None => return raise_type_error("an integer is required"),
+		},
+	};
+	let reverse = ptr::eq(cls, *DEQUE_REVERSE_ITER_TYPE as *mut PyType);
+	let object = alloc_deque_iter(cls, object.cast::<PyDeque>(), reverse);
+	if !object.is_null() {
+		// SAFETY: The call above returned a new iterator, which only this thread
+		// can reach.
+		let remaining = unsafe { &mut (*object.cast::<PyDequeIter>()).remaining };
+		*remaining.get_mut() = remaining.get_mut().saturating_sub(skip);
+	}
+	object
+}
+
 unsafe extern "C" fn deque_iter_next(object: *mut PyObject) -> *mut PyObject {
 	let object = untag(object);
 	if object.is_null() {
 		return fail("deque iterator receiver is NULL");
 	}
 	// SAFETY: Receiver is a live PyDequeIter allocated by `deque_iter`.
-	let iter = unsafe { &mut *object.cast::<PyDequeIter>() };
-	// SAFETY: The referenced deque is an immortal leaked box.
+	let iter = unsafe { &*object.cast::<PyDequeIter>() };
+	// SAFETY: `trace_deque_iter` keeps the deque alive.
 	let deque = unsafe { &*iter.deque };
-	let entry = if iter.reverse {
-		iter
-			.index
-			.checked_add(1)
-			.and_then(|offset| deque.entries.len().checked_sub(offset))
-			.and_then(|index| deque.entries.get(index))
+	let state = deque.lock();
+	let remaining = iter.remaining.load(Ordering::Relaxed);
+	// Like CPython, only a forward iterator reports a change after its end.
+	let entry = if state.version != iter.version && !(iter.reverse && remaining == 0) {
+		iter.remaining.store(0, Ordering::Relaxed);
+		Err(())
+	} else if remaining == 0 {
+		Ok(None)
 	} else {
-		deque.entries.get(iter.index)
+		iter.remaining.store(remaining - 1, Ordering::Relaxed);
+		let index = if iter.reverse {
+			remaining - 1
+		} else {
+			state.entries.len() - remaining
+		};
+		Ok(state.entries.get(index).copied())
 	};
+	drop(state);
 	match entry {
-		Some(&entry) => {
-			iter.index += 1;
-			entry
-		},
+		Ok(Some(entry)) => entry,
 		// Typed StopIteration: consumers (`for`, `list`, the `in` fallback in
 		// `pon_contains`) distinguish exhaustion from failure by the pending
 		// exception's type.
-		None => unsafe { abi::exc::pon_raise_stop_iteration(ptr::null_mut()) },
+		Ok(None) => unsafe { abi::exc::pon_raise_stop_iteration(ptr::null_mut()) },
+		Err(()) => raise_mutated(),
 	}
 }
 
@@ -563,7 +747,7 @@ unsafe fn deque_receiver_and_args<'a>(
 	argv: *mut *mut PyObject,
 	argc: usize,
 	method: &str,
-) -> Result<(&'a mut PyDeque, &'a [*mut PyObject]), *mut PyObject> {
+) -> Result<(&'a PyDeque, &'a [*mut PyObject]), *mut PyObject> {
 	let Some(args) = (unsafe { arg_slice(argv, argc) }) else {
 		return Err(fail(format!("deque.{method} received a NULL argv pointer")));
 	};
@@ -584,8 +768,7 @@ unsafe extern "C" fn deque_append_method(argv: *mut *mut PyObject, argc: usize) 
 	let &[value] = args else {
 		return raise_type_error("append() takes exactly one argument");
 	};
-	deque.entries.push_back(untag(value));
-	trim_to_maxlen(deque, true);
+	deque.push(untag(value), false);
 	none()
 }
 
@@ -600,8 +783,7 @@ unsafe extern "C" fn deque_appendleft_method(
 	let &[value] = args else {
 		return raise_type_error("appendleft() takes exactly one argument");
 	};
-	deque.entries.push_front(untag(value));
-	trim_to_maxlen(deque, false);
+	deque.push(untag(value), true);
 	none()
 }
 
@@ -613,13 +795,10 @@ unsafe extern "C" fn deque_extend_method(argv: *mut *mut PyObject, argc: usize) 
 	let &[iterable] = args else {
 		return raise_type_error("extend() takes exactly one argument");
 	};
-	let items = match collect_iterable(untag(iterable)) {
-		Ok(items) => items,
-		Err(()) => return ptr::null_mut(),
-	};
-	deque.entries.extend(items);
-	trim_to_maxlen(deque, true);
-	none()
+	match extend_deque(deque, untag(iterable), false) {
+		Ok(()) => none(),
+		Err(()) => ptr::null_mut(),
+	}
 }
 
 unsafe extern "C" fn deque_extendleft_method(
@@ -633,15 +812,10 @@ unsafe extern "C" fn deque_extendleft_method(
 	let &[iterable] = args else {
 		return raise_type_error("extendleft() takes exactly one argument");
 	};
-	let items = match collect_iterable(untag(iterable)) {
-		Ok(items) => items,
-		Err(()) => return ptr::null_mut(),
-	};
-	for item in items {
-		deque.entries.push_front(item);
+	match extend_deque(deque, untag(iterable), true) {
+		Ok(()) => none(),
+		Err(()) => ptr::null_mut(),
 	}
-	trim_to_maxlen(deque, false);
-	none()
 }
 
 unsafe extern "C" fn deque_pop_method(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
@@ -652,10 +826,15 @@ unsafe extern "C" fn deque_pop_method(argv: *mut *mut PyObject, argc: usize) -> 
 	if !args.is_empty() {
 		return raise_type_error("pop() takes no arguments");
 	}
-	match deque.entries.pop_back() {
-		Some(value) => value,
-		None => raise_index_error("pop from an empty deque"),
-	}
+	let popped = {
+		let mut state = deque.lock();
+		let popped = state.entries.pop_back();
+		if popped.is_some() {
+			state.changed();
+		}
+		popped
+	};
+	popped.unwrap_or_else(|| raise_index_error("pop from an empty deque"))
 }
 
 unsafe extern "C" fn deque_popleft_method(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
@@ -666,10 +845,15 @@ unsafe extern "C" fn deque_popleft_method(argv: *mut *mut PyObject, argc: usize)
 	if !args.is_empty() {
 		return raise_type_error("popleft() takes no arguments");
 	}
-	match deque.entries.pop_front() {
-		Some(value) => value,
-		None => raise_index_error("pop from an empty deque"),
-	}
+	let popped = {
+		let mut state = deque.lock();
+		let popped = state.entries.pop_front();
+		if popped.is_some() {
+			state.changed();
+		}
+		popped
+	};
+	popped.unwrap_or_else(|| raise_index_error("pop from an empty deque"))
 }
 
 unsafe extern "C" fn deque_clear_method(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
@@ -680,7 +864,13 @@ unsafe extern "C" fn deque_clear_method(argv: *mut *mut PyObject, argc: usize) -
 	if !args.is_empty() {
 		return raise_type_error("clear() takes no arguments");
 	}
-	deque.entries.clear();
+	{
+		let mut state = deque.lock();
+		if !state.entries.is_empty() {
+			state.entries.clear();
+			state.changed();
+		}
+	}
 	none()
 }
 
@@ -692,7 +882,7 @@ unsafe extern "C" fn deque_copy_method(argv: *mut *mut PyObject, argc: usize) ->
 	if !args.is_empty() {
 		return raise_type_error("copy() takes no arguments");
 	}
-	alloc_deque(deque.entries.clone(), deque.maxlen)
+	copy_deque(deque)
 }
 
 unsafe extern "C" fn deque_count_method(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
@@ -705,11 +895,14 @@ unsafe extern "C" fn deque_count_method(argv: *mut *mut PyObject, argc: usize) -
 	};
 	let needle = untag(needle);
 	let mut count = 0i64;
-	for &entry in &deque.entries {
+	let snapshot = Snapshot::new(deque);
+	for &entry in snapshot.entries.iter() {
 		match value_equal(entry, needle) {
-			Ok(true) => count += 1,
-			Ok(false) => {},
+			Ok(equal) => count += i64::from(equal),
 			Err(()) => return ptr::null_mut(),
+		}
+		if snapshot.changed_here() {
+			return raise_mutated();
 		}
 	}
 	// SAFETY: Runtime allocation helper.
@@ -725,15 +918,35 @@ unsafe extern "C" fn deque_remove_method(argv: *mut *mut PyObject, argc: usize) 
 		return raise_type_error("remove() takes exactly one argument");
 	};
 	let needle = untag(needle);
-	for index in 0..deque.entries.len() {
-		match value_equal(deque.entries[index], needle) {
-			Ok(true) => {
-				deque.entries.remove(index);
-				return none();
-			},
-			Ok(false) => {},
-			Err(()) => return ptr::null_mut(),
+	'search: loop {
+		let snapshot = Snapshot::new(deque);
+		for (index, &entry) in snapshot.entries.iter().enumerate() {
+			let equal = match value_equal(entry, needle) {
+				Ok(equal) => equal,
+				Err(()) => return ptr::null_mut(),
+			};
+			if snapshot.changed_here() {
+				return raise_index_error("deque mutated during iteration");
+			}
+			if !equal {
+				continue;
+			}
+			let mut state = deque.lock();
+			let position = if state.version == snapshot.version {
+				Some(index)
+			} else {
+				// Another thread moved or removed the entry.
+				state.entries.iter().position(|&other| other == entry)
+			};
+			let Some(position) = position else {
+				continue 'search;
+			};
+			state.entries.remove(position);
+			state.changed();
+			drop(state);
+			return none();
 		}
+		break;
 	}
 	abi::exc::raise_kind_error_text(ExceptionKind::ValueError, "deque.remove(x): x not in deque")
 }
@@ -753,12 +966,16 @@ unsafe extern "C" fn deque_rotate_method(argv: *mut *mut PyObject, argc: usize) 
 			None => return raise_type_error("an integer is required"),
 		},
 	};
-	let len = deque.entries.len();
-	if len == 0 {
-		return none();
+	{
+		let mut state = deque.lock();
+		let len = state.entries.len();
+		if len > 1 {
+			state
+				.entries
+				.rotate_right(steps.rem_euclid(len as i64) as usize);
+			state.changed();
+		}
 	}
-	let steps = steps.rem_euclid(len as i64) as usize;
-	deque.entries.rotate_right(steps);
 	none()
 }
 
@@ -795,35 +1012,31 @@ unsafe extern "C" fn deque_richcmp_slot(
 		_ => return unsafe { abi::pon_not_implemented() },
 	};
 	let (lhs, rhs) = (untag(left), untag(right));
-	if unsafe { as_deque(lhs).is_none() || as_deque(rhs).is_none() } {
+	let (Some(lhs), Some(rhs)) = (unsafe { (as_deque(lhs), as_deque(rhs)) }) else {
 		// SAFETY: Singleton accessor.
 		return unsafe { abi::pon_not_implemented() };
-	}
-	let (lhs, rhs) = (lhs.cast::<PyDeque>(), rhs.cast::<PyDeque>());
-	let equal = if lhs == rhs {
+	};
+	let equal = if ptr::eq(lhs, rhs) {
 		true
 	} else {
-		// Snapshots: `value_equal` re-enters Python, which may mutate either
-		// deque mid-comparison.
-		// SAFETY: Both layouts were proved by `as_deque` above.
-		let a = unsafe { (*lhs).entries.iter().copied().collect::<Vec<_>>() };
-		let b = unsafe { (*rhs).entries.iter().copied().collect::<Vec<_>>() };
-		if a.len() == b.len() {
-			let mut all = true;
-			for (x, y) in a.into_iter().zip(b) {
-				match value_equal(x, y) {
-					Ok(true) => {},
-					Ok(false) => {
-						all = false;
-						break;
-					},
-					Err(()) => return ptr::null_mut(),
-				}
+		let (a, b) = (Snapshot::new(lhs), Snapshot::new(rhs));
+		let mut equal = a.entries.len() == b.entries.len();
+		for (&x, &y) in a.entries.iter().zip(b.entries.iter()) {
+			if !equal {
+				break;
 			}
-			all
-		} else {
-			false
+			if a.changed_here() || b.changed_here() {
+				return raise_mutated();
+			}
+			equal = match value_equal(x, y) {
+				Ok(equal) => equal,
+				Err(()) => return ptr::null_mut(),
+			};
 		}
+		if equal && (a.changed_here() || b.changed_here()) {
+			return raise_mutated();
+		}
+		equal
 	};
 	// SAFETY: Boolean constant allocator.
 	unsafe { abi::pon_const_bool(c_int::from(equal == want_equal)) }
@@ -837,13 +1050,16 @@ unsafe extern "C" fn deque_contains_slot(object: *mut PyObject, item: *mut PyObj
 		return -1;
 	};
 	let needle = untag(item);
-	// Snapshot: `value_equal` re-enters Python, which may mutate the deque.
-	let entries = deque.entries.iter().copied().collect::<Vec<_>>();
-	for entry in entries {
+	let snapshot = Snapshot::new(deque);
+	for &entry in snapshot.entries.iter() {
 		match value_equal(entry, needle) {
 			Ok(true) => return 1,
 			Ok(false) => {},
 			Err(()) => return -1,
+		}
+		if snapshot.changed_here() {
+			raise_mutated();
+			return -1;
 		}
 	}
 	0
@@ -860,7 +1076,8 @@ unsafe extern "C" fn deque_index_method(argv: *mut *mut PyObject, argc: usize) -
 		return raise_type_error("index() takes 1 to 3 arguments");
 	}
 	let needle = untag(args[0]);
-	let len = deque.entries.len() as i64;
+	let snapshot = Snapshot::new(deque);
+	let len = snapshot.entries.len() as i64;
 	let mut bounds = [0i64, len];
 	for (slot, &value) in bounds.iter_mut().zip(&args[1..]) {
 		let Some(mut index) = int_of(untag(value)) else {
@@ -872,14 +1089,15 @@ unsafe extern "C" fn deque_index_method(argv: *mut *mut PyObject, argc: usize) -
 		*slot = index.clamp(0, len);
 	}
 	let [start, stop] = bounds;
-	// Snapshot: `value_equal` re-enters Python, which may mutate the deque.
-	let entries = deque.entries.iter().copied().collect::<Vec<_>>();
 	for index in start..stop {
-		match value_equal(entries[index as usize], needle) {
+		match value_equal(snapshot.entries[index as usize], needle) {
 			// SAFETY: Runtime allocation helper.
 			Ok(true) => return unsafe { abi::pon_const_int(index) },
 			Ok(false) => {},
 			Err(()) => return ptr::null_mut(),
+		}
+		if snapshot.changed_here() {
+			return raise_mutated();
 		}
 	}
 	abi::exc::raise_kind_error_text(ExceptionKind::ValueError, "deque.index(x): x not in deque")

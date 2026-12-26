@@ -1477,8 +1477,9 @@ unsafe extern "C" fn math_fsum(argv: *mut *mut PyObject, argc: usize) -> *mut Py
 		Ok(args) => args,
 		Err(error) => return error,
 	};
+	let whole = crate::native::collections::stable_iterable(seq);
 	// SAFETY: `pon_get_iter` self-normalizes its argument.
-	let iter = unsafe { pon_get_iter(seq, ptr::null_mut()) };
+	let iter = unsafe { pon_get_iter(whole, ptr::null_mut()) };
 	if iter.is_null() {
 		return ptr::null_mut();
 	}
@@ -1688,8 +1689,9 @@ unsafe extern "C" fn math_hypot(argv: *mut *mut PyObject, argc: usize) -> *mut P
 
 /// Drains an iterable into a Vec of raw items.
 unsafe fn collect_items(object: *mut PyObject) -> Result<Vec<*mut PyObject>, *mut PyObject> {
+	let whole = crate::native::collections::stable_iterable(object);
 	// SAFETY: `pon_get_iter` self-normalizes its argument.
-	let iter = unsafe { pon_get_iter(object, ptr::null_mut()) };
+	let iter = unsafe { pon_get_iter(whole, ptr::null_mut()) };
 	if iter.is_null() {
 		return Err(ptr::null_mut());
 	}
@@ -1772,13 +1774,15 @@ unsafe extern "C" fn math_sumprod(argv: *mut *mut PyObject, argc: usize) -> *mut
 		Ok(args) => args,
 		Err(error) => return error,
 	};
+	let whole = crate::native::collections::stable_iterable(p);
 	// SAFETY: `pon_get_iter` self-normalizes its argument.
-	let p_it = unsafe { pon_get_iter(p, ptr::null_mut()) };
+	let p_it = unsafe { pon_get_iter(whole, ptr::null_mut()) };
 	if p_it.is_null() {
 		return ptr::null_mut();
 	}
+	let whole = crate::native::collections::stable_iterable(q);
 	// SAFETY: Same contract as above.
-	let q_it = unsafe { pon_get_iter(q, ptr::null_mut()) };
+	let q_it = unsafe { pon_get_iter(whole, ptr::null_mut()) };
 	if q_it.is_null() {
 		return ptr::null_mut();
 	}
@@ -1912,8 +1916,9 @@ unsafe extern "C" fn math_prod(argv: *mut *mut PyObject, argc: usize) -> *mut Py
 	} else {
 		ProdState::Int(BigInt::one())
 	};
+	let whole = crate::native::collections::stable_iterable(args[0]);
 	// SAFETY: `pon_get_iter` self-normalizes its argument.
-	let iter = unsafe { pon_get_iter(args[0], ptr::null_mut()) };
+	let iter = unsafe { pon_get_iter(whole, ptr::null_mut()) };
 	if iter.is_null() {
 		return ptr::null_mut();
 	}

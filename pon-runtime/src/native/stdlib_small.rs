@@ -392,7 +392,8 @@ unsafe extern "C" fn functools_reduce(argv: *mut *mut PyObject, argc: usize) -> 
 	}
 	let function = crate::tag::untag_arg(args[0]);
 	let iterable = crate::tag::untag_arg(args[1]);
-	let iterator = unsafe { pon_get_iter(iterable, ptr::null_mut()) };
+	let whole = crate::native::collections::stable_iterable(iterable);
+	let iterator = unsafe { pon_get_iter(whole, ptr::null_mut()) };
 	if iterator.is_null() {
 		return ptr::null_mut();
 	}

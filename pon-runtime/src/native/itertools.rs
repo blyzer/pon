@@ -234,7 +234,8 @@ unsafe fn collect_iterable(
 	object: *mut PyObject,
 	function_name: &str,
 ) -> Result<Vec<*mut PyObject>, ()> {
-	let iter = unsafe { get_iter_checked(object, function_name) };
+	let whole = crate::native::collections::stable_iterable(object);
+	let iter = unsafe { get_iter_checked(whole, function_name) };
 	if iter.is_null() {
 		return Err(());
 	}

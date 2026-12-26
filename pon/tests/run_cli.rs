@@ -685,6 +685,162 @@ fn run_keeps_exceptions_during_collections() {
 	}
 }
 
+/// Threads could change one deque at once and corrupt it, and a comparison that
+/// changed the deque being searched left the search on freed memory.
+#[test]
+fn a_deque_survives_threads_and_changes_during_searches() {
+	let source = r#"
+import functools, gc, itertools, math, queue, threading, time
+from collections import deque
+
+def run(*functions):
+    failed = []
+    def guard(function):
+        try:
+            function()
+        except BaseException as error:
+            failed.append(error)
+    threads = [threading.Thread(target=guard, args=(f,)) for f in functions]
+    for thread in threads: thread.start()
+    for thread in threads: thread.join()
+    if failed: raise failed[0]
+
+# No item is lost or made up.
+shared = deque()
+def add(base):
+    for i in range(base, base + 1500):
+        (shared.append if i % 2 else shared.appendleft)(i)
+run(*[lambda base=base: add(base) for base in range(0, 6000, 1500)])
+assert sorted(shared) == list(range(6000))
+
+taken = [[], [], []]
+def take(into, source=shared):
+    try:
+        while True:
+            into.append(source.popleft() if len(into) % 2 else source.pop())
+    except IndexError:
+        pass
+run(*[lambda into=into: take(into) for into in taken])
+assert sorted(sum(taken, [])) == list(range(6000)) and not shared
+
+# Every other operation, against threads that change the deque.
+busy = deque(range(50), 80)
+stop = threading.Event()
+def change():
+    for i in range(300):
+        busy.append(i); busy.rotate(3); busy.extend((i, i)); busy.extendleft([i])
+        for remove in (busy.popleft, busy.pop):
+            try:
+                remove()
+            except IndexError:
+                pass
+        if i % 100 == 0: busy.clear()
+    stop.set()
+def look():
+    while not stop.is_set():
+        assert len(busy) <= 80 and len(busy.copy()) <= 80
+        repr(busy)
+        # Another thread's changes never make these fail.
+        assert -1 not in busy and busy.count(-1) == 0 and busy != deque([-1])
+        for whole in (list, sorted, deque, sum, set, [].extend, set().update, set().union,
+                      math.fsum, itertools.product, lambda d: functools.reduce(max, d, 0)):
+            whole(busy)
+        for search in (busy.index, busy.remove):
+            try:
+                search(-1)
+                assert False, "found"
+            except ValueError:
+                pass
+        try:
+            for item in busy: pass
+        except RuntimeError as error:
+            assert "mutated" in str(error)
+def collect():
+    while not stop.is_set():
+        gc.collect()
+        time.sleep(0.02)
+run(change, change, look, collect)
+
+simple = queue.SimpleQueue()
+got = []
+run(*[lambda: [simple.put(i) for i in range(500)]] * 2, *[lambda: got.extend([simple.get() for _ in range(500)])] * 2)
+assert sorted(got) == sorted(list(range(500)) * 2)
+
+# A comparison that changes the deque.
+class Changes:
+    def __init__(self, how, result): self.how, self.result = how, result
+    def __eq__(self, other):
+        self.how(d)
+        return self.result
+def outcome(action):
+    try:
+        return action()
+    except Exception as error:
+        return type(error).__name__
+def grow(d): d.extend([0] * 2000)
+results = []
+for how in (grow, lambda d: d.clear()):
+    for result in (False, True):
+        for action in (lambda: d.count(1), lambda: d.index(1), lambda: d.remove(1), lambda: 1 in d):
+            d = deque([Changes(how, result), 5, 6])
+            results.append(outcome(action))
+missed, found = ["RuntimeError", "RuntimeError", "IndexError", "RuntimeError"], ["RuntimeError", 0, "IndexError", True]
+assert results == (missed + found) * 2, results
+
+d = deque([1, 2, 3])
+for change in (lambda: d.append(4), d.popleft, lambda: d.rotate(1), d.clear):
+    for start in (iter, reversed):
+        d.extend([1, 2, 3])
+        walk = start(d)
+        next(walk)
+        change()
+        assert outcome(lambda: next(walk)) == "RuntimeError"
+
+d = deque(range(5))
+for walk, expected in ((iter(d), [0, 1, 2, 3, 4]), (reversed(d), [4, 3, 2, 1, 0])):
+    make = type(walk)
+    assert list(make(d)) == expected and list(make(d, 2)) == expected[2:]
+    assert list(make(d, 9)) == [] and list(make(d, -1)) == expected
+    assert outcome(lambda: make([1])) == outcome(make) == "TypeError"
+
+d = deque([1])
+walk = reversed(d)
+d.extend(walk)
+assert d == deque([1, 1]) and next(walk, "end") == "end"
+d = deque(maxlen=0)
+walk = iter(d)
+d.extend([1])
+d.extend(deque([1]))
+d.extendleft(deque([1]))
+assert next(walk, "end") == "end"
+
+# The collector sees items while a deque is being filled.
+def items():
+    for i in range(400):
+        [[j] for j in range(5)]
+        yield [i, str(i) * 3]
+    raise KeyError
+kept = deque()
+assert outcome(lambda: kept.extend(items())) == "KeyError"
+assert [item for item in kept] == [[i, str(i) * 3] for i in range(400)]
+d = deque([1, 2, 3], 4)
+d.extend(d)
+assert d == deque([3, 1, 2, 3]) and deque(iter(range(10)), 0) == deque()
+"#;
+	assert_script_passes("pon-deque", source);
+	let dir = TempDir::new("pon-deque-gc");
+	let script = dir.path().join("deque.py");
+	fs::write(&script, source).expect("write deque fixture");
+	let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+		.arg("run")
+		.arg(&script)
+		.env("PON_GC_POISON", "1")
+		.env("PON_GC_STRESS", "200")
+		.output()
+		.expect("run pon deque fixture");
+	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
 /// `+=` and `*=` made a new object, so other references kept the old value.
 /// Growing a viewed buffer freed the memory its memoryview pointed at.
 const INPLACE_BUFFERS: &str = r#"

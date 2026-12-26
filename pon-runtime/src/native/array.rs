@@ -507,8 +507,9 @@ fn element_count(array: &PyArrayObject) -> usize {
 /// Drains a Python iterable, converting every element for `typecode`.
 /// On `Err` the exception is already set.
 fn collect_converted(typecode: u8, iterable: *mut PyObject) -> Result<Vec<u8>, ()> {
+	let whole = crate::native::collections::stable_iterable(iterable);
 	// SAFETY: Iterator helpers follow the NULL-sentinel error contract.
-	let iterator = unsafe { abi::pon_get_iter(iterable, ptr::null_mut()) };
+	let iterator = unsafe { abi::pon_get_iter(whole, ptr::null_mut()) };
 	if iterator.is_null() {
 		return Err(());
 	}
