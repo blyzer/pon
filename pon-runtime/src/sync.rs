@@ -319,16 +319,59 @@ pub fn enter_blocking_region() {
 ///
 /// The call is nesting-safe.  If a collector requested a stop while the native
 /// wait was finishing, this function immediately runs the safepoint slow path
-/// before returning to Python execution.
+/// before returning to Python execution. It leaves pending signals to the next
+/// poll, because it could not report that a handler raised.
 pub fn leave_blocking_region() -> Result<(), &'static str> {
 	let result = {
 		let mut state = thread_state_lock();
 		state.leave_gc_safe_region()
 	};
 	if result.is_ok() {
-		safepoint_poll();
+		park_for_collection();
 	}
 	result
+}
+
+/// Waits on `condvar` in a blocking region, for `timeout` at most, then runs
+/// `after` with the lock still held. Wake-ups may be spurious.
+///
+/// Fails if a Python signal handler raised, with its exception pending. Only
+/// the main thread runs handlers, so only it wakes up regularly to look for
+/// signals.
+pub(crate) fn wait_interruptibly<T>(
+	condvar: &std::sync::Condvar,
+	guard: std::sync::MutexGuard<'_, T>,
+	timeout: Option<core::time::Duration>,
+	after: impl FnOnce(&mut T),
+) -> Result<(), ()> {
+	const SIGNAL_INTERVAL: core::time::Duration = core::time::Duration::from_millis(50);
+	let timeout = if crate::native::signal::running_on_main_thread() {
+		Some(timeout.map_or(SIGNAL_INTERVAL, |timeout| timeout.min(SIGNAL_INTERVAL)))
+	} else {
+		timeout
+	};
+	enter_blocking_region();
+	let mut guard = if let Some(timeout) = timeout {
+		condvar
+			.wait_timeout(guard, timeout)
+			.unwrap_or_else(|poison| poison.into_inner())
+			.0
+	} else {
+		condvar
+			.wait(guard)
+			.unwrap_or_else(|poison| poison.into_inner())
+	};
+	after(&mut guard);
+	// Leaving the region can park this thread for a collection, which other
+	// threads must be able to reach without this lock.
+	drop(guard);
+	let left = leave_blocking_region();
+	debug_assert!(left.is_ok());
+	if safepoint_poll() == 0 {
+		Ok(())
+	} else {
+		Err(())
+	}
 }
 
 /// RAII helper for native waits with a lexical blocking scope.
@@ -373,6 +416,12 @@ pub fn safepoint_poll() -> i32 {
 	{
 		status = -1;
 	}
+	park_for_collection();
+	status
+}
+
+/// Waits here while another thread that has asked for a stop collects garbage.
+fn park_for_collection() {
 	if pon_gc::gc_stop_requested() && !pon_gc::current_thread_is_collecting() {
 		let mut marker = 0usize;
 		{
@@ -386,7 +435,6 @@ pub fn safepoint_poll() -> i32 {
 			state.leave_gc_safe_region()
 		};
 	}
-	status
 }
 
 /// AoT-visible generated-code safepoint helper.

@@ -697,9 +697,8 @@ unsafe extern "C" fn py_module_add_object(
 		pon_err_set("PyModule_AddObject name is not valid UTF-8".to_owned());
 		return -1;
 	};
-	let module = module.cast::<crate::import::PyModuleObject>();
-	let module_name = unsafe { (*module).name };
-	if crate::import::store_module_attr(module_name, intern(&attr), value) {
+	// Another module may have the same name by now.
+	if crate::import::store_module_object_attr(module, intern(&attr), value) {
 		unpin_object(original_value);
 		0
 	} else {

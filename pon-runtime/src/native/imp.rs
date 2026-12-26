@@ -28,9 +28,8 @@
 //! - `source_hash` is the real keyed SipHash-1-3 from CPython's `_Py_KeyedHash`
 //!   (k0 = key, k1 = 0), byte-for-byte comparable with CPython pycs;
 //!   `pyc_magic_number_token` carries the CPython 3.14 value;
-//! - the import lock is a recursion counter: pon executes imports on one
-//!   thread, but `lock_held`/`acquire_lock`/`release_lock` keep CPython's
-//!   observable protocol (RuntimeError on over-release).
+//! - the import lock is reentrant and protects importlib's own tables; pon's
+//!   imports wait for each other per module instead (`crate::import`);
 //!
 //! `_warnings`: CPython 3.14 keeps all warnings state (filters, registries,
 //! context) in `Lib/_py_warnings.py`; the C `_warnings` module accelerates
@@ -46,7 +45,7 @@
 use std::{
 	path::PathBuf,
 	ptr,
-	sync::atomic::{AtomicI64, Ordering},
+	sync::{Condvar, LazyLock, Mutex, MutexGuard},
 };
 
 use num_traits::ToPrimitive;
@@ -67,8 +66,9 @@ type BuiltinFn = unsafe extern "C" fn(*mut *mut PyObject, usize) -> *mut PyObjec
 /// `MAGIC_NUMBER` with the `\r\n` guard bytes in the high half).
 const PYC_MAGIC_NUMBER_TOKEN: i64 = 168_627_755; // 0x0A0D_0E2B
 
-/// Import-lock recursion depth (single import thread; protocol fidelity only).
-static IMPORT_LOCK_DEPTH: AtomicI64 = AtomicI64::new(0);
+/// Owning thread and recursion depth of the import lock.
+static IMPORT_LOCK: LazyLock<(Mutex<Option<(usize, usize)>>, Condvar)> =
+	LazyLock::new(Default::default);
 
 // ---------------------------------------------------------------------------
 // Shared small helpers
@@ -178,24 +178,54 @@ fn no_such_frozen_object(name: &str) -> *mut PyObject {
 }
 
 // ---------------------------------------------------------------------------
-// Import lock (recursion counter)
+// Import lock
+
+fn import_lock_owner() -> MutexGuard<'static, Option<(usize, usize)>> {
+	IMPORT_LOCK
+		.0
+		.lock()
+		.unwrap_or_else(|poison| poison.into_inner())
+}
 
 unsafe extern "C" fn acquire_lock_entry(_argv: *mut *mut PyObject, _argc: usize) -> *mut PyObject {
-	IMPORT_LOCK_DEPTH.fetch_add(1, Ordering::SeqCst);
-	none()
+	let me = crate::thread::current_thread_key();
+	loop {
+		let mut owner = import_lock_owner();
+		match *owner {
+			None => {
+				*owner = Some((me, 1));
+				return none();
+			},
+			Some((thread, depth)) if thread == me => {
+				*owner = Some((me, depth + 1));
+				return none();
+			},
+			Some(_) => {},
+		}
+		if crate::sync::wait_interruptibly(&IMPORT_LOCK.1, owner, None, |_| ()).is_err() {
+			return ptr::null_mut();
+		}
+	}
 }
 
 unsafe extern "C" fn release_lock_entry(_argv: *mut *mut PyObject, _argc: usize) -> *mut PyObject {
-	let previous = IMPORT_LOCK_DEPTH.fetch_sub(1, Ordering::SeqCst);
-	if previous <= 0 {
-		IMPORT_LOCK_DEPTH.fetch_add(1, Ordering::SeqCst);
+	let me = crate::thread::current_thread_key();
+	let mut owner = import_lock_owner();
+	let Some((_, depth)) = owner.filter(|&(thread, _)| thread == me) else {
+		drop(owner);
 		return raise_kind_error_text(ExceptionKind::RuntimeError, "not holding the import lock");
+	};
+	*owner = (depth > 1).then_some((me, depth - 1));
+	if owner.is_none() {
+		// Not `notify_one`: a signal handler may make the woken thread give up.
+		IMPORT_LOCK.1.notify_all();
 	}
+	drop(owner);
 	none()
 }
 
 unsafe extern "C" fn lock_held_entry(_argv: *mut *mut PyObject, _argc: usize) -> *mut PyObject {
-	bool_object(IMPORT_LOCK_DEPTH.load(Ordering::SeqCst) > 0)
+	bool_object(import_lock_owner().is_some())
 }
 
 // ---------------------------------------------------------------------------

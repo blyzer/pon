@@ -27,13 +27,27 @@ pub const TYPE_ID_FRAME: TypeId = TypeId(32);
 
 static FRAME_TYPE: LazyLock<Mutex<Option<usize>>> = LazyLock::new(|| Mutex::new(None));
 
+/// Defining module of a frame: its interned name, and the address of the
+/// immortal module object (0 if there was none).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrameModule {
+	pub name:   u32,
+	pub object: usize,
+}
+
+impl From<(u32, *mut PyObject)> for FrameModule {
+	fn from((name, object): (u32, *mut PyObject)) -> Self {
+		Self { name, object: object as usize }
+	}
+}
+
 /// One captured call-chain frame: interned name ids and a line number only,
 /// never GC pointers, so the side table roots no objects.
 #[derive(Clone, Copy)]
 pub struct FrameLink {
-	/// Interned defining-module name backing `f_globals`; `None` reads fall
-	/// back to the active module's namespace.
-	pub module: Option<u32>,
+	/// Defining module backing `f_globals`; `None` reads fall back to the
+	/// active module's namespace.
+	pub module: Option<FrameModule>,
 	/// Interned function name backing `f_code.co_name`; `None` is a module
 	/// toplevel frame (`"<module>"`).
 	pub name:   Option<u32>,
@@ -512,7 +526,7 @@ fn new_frame_globals_dict(frame: *mut PyObject) -> *mut PyObject {
 		// builtin_globals records the thread-state error on failure.
 		return unsafe { crate::dynexec::builtin_globals(ptr::null_mut(), 0) };
 	};
-	match crate::dynexec::module_namespace_dict(module) {
+	match crate::dynexec::module_namespace_dict(module.name, module.object as *mut PyObject) {
 		Ok(dict) => dict,
 		Err(message) => {
 			pon_err_set(message);
@@ -628,7 +642,7 @@ fn new_code_object(link: Option<FrameLink>) -> *mut PyObject {
 		Some(link) => Box::into_raw(Box::new(PyFrameCode {
 			header: PyObjectHeader::new(frame_code_type()),
 			name:   link.name,
-			module: link.module,
+			module: link.module.map(|module| module.name),
 		}))
 		.cast::<PyObject>(),
 	}

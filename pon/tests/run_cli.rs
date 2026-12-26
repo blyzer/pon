@@ -645,6 +645,46 @@ fn run_collects_in_loops_that_make_no_calls() {
 	run(&[("PON_GC_POISON", "1"), ("PON_GC_STRESS", "50")]);
 }
 
+/// A collection between a `raise` and its handler ran weakref callbacks, which
+/// cleared the exception on its way up.
+const CALLBACKS_DURING_EXCEPTIONS: &str = r#"
+import threading, weakref
+
+class Node: pass
+def fail(): raise KeyError("kept")
+
+lock = threading.RLock()
+seen, kept = [], []
+for _ in range(600):
+    node = Node()
+    node.me = node
+    kept.append(weakref.ref(node, seen.append))
+    del node
+    try:
+        with lock:
+            fail()
+    except KeyError as error:
+        assert error.args == ("kept",)
+print(len(seen) > 0)
+"#;
+
+#[test]
+fn run_keeps_exceptions_during_collections() {
+	let dir = TempDir::new("pon-run-exception-gc");
+	let script = dir.path().join("callbacks.py");
+	fs::write(&script, CALLBACKS_DURING_EXCEPTIONS).expect("write callback fixture");
+	for period in ["5", "7", "11"] {
+		let output = Command::new(env!("CARGO_BIN_EXE_pon"))
+			.arg("run")
+			.arg(&script)
+			.env("PON_GC_STRESS", period)
+			.output()
+			.expect("run pon callback fixture");
+		assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+		assert_eq!(String::from_utf8_lossy(&output.stdout), "True\n");
+	}
+}
+
 /// `+=` and `*=` made a new object, so other references kept the old value.
 /// Growing a viewed buffer freed the memory its memoryview pointed at.
 const INPLACE_BUFFERS: &str = r#"
@@ -1723,6 +1763,439 @@ assert a.tolist() == [1, 3]
 data = bytearray(b"abcd")
 data[::2] = b""
 assert data == b"bd"
+"#,
+	);
+}
+
+#[test]
+fn a_module_namespace_belongs_to_one_module() {
+	assert_script_passes(
+		"pon-module-namespaces",
+		r#"
+import _imp, importlib.util, os, signal, sys, threading, time
+
+sys.path.insert(0, os.getcwd())
+def module(name, source):
+    os.makedirs(os.path.dirname(name) or ".", exist_ok=True)
+    with open(name + ".py", "w") as file:
+        file.write(source)
+
+# An old copy of a module and its replacement do not share globals.
+module("twin", """kept = globals()
+value = "original"
+def store(**new): globals().update(new)
+def store_kept(**new): kept.update(new)
+def read(): return eval("value"), globals()["value"], value
+""")
+import twin as old
+del sys.modules["twin"]
+import twin as new
+old.store(value="old")
+assert old.read() == ("old",) * 3 and old.value == "old"
+old.store_kept(other=1)
+vars(old)["more"] = 2
+assert (old.other, old.more) == (1, 2)
+assert not hasattr(new, "other") and not hasattr(new, "more")
+assert new.read() == ("original",) * 3
+vars(old).clear()
+assert new.read() == ("original",) * 3
+new.store(value="new")
+assert sys.modules["twin"].value == "new"
+
+# The functions of a module that put another object in its place still work.
+module("proxied", """import sys
+value = "proxied"
+class Proxy:
+    evaluate = staticmethod(lambda source: eval(source))
+    def execute(self, source): exec(source, globals())
+sys.modules[__name__] = Proxy()
+""")
+import proxied
+proxied.execute("len = lambda _: value")
+assert (proxied.evaluate("value"), proxied.evaluate("len([])")) == ("proxied",) * 2
+assert len([1, 2]) == 2
+
+# Updating a namespace writes nothing but the new items.
+module("family/__init__", "kept = globals()\n")
+module("family/child", "")
+import family.child
+assert vars(family)["child"] is family.child
+del sys.modules["family.child"]
+import family.child
+family.kept.update(added=1)
+assert family.child is sys.modules["family.child"] and family.added == 1
+assert family.__spec__ is not None
+
+# So does replacing a submodule from its package.
+module("shelf/__init__", """import sys
+from . import book
+kept = book
+sys.modules[__name__ + ".book"] = object()
+""")
+module("shelf/book", """value = "book"
+def read(): return eval("value"), globals()["value"]
+""")
+import shelf.book
+assert shelf.kept.read() == ("book",) * 2
+
+# A module that comes back is still one namespace, under its own name.
+module("back", """import dataclasses, sys
+value = "back"
+def frame(): return sys._getframe().f_globals
+def store(new):
+    global value
+    value = new
+def make():
+    @dataclasses.dataclass
+    class Point:
+        x: int = 0
+    return Point
+""")
+import back as first
+del sys.modules["back"]
+import back as second
+sys.modules["back"] = first
+import back
+assert back is first and second is not first
+first.store("changed")
+assert first.frame()["value"] == "changed" and second.frame()["value"] == "back"
+assert first.frame() is vars(first)
+first.frame().setdefault("added", 1)
+assert first.added == 1 and not hasattr(second, "added")
+assert first.make().__init__.__module__ == "back"
+
+# setdefault() and pop() change the module as well.
+globals().setdefault("early", 1)
+globals().update(late=2)
+assert (early, late) == (1, 2)
+globals().pop("early")
+try:
+    early
+    assert False, "still bound"
+except NameError:
+    pass
+
+# `import a.b` binds `a`, also after `a` was forgotten.
+del sys.modules["family"]
+import family.child
+assert family.__name__ == "family"
+
+# Timeouts that no wait can have.
+free = threading.Lock()
+done = threading.Thread(target=len, args=("",))
+done.start()
+for wait in (lambda time: free.acquire(True, time), done.join, time.sleep):
+    for timeout, error in ((float("inf"), OverflowError), (1e20, OverflowError), (float("nan"), ValueError)):
+        try:
+            wait(timeout)
+            assert False, "accepted"
+        except error:
+            pass
+assert not free.locked()
+
+# Handlers run before a wait returns, and can end it.
+seen = []
+def note(*args): seen.append(1)
+def fail(*args): raise KeyError("handler")
+if hasattr(signal, "setitimer"):
+    lock = threading.Lock()
+    lock.acquire()
+    idle = threading.Thread(target=time.sleep, args=(1,))
+    idle.start()
+    waits = [
+        lambda: lock.acquire(True, 0.2),
+        lambda: idle.join(0.2),
+        lambda: time.sleep(0.2),
+    ]
+    for wait in waits:
+        signal.signal(signal.SIGALRM, note)
+        signal.setitimer(signal.ITIMER_REAL, 0.05)
+        seen.clear()
+        wait()
+        assert seen == [1]
+        signal.signal(signal.SIGALRM, fail)
+        signal.setitimer(signal.ITIMER_REAL, 0.05)
+        try:
+            wait()
+            assert False, "not interrupted"
+        except KeyError:
+            pass
+
+    # A handler can use the lock that its thread is waiting for.
+    def use(*args):
+        time.sleep(0.4)
+        with shared: seen.append(1)
+    shared = threading.Lock()
+    shared.acquire()
+    signal.signal(signal.SIGALRM, use)
+    signal.setitimer(signal.ITIMER_REAL, 0.1)
+    threading.Timer(0.3, shared.release).start()
+    seen.clear()
+    with shared: assert seen == [1]
+
+    # A wait on a condition has its lock back when a handler raises.
+    condition = threading.Condition()
+    held = threading.Event()
+    def busy():
+        with condition:
+            condition.notify()
+            held.set()
+            time.sleep(0.4)
+    signal.signal(signal.SIGALRM, fail)
+    try:
+        with condition:
+            threading.Thread(target=busy).start()
+            signal.setitimer(signal.ITIMER_REAL, 0.2)
+            condition.wait()
+            time.sleep(0.1)
+        assert False, "not interrupted"
+    except KeyError:
+        pass
+
+    # A waiter that gives up leaves the import lock to the next one.
+    got = []
+    def second():
+        _imp.acquire_lock()
+        got.append(1)
+        _imp.release_lock()
+    held = threading.Event()
+    def holder():
+        _imp.acquire_lock()
+        held.set()
+        time.sleep(0.3)
+        _imp.release_lock()
+    threads = [threading.Thread(target=holder)]
+    threads[0].start()
+    held.wait()
+    threads.append(threading.Thread(target=second))
+    threads[1].start()
+    signal.setitimer(signal.ITIMER_REAL, 0.1)
+    try:
+        _imp.acquire_lock()
+        _imp.release_lock()
+    except KeyError:
+        try:
+            _imp.release_lock()
+        except RuntimeError:
+            pass
+    for thread in threads:
+        thread.join(20)
+    assert got == [1] and not _imp.lock_held()
+"#,
+	);
+}
+
+#[test]
+fn threads_import_and_define_classes_independently() {
+	assert_script_passes(
+		"pon-thread-imports",
+		r#"
+import builtins, importlib, os, sys, threading, time
+
+sys.path.insert(0, os.getcwd())
+def module(name, source):
+    os.makedirs(os.path.dirname(name) or ".", exist_ok=True)
+    with open(name + ".py", "w") as file:
+        file.write(source)
+
+def run(*targets):
+    errors = []
+    def guarded(target):
+        try:
+            target()
+        except BaseException as error:
+            errors.append(repr(error))
+    threads = [threading.Thread(target=guarded, args=(t,), daemon=True) for t in targets]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    assert not any(thread.is_alive() for thread in threads), "deadlock"
+    assert not errors, errors
+
+# Each module body uses its own globals, and so do other threads meanwhile.
+for k in range(4):
+    module(f"own{k}", f"""import time
+me = {k}
+seen = []
+for _ in range(10):
+    time.sleep(0.002)
+    seen.append(me)
+class C:
+    who = me
+def get(): return me
+""")
+def own(k):
+    def check():
+        m = __import__(f"own{k}")
+        assert m.__name__ == m.get.__module__ == m.C.__module__ == f"own{k}"
+        assert (m.me, set(m.seen), m.C.who, m.get()) == (k, {k}, k, k)
+    return check
+marker = "main"
+def reader():
+    for _ in range(300):
+        assert marker == "main"
+        time.sleep(0)
+run(*[own(k) for k in range(4)], reader)
+
+# A module is loaded once, and nobody sees it half-initialized.
+builtins.runs = 0
+module("shared", """import builtins, time
+builtins.runs += 1
+time.sleep(0.1)
+done = 1
+""")
+module("package/__init__", """import time
+from . import child
+time.sleep(0.1)
+done = 1
+""")
+module("package/child", "done = 1\n")
+def statement():
+    import shared
+    assert shared.done
+def from_import():
+    from shared import done
+def function():
+    assert importlib.import_module("shared").done
+def submodule():
+    import package.child
+    assert package.done
+run(*[statement, from_import, function, submodule] * 3)
+assert builtins.runs == 1
+
+# A failed import is tried again by the threads that waited for it.
+builtins.tries = 0
+module("flaky", """import builtins, time
+builtins.tries += 1
+time.sleep(0.05)
+if builtins.tries == 1: raise ImportError("first")
+""")
+failures = []
+def flaky():
+    try:
+        import flaky
+    except ImportError:
+        failures.append(1)
+run(*[flaky] * 4)
+assert (len(failures), builtins.tries) == (1, 2)
+
+# Threads that enter a cycle of imports at different places do not deadlock.
+for a, b in ("ab", "ba"):
+    module(f"cycle_{a}", f"import time\ntime.sleep(0.05)\nimport cycle_{b}\ndone = 1\n")
+    module(f"mixed_{a}", f"""import importlib, time
+time.sleep(0.05)
+importlib.import_module("mixed_{b}")
+done = 1
+""")
+run(*[lambda n=n: __import__(n) for n in ("cycle_a", "cycle_b", "mixed_a", "mixed_b")],
+    lambda: importlib.import_module("mixed_a"))
+assert all(sys.modules[n].done for n in ("cycle_a", "cycle_b", "mixed_a", "mixed_b"))
+
+# The same, with a package whose body imports its own submodule.
+for how in ("import cyclic.child", "importlib.import_module('cyclic.child')"):
+    module("cyclic/__init__", f"import importlib, time\ntime.sleep(0.05)\n{how}\ndone = 1\n")
+    module("cyclic/child", "import time\ntime.sleep(0.02)\ndone = 1\n")
+    for name in ("cyclic", "cyclic.child"):
+        sys.modules.pop(name, None)
+    run(lambda: __import__("cyclic"), lambda: importlib.import_module("cyclic.child"))
+    assert sys.modules["cyclic"].done and sys.modules["cyclic.child"].done
+
+# A submodule is not handed out by its package before it has loaded.
+module("lazy/__init__", "")
+module("lazy/child", "import time\ntime.sleep(0.2)\ndone = 1\n")
+import lazy
+def late():
+    while not hasattr(lazy, "child"):
+        time.sleep(0.001)
+    from lazy import child
+    assert child.done
+run(lambda: __import__("lazy.child"), late)
+
+# Re-importing a module never exposes one that is still loading.
+module("again", "a = b = c = d = 1\nlast = 1\n")
+def reload():
+    for _ in range(40):
+        sys.modules.pop("again", None)
+        import again
+        assert again.last
+run(*[reload] * 3)
+
+# A signal handler can interrupt the wait.
+module("slow", "import time\ntime.sleep(1.5)\ndone = 1\n")
+import signal
+class Interrupt(Exception): pass
+def interrupt(*args): raise Interrupt
+if hasattr(signal, "setitimer"):
+    loading = threading.Thread(target=lambda: __import__("slow"))
+    loading.start()
+    while "slow" not in sys.modules:
+        time.sleep(0.001)
+    previous = signal.signal(signal.SIGALRM, interrupt)
+    signal.setitimer(signal.ITIMER_REAL, 0.1)
+    try:
+        import slow
+        assert False, "not interrupted"
+    except Interrupt:
+        assert loading.is_alive()
+    signal.signal(signal.SIGALRM, previous)
+    loading.join()
+    import slow
+    assert slow.done
+
+# `globals()`, `eval` and `exec` use the module that defines the function, also
+# in a thread started by that module's body.
+module("spaces", """import threading
+value = "spaces"
+seen = []
+def look():
+    exec("made = value", globals())
+    globals()["stored"] = 1
+    seen.append((globals()["__name__"], eval("value"), made, stored))
+thread = threading.Thread(target=look)
+thread.start()
+thread.join()
+""")
+value = "main"
+import spaces
+spaces.look()
+assert spaces.seen == [("spaces", "spaces", "spaces", 1)] * 2, spaces.seen
+assert "made" not in globals() and "stored" not in globals()
+
+# Threads that evaluate in one module each get their own result, and share its
+# namespace safely.
+def evaluate(k):
+    def check():
+        for i in range(60):
+            assert eval(f"{k} + {i}") == k + i
+    return check
+run(*map(evaluate, (0, 1000, 2000)))
+namespaces = []
+def mutate(k):
+    def change():
+        space = vars(spaces)
+        namespaces.append(space)
+        for i in range(300):
+            setattr(spaces, f"x{k}_{i % 20}", i)
+            space[f"y{k}_{i % 20}"] = i
+            assert getattr(spaces, f"y{k}_{i % 20}") == i
+            assert not hasattr(spaces, "missing")
+            delattr(spaces, f"x{k}_{i % 20}")
+    return change
+run(*map(mutate, range(3)))
+assert all(space is vars(spaces) for space in namespaces)
+
+# Class bodies keep to their own thread.
+def classes(k):
+    def define():
+        for _ in range(100):
+            class C:
+                a = k
+                time.sleep(0)
+                b = a + 1
+            assert (C.a, C.b) == (k, k + 1)
+    return define
+run(*map(classes, (1, 100, 1000)))
 "#,
 	);
 }

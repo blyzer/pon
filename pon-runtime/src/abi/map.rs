@@ -1037,7 +1037,10 @@ pub unsafe extern "C" fn pon_dict_setdefault(
 		match unsafe { dict::dict_get(map, key) } {
 			Ok(Some(existing)) => existing,
 			Ok(None) => match unsafe { dict::dict_insert(map, key, value) } {
-				Ok(()) => value,
+				Ok(()) => {
+					crate::dynexec::sync_globals_dict_set(map, key, value);
+					value
+				},
 				Err(message) => null_error(message),
 			},
 			Err(message) => null_error(message),
@@ -1057,7 +1060,10 @@ pub unsafe extern "C" fn pon_dict_pop(
 	super::catch_object_helper(|| {
 		let _guard = crate::sync::begin_critical_section(map);
 		match unsafe { dict::dict_remove(map, key) } {
-			Ok(Some(value)) => value,
+			Ok(Some(value)) => {
+				crate::dynexec::sync_globals_dict_delete(map, key);
+				value
+			},
 			Ok(None) if !default.is_null() => default,
 			Ok(None) => raise_key_error(key),
 			Err(message) => null_error(message),

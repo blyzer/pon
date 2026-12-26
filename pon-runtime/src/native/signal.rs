@@ -199,7 +199,7 @@ fn pthread_self_word() -> usize {
 	unsafe { libc::pthread_self() as usize }
 }
 
-fn running_on_main_thread() -> bool {
+pub(crate) fn running_on_main_thread() -> bool {
 	let main = MAIN_THREAD_ID.load(Ordering::Relaxed);
 	main != 0 && pthread_self_word() == main
 }

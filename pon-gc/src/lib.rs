@@ -1899,6 +1899,8 @@ mod tests {
 
 	static BARRIER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+	/// Marking is on or off for the whole process, and objects allocated while
+	/// it is on survive a collection. So tests with a heap run one at a time.
 	fn reset_write_barrier_for_test() -> std::sync::MutexGuard<'static, ()> {
 		let guard = BARRIER_TEST_LOCK
 			.lock()
@@ -1947,6 +1949,7 @@ mod tests {
 
 	#[test]
 	fn classify_pointer_resolves_small_and_large_allocations() {
+		let _marking = reset_write_barrier_for_test();
 		let heap = Heap::new();
 		heap.register_type(TYPE_ID, type_info(1024, None));
 
@@ -1963,6 +1966,7 @@ mod tests {
 
 	#[test]
 	fn interior_pointer_resolves_to_allocation_start() {
+		let _marking = reset_write_barrier_for_test();
 		let heap = Heap::new();
 		heap.register_type(TYPE_ID, type_info(64, None));
 		let object = heap.alloc(64, TYPE_ID);
@@ -1975,6 +1979,7 @@ mod tests {
 
 	#[test]
 	fn tracing_marks_children_and_blackens_scanned_object() {
+		let _marking = reset_write_barrier_for_test();
 		let heap = Heap::new();
 		heap.register_type(TYPE_ID, GcTypeInfo {
 			size:     std::mem::size_of::<Node>(),
@@ -2005,6 +2010,7 @@ mod tests {
 
 	#[test]
 	fn allocation_returns_zeroed_aligned_memory() {
+		let _marking = reset_write_barrier_for_test();
 		let heap = Heap::new();
 		heap.register_type(TYPE_ID, type_info(32, None));
 
@@ -2021,6 +2027,7 @@ mod tests {
 
 	#[test]
 	fn freed_slot_memory_is_reused_and_zeroed() {
+		let _marking = reset_write_barrier_for_test();
 		let heap = Heap::new();
 		heap.register_type(TYPE_ID, type_info(32, None));
 
@@ -2044,6 +2051,7 @@ mod tests {
 
 	#[test]
 	fn root_preserves_allocation() {
+		let _marking = reset_write_barrier_for_test();
 		static FINALIZED: AtomicUsize = AtomicUsize::new(0);
 
 		unsafe extern "C" fn finalize(_object: *mut u8) {
@@ -2066,6 +2074,7 @@ mod tests {
 
 	#[test]
 	fn interior_pointer_root_preserves_allocation() {
+		let _marking = reset_write_barrier_for_test();
 		static FINALIZED: AtomicUsize = AtomicUsize::new(0);
 
 		unsafe extern "C" fn finalize(_object: *mut u8) {
@@ -2090,6 +2099,7 @@ mod tests {
 
 	#[test]
 	fn finalizer_roots_are_released_after_a_large_batch() {
+		let _marking = reset_write_barrier_for_test();
 		static FINALIZED: AtomicUsize = AtomicUsize::new(0);
 
 		unsafe extern "C" fn finalize(_object: *mut u8) {
@@ -2116,6 +2126,7 @@ mod tests {
 
 	#[test]
 	fn finalizer_runs_once_when_allocation_is_swept() {
+		let _marking = reset_write_barrier_for_test();
 		static FINALIZED: AtomicUsize = AtomicUsize::new(0);
 
 		unsafe extern "C" fn finalize(_object: *mut u8) {
@@ -2135,6 +2146,7 @@ mod tests {
 
 	#[test]
 	fn user_code_runs_before_anything_it_reaches_is_finalized() {
+		let _marking = reset_write_barrier_for_test();
 		const HOLDER: TypeId = TypeId(2);
 		const PAYLOAD: TypeId = TypeId(3);
 		static SEEN: AtomicUsize = AtomicUsize::new(0);
@@ -2192,6 +2204,7 @@ mod tests {
 
 	#[test]
 	fn finalizer_batch_releases_all_temporary_roots() {
+		let _marking = reset_write_barrier_for_test();
 		unsafe extern "C" fn finalize(_object: *mut u8) {}
 
 		let heap = Heap::new();
@@ -2211,6 +2224,7 @@ mod tests {
 	fn reachable_bytes_leave_out_young_and_finalizer_pending_garbage() {
 		unsafe extern "C" fn finalize(_object: *mut u8) {}
 
+		let _guard = reset_write_barrier_for_test();
 		let heap = Heap::new();
 		heap.register_type(TYPE_ID, type_info(16, Some(finalize)));
 		assert_eq!(heap.reachable_bytes(), 0);
@@ -2231,6 +2245,7 @@ mod tests {
 
 	#[test]
 	fn stats_group_allocations_by_type_and_describe_interior_pointers() {
+		let _marking = reset_write_barrier_for_test();
 		const OTHER: TypeId = TypeId(2);
 		let heap = Heap::new();
 		heap.register_type(TYPE_ID, type_info(16, None));
@@ -2263,6 +2278,7 @@ mod tests {
 
 	#[test]
 	fn finalized_allocation_survives_its_cycle_and_frees_on_the_next() {
+		let _marking = reset_write_barrier_for_test();
 		static FINALIZED: AtomicUsize = AtomicUsize::new(0);
 
 		unsafe extern "C" fn finalize(_object: *mut u8) {
@@ -2297,6 +2313,7 @@ mod tests {
 
 	#[test]
 	fn finalizer_resurrection_keeps_object_alive_without_refinalize() {
+		let _marking = reset_write_barrier_for_test();
 		static FINALIZED: AtomicUsize = AtomicUsize::new(0);
 		static RESURRECTED: AtomicUsize = AtomicUsize::new(0);
 
@@ -2341,6 +2358,7 @@ mod tests {
 
 	#[test]
 	fn finalizer_sees_valid_children_of_the_dying_object() {
+		let _marking = reset_write_barrier_for_test();
 		static OBSERVED: AtomicUsize = AtomicUsize::new(0);
 
 		unsafe extern "C" fn trace_node(object: *mut u8, visitor: &mut dyn FnMut(*mut u8)) {
@@ -2393,6 +2411,7 @@ mod tests {
 
 	#[test]
 	fn tagged_root_patterns_do_not_retain_or_crash() {
+		let _marking = reset_write_barrier_for_test();
 		static FINALIZED: AtomicUsize = AtomicUsize::new(0);
 
 		unsafe extern "C" fn finalize(_object: *mut u8) {
@@ -2428,6 +2447,7 @@ mod tests {
 
 	#[test]
 	fn tag_like_interior_root_preserves_allocation_after_classification() {
+		let _marking = reset_write_barrier_for_test();
 		static FINALIZED: AtomicUsize = AtomicUsize::new(0);
 
 		unsafe extern "C" fn finalize(_object: *mut u8) {
@@ -2479,6 +2499,7 @@ mod tests {
 
 	#[test]
 	fn tagged_child_field_is_skipped_while_aligned_sibling_survives() {
+		let _marking = reset_write_barrier_for_test();
 		let heap = Heap::new();
 		heap.register_type(TYPE_ID, GcTypeInfo {
 			size:     std::mem::size_of::<Pair>(),
@@ -2502,6 +2523,7 @@ mod tests {
 
 	#[test]
 	fn precise_roots_accept_aligned_values_and_skip_tagged_values() {
+		let _marking = reset_write_barrier_for_test();
 		static FINALIZED: AtomicUsize = AtomicUsize::new(0);
 
 		unsafe extern "C" fn finalize(_object: *mut u8) {
@@ -2533,6 +2555,7 @@ mod tests {
 
 	#[test]
 	fn traced_cycle_is_preserved_while_rooted_then_reclaimed() {
+		let _marking = reset_write_barrier_for_test();
 		static FINALIZED: AtomicUsize = AtomicUsize::new(0);
 
 		unsafe extern "C" fn finalize(_object: *mut u8) {

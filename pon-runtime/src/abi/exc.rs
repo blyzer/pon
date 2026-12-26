@@ -395,18 +395,20 @@ fn attach_current_traceback(runtime: &Runtime, exception: *mut PyObject) {
 		let lines: Vec<u32> = stack.iter().map(|call| call.caller_line).collect();
 		// Interned (module, name) per call, innermost last — resolved here so
 		// traceback frames can serve real `co_name`/`co_filename` values.
-		let ids: Vec<(Option<u32>, Option<u32>)> = stack
+		let ids: Vec<(Option<crate::types::frame::FrameModule>, Option<u32>)> = stack
 			.iter()
 			.map(|call| {
 				// SAFETY: Stack entries hold live function objects for the call's duration.
 				let name = unsafe { (*call.function).name_interned };
-				let module = crate::types::function::function_module(call.function.cast::<PyObject>());
+				let module =
+					crate::types::function::function_module_context(call.function.cast::<PyObject>())
+						.map(Into::into);
 				(module, Some(name))
 			})
 			.collect();
 		(stack.len(), lines, ids)
 	});
-	let toplevel_module = crate::import::active_module_name_id();
+	let toplevel_module = crate::import::active_module_context().map(Into::into);
 
 	// SAFETY: Raise-path callers pass a live boxed exception instance.
 	let slot = unsafe { &mut (*exception.cast::<PyBaseException>()).traceback };

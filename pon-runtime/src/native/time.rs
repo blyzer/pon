@@ -157,10 +157,23 @@ unsafe extern "C" fn time_sleep(argv: *mut *mut PyObject, argc: usize) -> *mut P
 	let Some(seconds) = seconds else {
 		return return_null_with_error("sleep() argument must be a number");
 	};
+	let Some(seconds) = super::thread::checked_timeout(seconds) else {
+		return core::ptr::null_mut();
+	};
 	if seconds < 0.0 {
-		return return_null_with_error("sleep length must be non-negative");
+		return crate::abi::exc::raise_kind_error_text(
+			crate::types::exc::ExceptionKind::ValueError,
+			"sleep length must be non-negative",
+		);
 	}
-	std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
+	{
+		// Otherwise a collection in another thread has to wait for this one.
+		let _region = crate::sync::BlockingRegionGuard::enter();
+		std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
+	}
+	if crate::sync::safepoint_poll() != 0 {
+		return core::ptr::null_mut();
+	}
 	// SAFETY: Singleton accessor.
 	unsafe { crate::abi::pon_none() }
 }

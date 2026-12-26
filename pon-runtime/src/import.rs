@@ -6,6 +6,7 @@
 //! code.
 
 use std::{
+	cell::{Cell, RefCell},
 	collections::{HashMap, HashSet},
 	env,
 	ffi::c_int,
@@ -15,8 +16,8 @@ use std::{
 	path::{Path, PathBuf},
 	ptr,
 	sync::{
-		LazyLock, Mutex,
-		atomic::{AtomicBool, AtomicU64, Ordering},
+		Condvar, LazyLock, Mutex, MutexGuard,
+		atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 	},
 };
 
@@ -60,33 +61,168 @@ pub struct PyModuleObject {
 	/// lookups.  Equal to `name` for imported/installed modules; unique per
 	/// instance for synthetic `types.ModuleType(...)` modules so a synthetic
 	/// module named like a real one never aliases the real module's
-	/// namespace dict.
-	pub registry_key: u32,
+	/// namespace dict.  A module that is replaced or removed under its name
+	/// gets a unique key too (`displace_module`).
+	pub registry_key: AtomicU32,
 	/// Attribute table keyed by runtime interned name ids.
 	pub attrs:        HashMap<u32, *mut PyObject>,
 }
 
 struct ImportState {
-	modules:                HashMap<u32, *mut PyObject>,
-	source_loader:          Option<SourceModuleLoader>,
-	module_type:            *mut PyType,
-	current_modules:        Vec<u32>,
-	/// Original module object for each active module-execution frame.
-	current_module_objects: Vec<*mut PyObject>,
-	/// Per-`current_modules` entry: the compiled-call stack depth captured at
-	/// `begin_module_execution`.  Call-stack entries at or above this floor
-	/// were pushed while the module body ran, so global loads/stores made by
-	/// them scope to their own defining module, while a bare depth==floor
-	/// context means the module toplevel itself is executing.
-	current_module_floors:  Vec<usize>,
+	modules:       HashMap<u32, *mut PyObject>,
+	source_loader: Option<SourceModuleLoader>,
+	module_type:   *mut PyType,
 	/// Live `sys.modules` dict mirroring `modules`; NULL until first use.
-	modules_dict:           *mut PyObject,
+	modules_dict:  *mut PyObject,
 }
 
 unsafe impl Send for ImportState {}
 
 static IMPORT_STATE: LazyLock<Mutex<ImportState>> =
 	LazyLock::new(|| Mutex::new(ImportState::new()));
+
+/// One module body that a thread is executing.
+#[derive(Clone, Copy)]
+struct ActiveModule {
+	/// Registry key when the body started, which ends the execution again.
+	key:    u32,
+	name:   u32,
+	object: *mut PyObject,
+	/// Depth of the thread's compiled-call stack when the body started. Calls at
+	/// or above it were made while the body ran, so their global loads and
+	/// stores scope to their own defining module. Calls below it wait for the
+	/// import.
+	floor:  usize,
+}
+
+thread_local! {
+	/// Module bodies the current thread is executing, innermost last. An import
+	/// in one thread must not change where another thread finds its globals.
+	static ACTIVE_MODULES: RefCell<Vec<ActiveModule>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Modules being loaded, so that a second thread waits for a module instead of
+/// using it half-initialized or running its body again.
+#[derive(Default)]
+struct ModuleLoads {
+	/// Loading thread and its nesting depth, by module name.
+	owners:  HashMap<u32, (usize, usize)>,
+	/// Module each blocked thread waits for.
+	waiting: HashMap<usize, u32>,
+}
+
+static MODULE_LOADS: LazyLock<(Mutex<ModuleLoads>, Condvar)> = LazyLock::new(Default::default);
+/// Number of `ModuleLoads::owners`, to keep imports of loaded modules cheap.
+static ACTIVE_LOADS: AtomicUsize = AtomicUsize::new(0);
+
+impl ModuleLoads {
+	/// Whether `me` would wait for itself by waiting for `name`. This happens
+	/// when two threads each import a module that imports the other's.
+	fn would_deadlock(&self, me: usize, mut name: u32) -> bool {
+		while let Some(&(owner, _)) = self.owners.get(&name) {
+			if owner == me {
+				return true;
+			}
+			match self.waiting.get(&owner) {
+				Some(&next) => name = next,
+				None => return false,
+			}
+		}
+		false
+	}
+}
+
+fn lock_module_loads() -> MutexGuard<'static, ModuleLoads> {
+	MODULE_LOADS
+		.0
+		.lock()
+		.unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Failure of an import whose wait was ended by a Python signal handler. The
+/// exception that the handler raised is pending.
+const INTERRUPTED: &str = "import interrupted by a signal handler";
+
+/// Blocks until some module may have finished loading. `me` waits for `name`.
+fn wait_for_a_load(
+	mut loads: MutexGuard<'_, ModuleLoads>,
+	me: usize,
+	name: u32,
+) -> Result<(), String> {
+	loads.waiting.insert(me, name);
+	crate::sync::wait_interruptibly(&MODULE_LOADS.1, loads, None, |loads| {
+		loads.waiting.remove(&me);
+	})
+	.map_err(|()| INTERRUPTED.to_owned())
+}
+
+/// Waits while another thread loads `name`. Returns whether it waited, in which
+/// case the caller must look the module up again. Like CPython, does not wait
+/// if that would deadlock: the caller then gets the module as it is.
+fn wait_for_module_load(name: u32) -> Result<bool, String> {
+	if ACTIVE_LOADS.load(Ordering::SeqCst) == 0 {
+		return Ok(false);
+	}
+	let me = crate::thread::current_thread_key();
+	let mut waited = false;
+	loop {
+		let loads = lock_module_loads();
+		if loads
+			.owners
+			.get(&name)
+			.is_none_or(|&(owner, _)| owner == me)
+			|| loads.would_deadlock(me, name)
+		{
+			return Ok(waited);
+		}
+		wait_for_a_load(loads, me, name)?;
+		waited = true;
+	}
+}
+
+/// Marks a module as being loaded by the current thread, or holds `None` if
+/// waiting for the thread that loads it would deadlock.
+struct ModuleLoadGuard(Option<u32>);
+
+impl ModuleLoadGuard {
+	/// Waits for another thread's load of `name`, then starts one.
+	fn enter(name: u32) -> Result<Self, String> {
+		let me = crate::thread::current_thread_key();
+		loop {
+			let mut loads = lock_module_loads();
+			match loads.owners.get(&name).copied() {
+				None => {
+					loads.owners.insert(name, (me, 1));
+					ACTIVE_LOADS.fetch_add(1, Ordering::SeqCst);
+					return Ok(Self(Some(name)));
+				},
+				Some((owner, depth)) if owner == me => {
+					loads.owners.insert(name, (me, depth + 1));
+					return Ok(Self(Some(name)));
+				},
+				Some(_) if loads.would_deadlock(me, name) => return Ok(Self(None)),
+				Some(_) => wait_for_a_load(loads, me, name)?,
+			}
+		}
+	}
+}
+
+impl Drop for ModuleLoadGuard {
+	fn drop(&mut self) {
+		let Some(name) = self.0 else {
+			return;
+		};
+		let mut loads = lock_module_loads();
+		if let Some((_, depth)) = loads.owners.get_mut(&name) {
+			*depth -= 1;
+			if *depth == 0 {
+				loads.owners.remove(&name);
+				ACTIVE_LOADS.fetch_sub(1, Ordering::SeqCst);
+				MODULE_LOADS.1.notify_all();
+			}
+		}
+	}
+}
 
 impl ImportState {
 	fn new() -> Self {
@@ -100,13 +236,10 @@ impl ImportState {
 		// attrs `HashMap` (UB on first insert).
 		ty.tp_new = Some(module_tp_new);
 		Self {
-			modules:                HashMap::new(),
-			source_loader:          None,
-			module_type:            Box::into_raw(ty),
-			current_modules:        Vec::new(),
-			current_module_objects: Vec::new(),
-			current_module_floors:  Vec::new(),
-			modules_dict:           ptr::null_mut(),
+			modules:       HashMap::new(),
+			source_loader: None,
+			module_type:   Box::into_raw(ty),
+			modules_dict:  ptr::null_mut(),
 		}
 	}
 }
@@ -136,11 +269,9 @@ pub fn reset_import_state_for_tests() {
 			.unwrap_or_else(|poison| poison.into_inner());
 		state.modules.clear();
 		state.source_loader = None;
-		state.current_modules.clear();
-		state.current_module_objects.clear();
-		state.current_module_floors.clear();
 		state.modules_dict = ptr::null_mut();
 	}
+	ACTIVE_MODULES.with_borrow_mut(Vec::clear);
 	if crate::abi::runtime_is_initialized() {
 		register_native_modules().expect("re-registering native modules after import-state reset");
 	}
@@ -277,19 +408,40 @@ pub unsafe extern "C" fn pon_import_name(
 		Err(Some(message)) => return raise_import_error_text(&message),
 	};
 
-	if requested_fromlist.is_empty() {
-		if let Some(root_name) = name.split('.').next() {
-			let root_id = intern(root_name);
-			let state = IMPORT_STATE
-				.lock()
-				.unwrap_or_else(|poison| poison.into_inner());
-			if let Some(root) = state.modules.get(&root_id).copied() {
-				return root;
-			}
-		}
+	if requested_fromlist.is_empty()
+		&& let Some((root_name, _)) = name.split_once('.')
+	{
+		return match import_or_recursion_error(root_name) {
+			Ok(root) => root,
+			Err(None) => ptr::null_mut(),
+			Err(Some(message)) => raise_import_error_text(&message),
+		};
 	}
 
 	module
+}
+
+/// Attribute that `from module import attr` binds. If it is a submodule that
+/// another thread is loading, waits for it first. Fails only if a signal
+/// handler raised.
+fn loaded_module_attr(
+	module: *mut PyModuleObject,
+	name: u32,
+	module_name: &str,
+	attr: &str,
+) -> Result<Option<*mut PyObject>, String> {
+	loop {
+		let Some(value) = module_direct_attr(module, name, attr) else {
+			return Ok(None);
+		};
+		if ACTIVE_LOADS.load(Ordering::SeqCst) == 0 || as_module(value).is_none() {
+			return Ok(Some(value));
+		}
+		let child = intern(&format!("{module_name}.{attr}"));
+		if cached_module(child) != Some(value) || !wait_for_module_load(child)? {
+			return Ok(Some(value));
+		}
+	}
 }
 
 /// Loads one named attribute from an imported module.
@@ -309,8 +461,10 @@ pub unsafe extern "C" fn pon_import_from(
 	let module_name = resolve(unsafe { (*module_ptr).name })
 		.unwrap_or_else(|| format!("<module:{}>", unsafe { (*module_ptr).name }));
 	let attr = resolve(name_interned).unwrap_or_else(|| format!("<interned:{name_interned}>"));
-	if let Some(value) = module_direct_attr(module_ptr, name_interned, &attr) {
-		return value;
+	match loaded_module_attr(module_ptr, name_interned, &module_name, &attr) {
+		Ok(Some(value)) => return value,
+		Ok(None) => {},
+		Err(_) => return ptr::null_mut(),
 	}
 	if let Some(value) = call_module_getattr_hook(module_ptr, &attr) {
 		if !value.is_null() {
@@ -324,8 +478,7 @@ pub unsafe extern "C" fn pon_import_from(
 	}
 
 	// SAFETY: `as_module` proved the layout.
-	let module_ref = unsafe { &*module_ptr };
-	if module_is_package(module_ref) {
+	if unsafe { module_is_package(module_ptr) } {
 		let child_name = format!("{module_name}.{attr}");
 		match import_or_recursion_error(&child_name) {
 			Ok(child) => return child,
@@ -373,20 +526,33 @@ pub unsafe extern "C" fn pon_import_star(module: *mut PyObject) -> *mut PyObject
 	// `bind_child_to_parent` inside `import_module_by_name`), so no borrow
 	// of the module may live across them — attrs are snapshotted or
 	// re-borrowed per access through the raw pointer.
-	// SAFETY: `as_module` proved the layout; the borrow ends at `.copied()`.
-	let all = unsafe { (*module).attrs.get(&intern("__all__")).copied() };
+	// SAFETY: `as_module` proved the layout.
+	let all = unsafe { with_module_attrs(module, |attrs| attrs.get(&intern("__all__")).copied()) };
+	// SAFETY: `as_module` proved the layout.
+	let module_name = {
+		let name = unsafe { (*module).name };
+		resolve(name).unwrap_or_else(|| format!("<module:{name}>"))
+	};
 	let Some(all) = all else {
 		// No `__all__`: copy the public attribute snapshot.
-		// SAFETY: The borrow ends when the snapshot Vec is collected.
-		let entries: Vec<(u32, *mut PyObject)> = unsafe {
-			(*module)
-				.attrs
-				.iter()
-				.filter(|&(&name, _)| is_public_name(name))
-				.map(|(&name, &value)| (name, value))
-				.collect()
+		// SAFETY: `as_module` proved the layout.
+		let names: Vec<u32> = unsafe {
+			with_module_attrs(module, |attrs| {
+				attrs
+					.keys()
+					.copied()
+					.filter(|&name| is_public_name(name))
+					.collect()
+			})
 		};
-		for (name, value) in entries {
+		for name in names {
+			let attr = resolve(name).unwrap_or_default();
+			let value = match loaded_module_attr(module, name, &module_name, &attr) {
+				Ok(Some(value)) => value,
+				// Deleted in the meantime.
+				Ok(None) => continue,
+				Err(_) => return ptr::null_mut(),
+			};
 			// SAFETY: Store helper enforces the NULL-sentinel error contract.
 			let stored = unsafe { pon_store_global(name, value) };
 			if stored.is_null() {
@@ -396,13 +562,8 @@ pub unsafe extern "C" fn pon_import_star(module: *mut PyObject) -> *mut PyObject
 		// SAFETY: `pon_none` returns the initialized singleton or NULL with an error.
 		return unsafe { pon_none() };
 	};
-	// SAFETY: Reading the interned name id copies a u32 out of the borrow.
-	let module_name = {
-		let name = unsafe { (*module).name };
-		resolve(name).unwrap_or_else(|| format!("<module:{name}>"))
-	};
-	// SAFETY: The borrow ends when `module_is_package` returns.
-	let is_package = unsafe { module_is_package(&*module) };
+	// SAFETY: `as_module` proved the layout.
+	let is_package = unsafe { module_is_package(module) };
 	let Some(items) = sequence_items(all) else {
 		return return_null_with_error(format!("{module_name}.__all__ is not a tuple or list"));
 	};
@@ -416,10 +577,10 @@ pub unsafe extern "C" fn pon_import_star(module: *mut PyObject) -> *mut PyObject
 			);
 		};
 		let name = intern(&text);
-		// SAFETY: The borrow ends at `.copied()`, before any re-entrant call.
-		let value = match unsafe { (*module).attrs.get(&name).copied() } {
-			Some(value) => value,
-			None => {
+		let value = match loaded_module_attr(module, name, &module_name, &text) {
+			Ok(Some(value)) => value,
+			Err(_) => return ptr::null_mut(),
+			Ok(None) => {
 				// A package `__all__` may name submodules that only importing
 				// makes visible: CPython's `_handle_fromlist` imports them for
 				// `from pkg import *` and swallows only the child's own
@@ -588,7 +749,8 @@ pub fn install_module(
 }
 
 /// Imports a module on behalf of Python code. `Err(None)` means that the import
-/// raised the pending `RecursionError`; the caller reports any other failure,
+/// raised the pending exception, a `RecursionError` or one from a signal
+/// handler; the caller reports any other failure,
 /// given as a message, as an `ImportError`.
 ///
 /// Inside an `except RecursionError` block, the exception being handled is
@@ -599,9 +761,10 @@ fn import_or_recursion_error(name: &str) -> Result<*mut PyObject, Option<String>
 
 	let handled = pending_exception_object();
 	import_module_by_name(name).map_err(|message| {
-		let raised = !message.starts_with("No module named ")
-			&& pending_exception_is("RecursionError")
-			&& pending_exception_object() != handled;
+		let raised = message == INTERRUPTED
+			|| !message.starts_with("No module named ")
+				&& pending_exception_is("RecursionError")
+				&& pending_exception_object() != handled;
 		(!raised).then_some(message)
 	})
 }
@@ -609,17 +772,20 @@ fn import_or_recursion_error(name: &str) -> Result<*mut PyObject, Option<String>
 /// Whether `module` is a package.
 pub(crate) fn is_package(module: *mut PyObject) -> bool {
 	// SAFETY: `as_module` proves the layout.
-	as_module(module).is_some_and(|module| module_is_package(unsafe { &*module }))
+	as_module(module).is_some_and(|module| unsafe { module_is_package(module) })
 }
 
 fn import_module_by_name(name: &str) -> Result<*mut PyObject, String> {
 	let module = resolve_module_by_name(name)?;
 	if name == "os" {
-		ensure_os_path_alias();
+		ensure_os_path_alias()?;
 	}
 	if name == "importlib._bootstrap" {
 		ensure_source_importlib_alias("_frozen_importlib", module)?;
+		// Only one thread may find the list empty.
+		let _load = ModuleLoadGuard::enter(intern(name))?;
 		seed_meta_path_finders();
+		install_waiting_find_and_load(module)?;
 	}
 	if name == "importlib._bootstrap_external" {
 		ensure_source_importlib_alias("_frozen_importlib_external", module)?;
@@ -628,6 +794,66 @@ fn import_module_by_name(name: &str) -> Result<*mut PyObject, String> {
 		ensure_source_module_alias(alias, module)?;
 	}
 	Ok(module)
+}
+
+/// Makes `importlib.import_module` wait for modules that another thread is
+/// loading. The bootstrap would look for `__spec__._initializing`, but pon sets
+/// `__spec__` only once a source module's body has run.
+fn install_waiting_find_and_load(bootstrap: *mut PyObject) -> Result<(), String> {
+	let name = intern("_find_and_load");
+	let Some(original) = module_object_attr(bootstrap, name)
+		.filter(|&function| crate::types::method::bound_method_parts(function).is_none())
+	else {
+		return Ok(());
+	};
+	// Bound to the function it replaces, because `importlib._bootstrap` may be
+	// imported again while the old copy is in use.
+	let waiting =
+		crate::types::instance_dict::bound_method(original, "_find_and_load", find_and_load_entry);
+	if waiting.is_null() {
+		return Err("failed to allocate importlib's _find_and_load".to_owned());
+	}
+	store_module_object_attr(bootstrap, name, waiting);
+	Ok(())
+}
+
+/// `_find_and_load(name, import_)`, bound to the bootstrap's own function.
+/// Holds pon's lock for the module first, so that every thread takes it before
+/// the bootstrap's one.
+unsafe extern "C" fn find_and_load_entry(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	// SAFETY: The call helper supplies the receiver and `argc - 1` arguments.
+	let (mut function, argv, argc) = unsafe { (*argv, argv.add(1), argc - 1) };
+	// SAFETY: As above.
+	let name = (argc > 0)
+		.then(|| unsafe { exact_str_text(crate::tag::untag_arg(*argv)) })
+		.flatten();
+	let load = match name.as_deref().map(intern).map(ModuleLoadGuard::enter) {
+		Some(Err(_)) => return ptr::null_mut(),
+		Some(Ok(load)) => Some(load),
+		None => None,
+	};
+	if let (Some(ModuleLoadGuard(None)), Some(name)) = (&load, &name) {
+		// The thread that loads this module waits for us and may hold the
+		// bootstrap's lock for it, so continue without that lock.
+		match sys_modules_entry(name) {
+			Ok(Some(entry)) if !is_none_binding(entry) => return entry,
+			Ok(Some(_)) => {},
+			Ok(None) => {
+				let unlocked = crate::types::function::function_module_context(function)
+					.filter(|(_, bootstrap)| !bootstrap.is_null())
+					.and_then(|(_, bootstrap)| {
+						module_object_attr(bootstrap, intern("_find_and_load_unlocked"))
+					});
+				let Some(unlocked) = unlocked else {
+					return return_null_with_error("importlib._bootstrap is not initialized");
+				};
+				function = unlocked;
+			},
+			Err(message) => return return_null_with_error(message),
+		}
+	}
+	// SAFETY: `function` is live, and the arguments are the caller's.
+	unsafe { crate::abi::pon_call(function, argv, argc) }
 }
 
 /// After pon's source fallback imports `importlib._bootstrap`, later stdlib
@@ -673,7 +899,12 @@ fn ensure_source_module_alias(alias: String, module: *mut PyObject) -> Result<()
 	Ok(())
 }
 
-static IMPORTLIB_FROZEN_ALIAS_BOOTSTRAP: AtomicBool = AtomicBool::new(false);
+thread_local! {
+	/// The current thread is importing `importlib` to serve a frozen alias.
+	static IMPORTLIB_FROZEN_ALIAS_BOOTSTRAP: Cell<bool> = const { Cell::new(false) };
+	/// The current thread is importing `os.path` on behalf of `os`.
+	static OS_PATH_ALIAS_IN_PROGRESS: Cell<bool> = const { Cell::new(false) };
+}
 
 fn importlib_frozen_alias_target(alias: &str) -> Option<&'static str> {
 	match alias {
@@ -693,7 +924,7 @@ fn resolve_source_importlib_alias_request(name: &str) -> Result<Option<*mut PyOb
 		return Ok(Some(module));
 	}
 
-	if IMPORTLIB_FROZEN_ALIAS_BOOTSTRAP.load(Ordering::Acquire)
+	if IMPORTLIB_FROZEN_ALIAS_BOOTSTRAP.get()
 		|| active_module_name_id()
 			.and_then(resolve)
 			.is_some_and(|active| active == "importlib")
@@ -701,11 +932,9 @@ fn resolve_source_importlib_alias_request(name: &str) -> Result<Option<*mut PyOb
 		return Err(format!("No module named '{name}'"));
 	}
 
-	if IMPORTLIB_FROZEN_ALIAS_BOOTSTRAP.swap(true, Ordering::AcqRel) {
-		return Err(format!("No module named '{name}'"));
-	}
+	IMPORTLIB_FROZEN_ALIAS_BOOTSTRAP.set(true);
 	let import_result = import_module_by_name("importlib");
-	IMPORTLIB_FROZEN_ALIAS_BOOTSTRAP.store(false, Ordering::Release);
+	IMPORTLIB_FROZEN_ALIAS_BOOTSTRAP.set(false);
 	import_result?;
 
 	if let Some(module) = cached_module(intern(target)) {
@@ -806,9 +1035,7 @@ fn seed_meta_path_finders() {
 /// and leaves `os.path` unbound — exactly the pre-alias behavior — instead
 /// of failing `import os`.  A direct `import os.path` still surfaces the
 /// real error loudly.
-fn ensure_os_path_alias() {
-	use std::sync::atomic::{AtomicBool, Ordering};
-	static IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+fn ensure_os_path_alias() -> Result<(), String> {
 	let alias_id = intern("os.path");
 	let alias_cached = {
 		let state = IMPORT_STATE
@@ -816,14 +1043,17 @@ fn ensure_os_path_alias() {
 			.unwrap_or_else(|poison| poison.into_inner());
 		state.modules.contains_key(&alias_id)
 	};
-	if alias_cached || IN_PROGRESS.swap(true, Ordering::AcqRel) {
-		return;
+	if alias_cached || OS_PATH_ALIAS_IN_PROGRESS.replace(true) {
+		return Ok(());
 	}
 	let result = import_module_by_name("os.path");
-	IN_PROGRESS.store(false, Ordering::Release);
-	if result.is_err() && pon_err_occurred() {
-		pon_err_clear();
+	OS_PATH_ALIAS_IN_PROGRESS.set(false);
+	match result {
+		Err(message) if message == INTERRUPTED => return Err(message),
+		Err(_) if pon_err_occurred() => pon_err_clear(),
+		_ => {},
 	}
+	Ok(())
 }
 
 /// True when a `sys.modules` binding is the `None` singleton — the deliberate
@@ -835,19 +1065,16 @@ fn is_none_binding(binding: *mut PyObject) -> bool {
 	crate::tag::untag_arg(binding) == unsafe { pon_none() }
 }
 
-fn resolve_module_by_name(name: &str) -> Result<*mut PyObject, String> {
-	if name.is_empty() {
-		return Err("No module named ''".to_owned());
-	}
-
-	let name_id = intern(name);
-	let cached = {
-		let state = IMPORT_STATE
-			.lock()
-			.unwrap_or_else(|poison| poison.into_inner());
-		state.modules.get(&name_id).copied()
+/// The module that `sys.modules` binds to `name`, waiting for another thread
+/// that is still loading it.
+fn loaded_module(name: &str, name_id: u32) -> Result<Option<*mut PyObject>, String> {
+	let (cached, entry) = loop {
+		let cached = cached_module(name_id);
+		let entry = sys_modules_entry(name)?;
+		if !wait_for_module_load(name_id)? {
+			break (cached, entry);
+		}
 	};
-	let entry = sys_modules_entry(name)?;
 	// CPython `_find_and_load`: a `None` binding in `sys.modules` is a
 	// deliberate import block — halt with the bootstrap's exact diagnostic
 	// (typed `ModuleNotFoundError` by `raise_import_error_text`) before any
@@ -859,29 +1086,60 @@ fn resolve_module_by_name(name: &str) -> Result<*mut PyObject, String> {
 	}
 	match (cached, entry) {
 		// Steady state: the cache and `sys.modules` agree.
-		(Some(module), Some(entry)) if module == entry => return Ok(module),
+		(Some(module), Some(entry)) if module == entry => return Ok(Some(module)),
 		// A binding the user inserted or replaced through `sys.modules` wins.
 		(_, Some(entry)) => {
 			let mut state = IMPORT_STATE
 				.lock()
 				.unwrap_or_else(|poison| poison.into_inner());
-			state.modules.insert(name_id, entry);
+			let displaced = state.modules.insert(name_id, entry);
 			drop(state);
+			if let Some(displaced) = displaced {
+				displace_module(name_id, displaced);
+			}
 			// J0.3 GlobalIC site: the module behind this name changed.
 			crate::abi::bump_namespace_version();
-			return Ok(entry);
+			return Ok(Some(entry));
 		},
 		// The user deleted the binding: forget the cache entry and re-import.
-		(Some(_), None) => {
+		(Some(module), None) => {
+			// A thread that loads the module caches it before it publishes the
+			// binding. Look again now that nobody else is loading it.
+			let load = ModuleLoadGuard::enter(name_id)?;
+			if load.0.is_none() {
+				return Ok(Some(module));
+			}
+			if sys_modules_entry(name)?.is_some() {
+				drop(load);
+				return loaded_module(name, name_id);
+			}
 			let mut state = IMPORT_STATE
 				.lock()
 				.unwrap_or_else(|poison| poison.into_inner());
 			state.modules.remove(&name_id);
 			drop(state);
+			displace_module(name_id, module);
 			// J0.3 GlobalIC site: the module behind this name was dropped.
 			crate::abi::bump_namespace_version();
 		},
 		(None, None) => {},
+	}
+	Ok(None)
+}
+
+fn resolve_module_by_name(name: &str) -> Result<*mut PyObject, String> {
+	if name.is_empty() {
+		return Err("No module named ''".to_owned());
+	}
+
+	if let Some(target) = importlib_frozen_alias_target(name) {
+		// The alias appears before `importlib` has set the module up.
+		wait_for_module_load(intern("importlib"))?;
+		wait_for_module_load(intern(target))?;
+	}
+	let name_id = intern(name);
+	if let Some(module) = loaded_module(name, name_id)? {
+		return Ok(module);
 	}
 
 	// The module is not loaded yet. Running its body parses and compiles the
@@ -896,25 +1154,32 @@ fn resolve_module_by_name(name: &str) -> Result<*mut PyObject, String> {
 
 	if let Some(parent) = parent_module_name(name) {
 		import_module_by_name(parent)?;
-		// CPython bootstrap's "crazy side-effects" re-check: executing the
-		// parent may have published this very name into `sys.modules`
-		// (e.g. `collections/__init__.py` registers `collections.abc` as an
-		// alias of `_collections_abc`). Adopt that binding instead of
-		// resolving the child from disk.
-		// A `None` block planted mid-flight by the parent's own body is
-		// "keep loading" in the bootstrap's crazy-side-effects recheck
-		// (`sys.modules.get(name) is not None`) — never an adoptable
-		// binding, and not a halt either.
-		if let Some(entry) = sys_modules_entry(name)?.filter(|&entry| !is_none_binding(entry)) {
-			let mut state = IMPORT_STATE
-				.lock()
-				.unwrap_or_else(|poison| poison.into_inner());
-			state.modules.insert(name_id, entry);
-			drop(state);
-			// J0.3 GlobalIC site: a new name -> module binding appeared.
-			crate::abi::bump_namespace_version();
-			return Ok(entry);
+	}
+	// Taken after the parent import: its body may import this very module from
+	// the thread that is loading the parent.
+	let _load = ModuleLoadGuard::enter(name_id)?;
+	// CPython bootstrap's "crazy side-effects" re-check: executing the
+	// parent may have published this very name into `sys.modules`
+	// (e.g. `collections/__init__.py` registers `collections.abc` as an
+	// alias of `_collections_abc`). Adopt that binding instead of
+	// resolving the child from disk. Another thread may also have loaded the
+	// module in the meantime.
+	// A `None` block planted mid-flight by the parent's own body is
+	// "keep loading" in the bootstrap's crazy-side-effects recheck
+	// (`sys.modules.get(name) is not None`) — never an adoptable
+	// binding, and not a halt either.
+	if let Some(entry) = sys_modules_entry(name)?.filter(|&entry| !is_none_binding(entry)) {
+		let mut state = IMPORT_STATE
+			.lock()
+			.unwrap_or_else(|poison| poison.into_inner());
+		let displaced = state.modules.insert(name_id, entry);
+		drop(state);
+		if let Some(displaced) = displaced {
+			displace_module(name_id, displaced);
 		}
+		// J0.3 GlobalIC site: a new name -> module binding appeared.
+		crate::abi::bump_namespace_version();
+		return Ok(entry);
 	}
 
 	if let Some(module) = native_module(name)? {
@@ -2256,12 +2521,15 @@ fn create_module(
 	let object = Box::new(PyModuleObject {
 		ob_base:      PyObjectHeader::new(state.module_type),
 		name:         name_id,
-		registry_key: name_id,
+		registry_key: AtomicU32::new(name_id),
 		attrs:        attr_map,
 	});
 	let object = as_object_ptr(Box::into_raw(object));
-	state.modules.insert(name_id, object);
+	let displaced = state.modules.insert(name_id, object);
 	drop(state);
+	if let Some(displaced) = displaced {
+		displace_module(name_id, displaced);
+	}
 	mirror_module_registration(name, object)?;
 	// J0.3 GlobalIC site: a (re)installed module can replace the module whose
 	// attrs overlay `pon_load_global` currently consults.
@@ -2291,6 +2559,40 @@ static SYNTHETIC_MODULE_SEQ: AtomicU64 = AtomicU64::new(0);
 static SYNTHETIC_MODULES: LazyLock<Mutex<HashMap<u32, usize>>> =
 	LazyLock::new(|| Mutex::new(HashMap::new()));
 
+fn unique_registry_key(name: &str) -> u32 {
+	let sequence = SYNTHETIC_MODULE_SEQ.fetch_add(1, Ordering::Relaxed);
+	// NUL prefix: importable module names cannot contain NUL, so the key
+	// never collides with a real module's registry identity.
+	intern(&format!("\0module-instance:{sequence}:{name}"))
+}
+
+/// Gives a module that no longer belongs to `name` a registry identity of its
+/// own. Its functions may live on, and their `globals()` must neither read nor
+/// change the module that takes the name over.
+fn displace_module(name: u32, module: *mut PyObject) {
+	let keeps_name_key = || {
+		let state = IMPORT_STATE
+			.lock()
+			.unwrap_or_else(|poison| poison.into_inner());
+		if state.modules.get(&name) == Some(&module) {
+			return None;
+		}
+		// SAFETY: The import state proves the `PyModuleObject` layout.
+		module_from_object_locked(&state, module).map(|module| unsafe { &(*module).registry_key })
+	};
+	let Some(registry_key) = keeps_name_key().filter(|key| key.load(Ordering::SeqCst) == name)
+	else {
+		return;
+	};
+	let key = unique_registry_key(&resolve(name).unwrap_or_default());
+	SYNTHETIC_MODULES
+		.lock()
+		.unwrap_or_else(|poison| poison.into_inner())
+		.insert(key, module as usize);
+	registry_key.store(key, Ordering::SeqCst);
+	crate::abi::bump_namespace_version();
+}
+
 /// Hidden executable module namespace for dynamic `eval`/`exec` globals dicts.
 ///
 /// These backing modules are deliberately absent from the import cache and
@@ -2315,7 +2617,7 @@ pub(crate) fn create_dynexec_backing_module(name: &str) -> Result<u32, String> {
 	let object = Box::new(PyModuleObject {
 		ob_base:      PyObjectHeader::new(module_type),
 		name:         name_id,
-		registry_key: name_id,
+		registry_key: AtomicU32::new(name_id),
 		attrs:        HashMap::new(),
 	});
 	let object = as_object_ptr(Box::into_raw(object));
@@ -2409,14 +2711,11 @@ unsafe extern "C" fn module_tp_new(
 	attrs.insert(intern("__loader__"), none);
 	attrs.insert(intern("__spec__"), none);
 
-	let sequence = SYNTHETIC_MODULE_SEQ.fetch_add(1, Ordering::Relaxed);
-	// NUL prefix: importable module names cannot contain NUL, so the key
-	// never collides with a real module's registry identity.
-	let registry_key = intern(&format!("\0module-instance:{sequence}:{name_text}"));
+	let registry_key = unique_registry_key(name_text);
 	let object = Box::new(PyModuleObject {
 		ob_base: PyObjectHeader::new(cls),
 		name: intern(name_text),
-		registry_key,
+		registry_key: AtomicU32::new(registry_key),
 		attrs,
 	});
 	let object = as_object_ptr(Box::into_raw(object));
@@ -2492,13 +2791,15 @@ fn finalize_source_module_identity_attrs(
 		return Ok(());
 	};
 	let none = unsafe { pon_none() };
-	let existing_loader = unsafe { (&*module_ptr).attrs.get(&intern("__loader__")).copied() }
-		.filter(|&value| value != none);
+	let existing_loader =
+		unsafe { with_module_attrs(module_ptr, |attrs| attrs.get(&intern("__loader__")).copied()) }
+			.filter(|&value| value != none);
 	let needs_loader = existing_loader.is_none();
 	// A present-but-None spec still needs the backfill: module creation
 	// seeds None before the bootstrap can build real specs.
-	let needs_spec = unsafe { (&*module_ptr).attrs.get(&intern("__spec__")).copied() }
-		.is_none_or(|value| value == none);
+	let needs_spec =
+		unsafe { with_module_attrs(module_ptr, |attrs| attrs.get(&intern("__spec__")).copied()) }
+			.is_none_or(|value| value == none);
 	if !needs_loader && !needs_spec {
 		return Ok(());
 	}
@@ -2518,21 +2819,17 @@ fn finalize_source_module_identity_attrs(
 	if spec_object.is_null() {
 		return Err(format!("failed to build __spec__ for source module '{name}'"));
 	}
-	let mut mutated = false;
 	unsafe {
-		let attrs = &mut (*module_ptr).attrs;
-		if needs_loader {
-			attrs.insert(intern("__loader__"), loader);
-			mutated = true;
-		}
-		if needs_spec {
-			attrs.insert(intern("__spec__"), spec_object);
-			mutated = true;
-		}
+		with_module_attrs(module_ptr, |attrs| {
+			if needs_loader {
+				attrs.insert(intern("__loader__"), loader);
+			}
+			if needs_spec {
+				attrs.insert(intern("__spec__"), spec_object);
+			}
+		});
 	}
-	if mutated {
-		crate::abi::bump_namespace_version();
-	}
+	crate::abi::bump_namespace_version();
 	Ok(())
 }
 
@@ -2560,6 +2857,24 @@ fn module_from_object_locked(
 	// SAFETY: Non-NULL boxed values begin with `PyObjectHeader`.
 	let is_module = unsafe { (*object).ob_type == state.module_type };
 	is_module.then_some(object.cast::<PyModuleObject>())
+}
+
+/// Runs `access` on a module's attributes while no other thread uses them.
+///
+/// # Safety
+///
+/// `module` must be a live module object. `access` must not call back into the
+/// import system or run Python code.
+unsafe fn with_module_attrs<T>(
+	module: *mut PyModuleObject,
+	access: impl FnOnce(&mut HashMap<u32, *mut PyObject>) -> T,
+) -> T {
+	let _state = IMPORT_STATE
+		.lock()
+		.unwrap_or_else(|poison| poison.into_inner());
+	// SAFETY: The caller vouches for the pointer, and the lock makes the borrow
+	// exclusive.
+	access(unsafe { &mut (*module).attrs })
 }
 
 fn bind_child_to_parent(name: &str, module: *mut PyObject) {
@@ -2601,6 +2916,7 @@ fn adopt_post_body_sys_modules_replacement(
 		.unwrap_or_else(|poison| poison.into_inner());
 	state.modules.insert(name_id, entry);
 	drop(state);
+	displace_module(name_id, module);
 	bind_child_to_parent(name, entry);
 	// J0.3 GlobalIC site: the module behind this name changed after body exec.
 	crate::abi::bump_namespace_version();
@@ -2642,6 +2958,7 @@ fn evict_failed_module(name: &str, module: *mut PyObject) {
 		}
 	}
 	drop(state);
+	displace_module(name_id, module);
 	// Dict mutation takes its own critical section and must never nest
 	// inside `IMPORT_STATE` (see `mirror_module_registration`).
 	if !dict.is_null()
@@ -2679,30 +2996,50 @@ pub fn begin_module_execution(name: &str) -> Result<(), String> {
 	// synthetic instance so its global stores land on that object.
 	// Resolved BEFORE the import lock per the lock-order contract.
 	let synthetic = synthetic_module_object(name_id);
-	let mut state = IMPORT_STATE
-		.lock()
-		.unwrap_or_else(|poison| poison.into_inner());
-	let Some(module_object) = state.modules.get(&name_id).copied().or(synthetic) else {
+	let Some(object) = cached_module(name_id).or(synthetic) else {
 		return Err(format!("cannot execute uncached module '{name}'"));
 	};
-	state.current_modules.push(name_id);
-	state.current_module_objects.push(module_object);
-	state.current_module_floors.push(floor);
-	// J0.3 GlobalIC site: context switch changes which attr overlay
-	// `pon_load_global` consults.
-	crate::abi::bump_namespace_version();
+	push_active_module(name_id, object, floor);
 	Ok(())
 }
 
+fn push_active_module(key: u32, object: *mut PyObject, floor: usize) {
+	// SAFETY: `as_module` proves the layout, and a name never changes.
+	let name = as_module(object).map_or(key, |module| unsafe { (*module).name });
+	ACTIVE_MODULES.with_borrow_mut(|active| {
+		active.push(ActiveModule { key, name, object, floor });
+	});
+	// J0.3 GlobalIC site: context switch changes which attr overlay
+	// `pon_load_global` consults.
+	crate::abi::bump_namespace_version();
+}
+
+/// Like [`begin_module_execution`], for one module object whatever its name
+/// refers to by now. Returns the key for [`end_module_execution_id`].
+///
+/// # Safety
+///
+/// `object` must use the `PyModuleObject` layout.
+pub(crate) unsafe fn begin_module_object_execution(object: *mut PyObject) -> u32 {
+	// SAFETY: Guaranteed by the caller.
+	let key = unsafe {
+		(*object.cast::<PyModuleObject>())
+			.registry_key
+			.load(Ordering::SeqCst)
+	};
+	push_active_module(key, object, crate::abi::current_function_stack_depth());
+	key
+}
+
 pub fn end_module_execution(name: &str) {
-	let name_id = intern(name);
-	let mut state = IMPORT_STATE
-		.lock()
-		.unwrap_or_else(|poison| poison.into_inner());
-	if state.current_modules.last().copied() == Some(name_id) {
-		state.current_modules.pop();
-		state.current_module_floors.pop();
-		state.current_module_objects.pop();
+	end_module_execution_id(intern(name));
+}
+
+pub(crate) fn end_module_execution_id(key: u32) {
+	let ended = ACTIVE_MODULES
+		.with_borrow_mut(|active| active.pop_if(|module| module.key == key))
+		.is_some();
+	if ended {
 		// J0.3 GlobalIC site: context switch (see begin_module_execution).
 		crate::abi::bump_namespace_version();
 	}
@@ -2714,10 +3051,7 @@ pub fn end_module_execution(name: &str) {
 /// only they may scope a global load/store to their defining module.
 #[must_use]
 pub fn active_module_call_floor() -> usize {
-	let state = IMPORT_STATE
-		.lock()
-		.unwrap_or_else(|poison| poison.into_inner());
-	state.current_module_floors.last().copied().unwrap_or(0)
+	ACTIVE_MODULES.with_borrow(|active| active.last().map_or(0, |module| module.floor))
 }
 
 /// Package context for a relative import, mirroring CPython's
@@ -2726,8 +3060,7 @@ pub fn active_module_call_floor() -> usize {
 /// `from . import x` called long after its module finished importing still
 /// resolves against that module — and a toplevel import statement falls back
 /// to the actively executing module body.  Both locks are taken sequentially,
-/// never nested: `current_defining_module` briefly takes `IMPORT_STATE`
-/// itself (via `active_module_call_floor`).
+/// never nested.
 fn current_importer_package() -> Option<String> {
 	let module = crate::abi::current_defining_module_object().or_else(active_module_object)?;
 	let package = module_object_attr(module, intern("__package__"))?;
@@ -2735,30 +3068,26 @@ fn current_importer_package() -> Option<String> {
 }
 
 pub fn active_module_name_id() -> Option<u32> {
-	let state = IMPORT_STATE
-		.lock()
-		.unwrap_or_else(|poison| poison.into_inner());
-	state.current_modules.last().copied()
+	active_module_context().map(|(name, _)| name)
 }
 
 /// Original module object for the innermost active module body.
 #[must_use]
 pub fn active_module_object() -> Option<*mut PyObject> {
-	let state = IMPORT_STATE
-		.lock()
-		.unwrap_or_else(|poison| poison.into_inner());
-	state.current_module_objects.last().copied()
+	active_module_context().map(|(_, object)| object)
 }
 
-/// Interned name plus original module object for the active module body.
+/// Interned name plus original module object for the active module body: the
+/// innermost one the current thread executes, or `__main__` in a thread that
+/// executes none.
 #[must_use]
 pub fn active_module_context() -> Option<(u32, *mut PyObject)> {
-	let state = IMPORT_STATE
-		.lock()
-		.unwrap_or_else(|poison| poison.into_inner());
-	let name = state.current_modules.last().copied()?;
-	let object = state.current_module_objects.last().copied()?;
-	Some((name, object))
+	ACTIVE_MODULES
+		.with_borrow(|active| active.last().map(|module| (module.name, module.object)))
+		.or_else(|| {
+			let main = intern("__main__");
+			cached_module(main).map(|object| (main, object))
+		})
 }
 
 pub fn module_attrs_snapshot(module_name: u32) -> Option<Vec<(u32, *mut PyObject)>> {
@@ -2789,16 +3118,12 @@ pub fn module_attrs_snapshot(module_name: u32) -> Option<Vec<(u32, *mut PyObject
 		synthetic.get(&module_name).copied()? as *mut PyObject
 	};
 	// SAFETY: Every synthetic-table entry was built by `module_tp_new` with
-	// the `PyModuleObject` layout; attrs are read outside any lock exactly
-	// like `module_getattro` reads them (Python execution is serialized).
-	let module = unsafe { &*object.cast::<PyModuleObject>() };
-	Some(
-		module
-			.attrs
-			.iter()
-			.map(|(name, value)| (*name, *value))
-			.collect(),
-	)
+	// the `PyModuleObject` layout.
+	Some(unsafe {
+		with_module_attrs(object.cast(), |attrs| {
+			attrs.iter().map(|(name, value)| (*name, *value)).collect()
+		})
+	})
 }
 
 /// GC roots held by the import registry: every registered module's attribute
@@ -2863,8 +3188,59 @@ pub fn gc_held_roots() -> Vec<*mut PyObject> {
 }
 
 pub fn active_module_attrs_snapshot() -> Option<Vec<(u32, *mut PyObject)>> {
-	let module_name = active_module_name_id()?;
-	module_attrs_snapshot(module_name)
+	let module = as_module(active_module_object()?)?;
+	// SAFETY: `as_module` proved the layout.
+	Some(unsafe { attrs_of(module.cast()) })
+}
+
+/// Module object that `name` refers to: a cached module, or else a synthetic
+/// one with this registry key.
+pub(crate) fn module_object_named(name: u32) -> Option<*mut PyObject> {
+	{
+		let state = IMPORT_STATE
+			.lock()
+			.unwrap_or_else(|poison| poison.into_inner());
+		if let Some(&module) = state.modules.get(&name) {
+			return module_from_object_locked(&state, module).map(|_| module);
+		}
+	}
+	synthetic_module_object(name)
+}
+
+/// Attributes of one module object.
+///
+/// # Safety
+///
+/// `module` must use the `PyModuleObject` layout.
+pub(crate) unsafe fn attrs_of(module: *mut PyObject) -> Vec<(u32, *mut PyObject)> {
+	// SAFETY: Guaranteed by the caller.
+	unsafe {
+		with_module_attrs(module.cast(), |attrs| {
+			attrs.iter().map(|(name, value)| (*name, *value)).collect()
+		})
+	}
+}
+
+/// Binds an attribute of one module object.
+///
+/// # Safety
+///
+/// `module` must use the `PyModuleObject` layout, and `value` must be live.
+pub(crate) unsafe fn store_attr_in(module: *mut PyObject, name: u32, value: *mut PyObject) {
+	// SAFETY: Guaranteed by the caller.
+	unsafe { with_module_attrs(module.cast(), |attrs| attrs.insert(name, value)) };
+	crate::abi::bump_namespace_version();
+}
+
+/// Removes an attribute of one module object.
+///
+/// # Safety
+///
+/// `module` must use the `PyModuleObject` layout.
+pub(crate) unsafe fn delete_attr_in(module: *mut PyObject, name: u32) {
+	// SAFETY: Guaranteed by the caller.
+	unsafe { with_module_attrs(module.cast(), |attrs| attrs.remove(&name)) };
+	crate::abi::bump_namespace_version();
 }
 
 pub fn active_module_attr(name: u32) -> Option<*mut PyObject> {
@@ -2888,14 +3264,8 @@ pub fn module_attr(module_name: u32, name: u32) -> Option<*mut PyObject> {
 	}
 	let object = synthetic_module_object(module_name)?;
 	// SAFETY: Synthetic-table entries use the `PyModuleObject` layout
-	// (`module_tp_new`); reads happen outside any lock like
-	// `module_attrs_snapshot`.
-	unsafe {
-		(&*object.cast::<PyModuleObject>())
-			.attrs
-			.get(&name)
-			.copied()
-	}
+	// (`module_tp_new`).
+	unsafe { with_module_attrs(object.cast(), |attrs| attrs.get(&name).copied()) }
 }
 
 /// Registry key backing a module object's live namespace dictionary.
@@ -2906,7 +3276,13 @@ pub fn module_object_registry_key(module_object: *mut PyObject) -> Option<u32> {
 		.unwrap_or_else(|poison| poison.into_inner());
 	let module = module_from_object_locked(&state, module_object)?;
 	// SAFETY: The import state proved the object uses `PyModuleObject` layout.
-	Some(unsafe { (*module).registry_key })
+	Some(unsafe { (*module).registry_key.load(Ordering::SeqCst) })
+}
+
+/// Interned name of one original module object.
+pub(crate) fn module_object_name(module_object: *mut PyObject) -> Option<u32> {
+	// SAFETY: `as_module` proves the layout.
+	as_module(module_object).map(|module| unsafe { (*module).name })
 }
 
 /// Live attribute binding of one original module object.
@@ -2931,13 +3307,6 @@ pub fn module_object_attr_values(module_object: *mut PyObject) -> Option<Vec<*mu
 	Some(unsafe { (&*module).attrs.values().copied().collect() })
 }
 
-pub fn store_active_module_attr(name: u32, value: *mut PyObject) -> bool {
-	let Some(module) = active_module_object() else {
-		return false;
-	};
-	store_module_object_attr(module, name, value)
-}
-
 /// Store one attribute binding into a cached module, by interned module name.
 pub fn store_module_attr(module_name: u32, name: u32, value: *mut PyObject) -> bool {
 	{
@@ -2960,13 +3329,8 @@ pub fn store_module_attr(module_name: u32, name: u32, value: *mut PyObject) -> b
 	let Some(object) = synthetic_module_object(module_name) else {
 		return false;
 	};
-	// SAFETY: Synthetic-table entries use the `PyModuleObject` layout;
-	// writes happen outside any lock like `module_attrs_snapshot` reads.
-	unsafe {
-		(&mut *object.cast::<PyModuleObject>())
-			.attrs
-			.insert(name, value);
-	}
+	// SAFETY: Synthetic-table entries use the `PyModuleObject` layout.
+	unsafe { with_module_attrs(object.cast(), |attrs| attrs.insert(name, value)) };
 	// J0.3 GlobalIC site: module attr overlay insert/replace.
 	crate::abi::bump_namespace_version();
 	true
@@ -2993,13 +3357,6 @@ pub fn store_module_object_attr(
 	true
 }
 
-pub fn delete_active_module_attr(name: u32) -> bool {
-	let Some(module) = active_module_object() else {
-		return false;
-	};
-	delete_module_object_attr(module, name)
-}
-
 /// Delete one attribute binding from a cached module, by interned module name.
 pub fn delete_module_attr(module_name: u32, name: u32) -> bool {
 	let removed = 'removed: {
@@ -3019,12 +3376,7 @@ pub fn delete_module_attr(module_name: u32, name: u32) -> bool {
 			return false;
 		};
 		// SAFETY: Synthetic-table entries use the `PyModuleObject` layout.
-		unsafe {
-			(&mut *object.cast::<PyModuleObject>())
-				.attrs
-				.remove(&name)
-				.is_some()
-		}
+		unsafe { with_module_attrs(object.cast(), |attrs| attrs.remove(&name).is_some()) }
 	};
 	if removed {
 		// J0.3 GlobalIC site: module attr overlay removal.
@@ -3059,13 +3411,17 @@ fn unicode_text(object: *mut PyObject) -> Option<&'static str> {
 	unsafe { (&*object.cast::<PyUnicode>()).as_str() }
 }
 
-fn module_is_package(module: &PyModuleObject) -> bool {
-	let name = resolve(module.name);
-	let package = module
-		.attrs
-		.get(&intern("__package__"))
-		.copied()
-		.and_then(unicode_text);
+/// # Safety
+///
+/// `module` must point to a live `PyModuleObject`.
+unsafe fn module_is_package(module: *mut PyModuleObject) -> bool {
+	let package_id = intern("__package__");
+	// SAFETY: Vouched for by the caller.
+	let (name, package) = unsafe {
+		((*module).name, with_module_attrs(module, |attrs| attrs.get(&package_id).copied()))
+	};
+	let name = resolve(name);
+	let package = package.and_then(unicode_text);
 	matches!((name.as_deref(), package), (Some(name), Some(package)) if name == package)
 }
 
@@ -3785,14 +4141,11 @@ fn module_direct_attr(
 	if module.is_null() {
 		return None;
 	}
-	// SAFETY: Callers pass a pointer proved by `as_module`; the borrow ends
-	// before any user code can run.
-	if let Some(value) = unsafe { (&*module).attrs.get(&name_id).copied() } {
+	// SAFETY: Callers pass a pointer proved by `as_module`.
+	if let Some(value) = unsafe { with_module_attrs(module, |attrs| attrs.get(&name_id).copied()) } {
 		return Some(value);
 	}
-	// SAFETY: Same layout proof; snapshot the registry key only.
-	let registry_key = unsafe { (*module).registry_key };
-	crate::dynexec::peek_module_namespace_value(registry_key, name_text)
+	crate::dynexec::peek_module_namespace_value(module.cast(), name_text)
 }
 
 fn call_module_getattr_hook(module: *mut PyModuleObject, name_text: &str) -> Option<*mut PyObject> {
@@ -3816,7 +4169,7 @@ pub(crate) fn module_namespace_for_object(
 ) -> Option<Result<*mut PyObject, String>> {
 	let module = as_module(object)?;
 	// SAFETY: `as_module` proved the `PyModuleObject` layout.
-	Some(crate::dynexec::module_namespace_dict(unsafe { (*module).registry_key }))
+	Some(crate::dynexec::module_namespace_dict(unsafe { (*module).name }, object))
 }
 
 unsafe extern "C" fn module_getattro(module: *mut PyObject, name: *mut PyObject) -> *mut PyObject {
@@ -3835,7 +4188,8 @@ unsafe extern "C" fn module_getattro(module: *mut PyObject, name: *mut PyObject)
 		// The live namespace view: mutations through it sync back into the
 		// module attrs via the dynexec globals-registry hooks (CPython's
 		// module `__dict__` IS the module namespace).
-		return match crate::dynexec::module_namespace_dict(unsafe { (*module).registry_key }) {
+		// SAFETY: `as_module` proved the layout.
+		return match crate::dynexec::module_namespace_dict(unsafe { (*module).name }, module.cast()) {
 			Ok(dict) => dict,
 			Err(message) => return_null_with_error(message),
 		};
@@ -3876,13 +4230,11 @@ unsafe extern "C" fn module_setattro(
 		return -1;
 	};
 	let name_id = intern(name_text);
-	// SAFETY: `as_module` proved the layout.  The registry key routes the
-	// namespace-dict mirror; the interned name serves error messages.
-	let (module_name_id, module_registry_key) =
-		unsafe { ((&*module).name, (&*module).registry_key) };
+	// SAFETY: `as_module` proved the layout.
+	let module_name_id = unsafe { (*module).name };
 	if value.is_null() {
 		// SAFETY: `as_module` proved the layout.
-		let removed = unsafe { (&mut *module).attrs.remove(&name_id).is_some() };
+		let removed = unsafe { with_module_attrs(module, |attrs| attrs.remove(&name_id).is_some()) };
 		if !removed {
 			let module_name =
 				resolve(module_name_id).unwrap_or_else(|| format!("<module:{module_name_id}>"));
@@ -3893,13 +4245,11 @@ unsafe extern "C" fn module_setattro(
 		}
 		// Keep the registered namespace dict (`module.__dict__`) coherent:
 		// `dir(module)` and the getattro fallback read it.
-		crate::dynexec::sync_global_delete_for_module(module_registry_key, name_id);
+		crate::dynexec::sync_global_delete_for_module((module_name_id, module.cast()), name_id);
 	} else {
 		// SAFETY: `as_module` proved the layout.
-		unsafe {
-			(&mut *module).attrs.insert(name_id, value);
-		}
-		crate::dynexec::sync_global_store_for_module(module_registry_key, name_id, value);
+		unsafe { with_module_attrs(module, |attrs| attrs.insert(name_id, value)) };
+		crate::dynexec::sync_global_store_for_module((module_name_id, module.cast()), name_id, value);
 	}
 	// J0.3 GlobalIC site: module attr overlay insert/replace/removal.
 	crate::abi::bump_namespace_version();
@@ -3918,5 +4268,5 @@ pub unsafe extern "C" fn pon_module_has_attr(module: *mut PyObject, name: u32) -
 		return return_minus_one_with_error("attribute receiver is not a module");
 	};
 	// SAFETY: `as_module` proved the layout.
-	i32::from(unsafe { (&*module).attrs.contains_key(&name) })
+	i32::from(unsafe { with_module_attrs(module, |attrs| attrs.contains_key(&name)) })
 }

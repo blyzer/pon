@@ -14,12 +14,12 @@ use pon_jit::JitEngine;
 use pon_runtime::{
 	PyObject,
 	dynexec::{
-		DynCodeMode, DynCompileRequest, DynExecuteRequest, decode_python_source, set_ast_parse_hook,
-		set_dynamic_code_hooks,
+		DynCodeMode, DynCompileRequest, DynExecuteRequest, decode_python_source, eval_result_name,
+		set_ast_parse_hook, set_dynamic_code_hooks, take_eval_result,
 	},
 	import::{
-		SourceModuleRequest, active_module_attr, begin_module_execution, cached_module,
-		end_module_execution, install_module, set_source_module_loader,
+		SourceModuleRequest, begin_module_execution, cached_module, end_module_execution,
+		install_module, set_source_module_loader,
 	},
 	intern, pon_const_str, pon_none, pon_runtime_init, pon_sys_set_argv,
 };
@@ -343,7 +343,7 @@ fn load_source_module(
 
 fn dynexec_source(source: &str, mode: DynCodeMode) -> String {
 	match mode {
-		DynCodeMode::Eval => format!("__pon_dyn_eval_result = ({source})\n"),
+		DynCodeMode::Eval => format!("{} = ({source})\n", eval_result_name()),
 		DynCodeMode::Exec => source.to_owned(),
 		DynCodeMode::Single => dynexec_single_source(source),
 	}
@@ -387,8 +387,7 @@ fn execute_dynamic_source(
 	std::mem::forget(engine);
 	match request.mode {
 		DynCodeMode::Eval => {
-			let name = intern("__pon_dyn_eval_result");
-			active_module_attr(name).ok_or_else(|| "dynamic eval did not produce a result".to_owned())
+			take_eval_result().ok_or_else(|| "dynamic eval did not produce a result".to_owned())
 		},
 		DynCodeMode::Exec | DynCodeMode::Single => {
 			let none = unsafe { pon_none() };

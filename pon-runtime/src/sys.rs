@@ -9,7 +9,7 @@ use std::{
 
 use crate::{
 	abi::{pon_const_str, return_minus_one_with_error},
-	import::{PyModuleObject, cached_module},
+	import::cached_module,
 	intern::intern,
 	object::PyObject,
 };
@@ -64,12 +64,7 @@ unsafe fn set_argv_impl(argc: i32, argv: *const *const u8) -> Result<(), String>
 fn install_sys_argv(argv_object: *mut PyObject) -> Result<(), String> {
 	let sys =
 		cached_module(intern("sys")).ok_or_else(|| "sys module is not initialized".to_owned())?;
-	let sys = sys.cast::<PyModuleObject>();
-	unsafe {
-		(&mut *sys).attrs.insert(intern("argv"), argv_object);
-	}
-	// J0.3 GlobalIC site: module attr overlay mutation.
-	crate::abi::bump_namespace_version();
+	crate::import::store_module_object_attr(sys, intern("argv"), argv_object);
 	Ok(())
 }
 
