@@ -625,8 +625,8 @@ pub unsafe fn is_true(object: *mut PyObject) -> i32 {
 	};
 
 	if unsafe { is_exact_pylong(object) } {
-		// SAFETY: The exact-type check above proves PyLong layout.
-		return i32::from(unsafe { (*object.cast::<PyLong>()).value != 0 });
+		// `None` stands for a value beyond `i64`, whose inline payload is 0.
+		return i32::from(unsafe { crate::types::int::to_exact_inline_i64(object) } != Some(0));
 	}
 
 	let none_type = abi::runtime_none_type();
