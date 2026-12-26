@@ -29,6 +29,7 @@ use crate::{
 	gcroot::HeldRoots,
 	intern::intern,
 	object::{PyObject, PyObjectHeader, PyType, UnaryFunc},
+	rooted::Rooted,
 	thread_state::{pon_err_clear, thread_state_lock},
 	types::lazy_iter,
 };
@@ -162,9 +163,9 @@ unsafe fn current_exception_is(name: &str) -> bool {
 }
 
 /// Collects the raw (untagged) argument window of a builtin call.
-unsafe fn arg_vec(argv: *mut *mut PyObject, argc: usize) -> Option<Vec<*mut PyObject>> {
+unsafe fn arg_vec(argv: *mut *mut PyObject, argc: usize) -> Option<Rooted<*mut PyObject>> {
 	if argv.is_null() {
-		return (argc == 0).then(Vec::new);
+		return (argc == 0).then(Rooted::new);
 	}
 	// SAFETY: The caller passes a live argv window of length argc.
 	let raw = unsafe { core::slice::from_raw_parts(argv, argc) };
@@ -233,13 +234,13 @@ unsafe fn get_iter_checked(object: *mut PyObject, function_name: &str) -> *mut P
 unsafe fn collect_iterable(
 	object: *mut PyObject,
 	function_name: &str,
-) -> Result<Vec<*mut PyObject>, ()> {
+) -> Result<Rooted<*mut PyObject>, ()> {
 	let whole = crate::native::collections::stable_iterable(object);
 	let iter = unsafe { get_iter_checked(whole, function_name) };
 	if iter.is_null() {
 		return Err(());
 	}
-	let mut items = Vec::new();
+	let mut items = Rooted::new();
 	loop {
 		match unsafe { next_item(iter) } {
 			NextItem::Value(value) => items.push(value),
@@ -997,7 +998,7 @@ unsafe extern "C" fn itertools_zip_longest(argv: *mut *mut PyObject, argc: usize
 	if fillvalue.is_null() {
 		return ptr::null_mut();
 	}
-	let mut sources = Vec::with_capacity(positional.len());
+	let mut sources = Rooted::new();
 	for (index, &iterable) in positional.iter().enumerate() {
 		let iter = unsafe { get_iter_checked(iterable, "zip_longest") };
 		if iter.is_null() {
@@ -1014,7 +1015,7 @@ unsafe extern "C" fn itertools_zip_longest(argv: *mut *mut PyObject, argc: usize
 	let active = sources.len();
 	alloc_object(PyItertoolsZipLongest {
 		ob_base: PyObjectHeader::new(*ZIP_LONGEST_TYPE as *const PyType),
-		sources,
+		sources: sources.into_vec(),
 		active,
 		fillvalue,
 	})
@@ -1025,7 +1026,7 @@ unsafe extern "C" fn zip_longest_next(object: *mut PyObject) -> *mut PyObject {
 	if state.sources.is_empty() || state.active == 0 {
 		return raise_stop_iteration();
 	}
-	let mut items = Vec::with_capacity(state.sources.len());
+	let mut items = Rooted::new();
 	for slot in 0..state.sources.len() {
 		let source = state.sources[slot];
 		if source.is_null() {
@@ -1045,7 +1046,7 @@ unsafe extern "C" fn zip_longest_next(object: *mut PyObject) -> *mut PyObject {
 			},
 		}
 	}
-	tuple_from(items)
+	tuple_from(items.into_vec())
 }
 
 // ---------------------------------------------------------------------------
@@ -1099,7 +1100,7 @@ unsafe extern "C" fn itertools_product(argv: *mut *mut PyObject, argc: usize) ->
 	}
 	let mut pools = Vec::with_capacity(base_pools.len() * repeat as usize);
 	for _ in 0..repeat {
-		pools.extend(base_pools.iter().cloned());
+		pools.extend(base_pools.iter().map(|pool| pool.to_vec()));
 	}
 	let indices = vec![0; pools.len()];
 	alloc_object(PyItertoolsProduct {
@@ -1196,8 +1197,9 @@ unsafe extern "C" fn itertools_permutations(
 	alloc_object(PyItertoolsPermutations {
 		ob_base: PyObjectHeader::new(*PERMUTATIONS_TYPE as *const PyType),
 		indices: (0..n).collect(),
-		cycles: (0..r).map(|index| n - index).collect(),
-		pool,
+		// Unused when there is nothing to yield; `n - index` would underflow.
+		cycles: (0..r.min(n)).map(|index| n - index).collect(),
+		pool: pool.into_vec(),
 		r,
 		started: false,
 		done,
@@ -1279,7 +1281,7 @@ unsafe extern "C" fn itertools_combinations(
 	alloc_object(PyItertoolsCombinations {
 		ob_base: PyObjectHeader::new(*COMBINATIONS_TYPE as *const PyType),
 		indices: (0..r).collect(),
-		pool,
+		pool: pool.into_vec(),
 		r,
 		started: false,
 		done,
@@ -1367,7 +1369,7 @@ unsafe extern "C" fn itertools_combinations_with_replacement(
 	alloc_object(PyItertoolsCombinationsWithReplacement {
 		ob_base: PyObjectHeader::new(*COMBINATIONS_WITH_REPLACEMENT_TYPE as *const PyType),
 		indices: vec![0; r],
-		pool,
+		pool: pool.into_vec(),
 		r,
 		started: false,
 		done,
@@ -1834,7 +1836,7 @@ unsafe extern "C" fn batched_next(object: *mut PyObject) -> *mut PyObject {
 	if state.source.is_null() {
 		return raise_stop_iteration();
 	}
-	let mut items = Vec::with_capacity(state.n);
+	let mut items = Rooted::new();
 	while items.len() < state.n {
 		match unsafe { next_item(state.source) } {
 			NextItem::Value(value) => items.push(value),
@@ -1851,7 +1853,7 @@ unsafe extern "C" fn batched_next(object: *mut PyObject) -> *mut PyObject {
 	if items.len() < state.n && state.strict {
 		return raise_value_error("batched(): incomplete batch");
 	}
-	tuple_from(items)
+	tuple_from(items.into_vec())
 }
 
 // ---------------------------------------------------------------------------

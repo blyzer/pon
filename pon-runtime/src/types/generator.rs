@@ -68,6 +68,8 @@ pub struct PyGenerator {
 	pub kind:     u8,
 	/// Set after `close` so late resumes raise `StopIteration(None)`.
 	pub closed:   bool,
+	/// Set by the thread that is running the body.
+	pub running:  bool,
 }
 
 impl PyGenerator {
@@ -87,6 +89,7 @@ impl PyGenerator {
 			function,
 			kind: kind.as_u8(),
 			closed: false,
+			running: false,
 		}
 	}
 }

@@ -2939,3 +2939,678 @@ with tempfile.TemporaryDirectory() as root:
 "#,
 	);
 }
+
+/// A thread waiting for an object's lock did not count as stopped. If the
+/// lock's holder was stopped for a collection, both and the collector waited
+/// forever.
+#[test]
+fn collections_do_not_wait_for_threads_that_wait_for_locks() {
+	assert_script_passes(
+		"pon-lock-waits",
+		r#"
+import threading
+from collections import deque
+
+class Key:
+    def __init__(self, value): self.value = value
+    def __eq__(self, other):
+        [Key(1) for _ in range(3)]
+        return self.value == other.value
+
+def run(*functions):
+    threads = [threading.Thread(target=f) for f in functions]
+    for thread in threads: thread.start()
+    for thread in threads: thread.join()
+
+# The lock of a searched container is held during its comparisons.
+def search(items):
+    for _ in range(150):
+        assert Key(40) not in items
+for make in (deque, list):
+    items = make(Key(i) for i in range(10))
+    run(*[lambda: search(items)] * 4)
+
+# A generator's lock is held while it runs, and unrelated objects share it.
+def body():
+    for i in range(50):
+        [Key(1) for _ in range(3)]
+        yield i
+def drain():
+    for _ in range(40): assert len(list(body())) == 50
+def append():
+    lists = [[] for _ in range(4000)]
+    for i in range(8):
+        for items in lists: items.append(i)
+    assert all(len(items) == 8 for items in lists)
+run(drain, append, append)
+"#,
+	);
+}
+
+/// Built-ins kept values in buffers the collector cannot see while they ran
+/// Python code, so it could free the values too early.
+#[test]
+fn builtins_keep_collected_values_alive() {
+	assert_script_passes(
+		"pon-rooted-values",
+		r#"
+import gc, itertools, math, threading
+
+def churn():
+    gc.collect()
+    [Item(-7) for _ in range(200)]
+class Item:
+    def __init__(self, value): self.value = value
+    def __hash__(self): return self.value % 3
+    def __eq__(self, other): churn(); return self.value == other.value
+    def __lt__(self, other): churn(); return self.value < other.value
+    def __gt__(self, other): churn(); return self.value > other.value
+    def __add__(self, other): churn(); return Item(self.value + getattr(other, "value", other))
+    __radd__ = __add__
+    def __bool__(self): churn(); return self.value >= 0
+    def __float__(self): churn(); return float(self.value)
+    def __repr__(self): churn(); return f"I{self.value}"
+def items(count, start=0): return (Item(start + i) for i in range(count))
+def slow(count, start=0):
+    for i in range(count):
+        churn()
+        yield Item(start + i)
+def values(things): return sorted(thing.value for thing in things)
+def pairs(count): return ((Item(i), Item(i)) for i in range(count))
+
+ten = list(range(10))
+assert sum(items(10)).value == 45
+assert all(items(6)) and not any(Item(-1) for _ in range(6))
+assert math.dist(items(3), items(3)) == 0.0 and math.hypot(*items(1, 3)) == 3.0
+assert values(sorted(items(6))) == ten[:6] and max(items(6)).value == 5
+assert values(set(items(5)) | set(items(10))) == ten
+assert values(set(items(9)) - set(items(3))) == ten[3:9]
+assert values(set(items(5)) ^ set(items(7))) == [5, 6]
+assert set(items(5)) == set(items(5)) and dict(pairs(5)) == dict(pairs(5))
+merged = dict(pairs(3))
+merged.update(pairs(6))
+assert values(merged) == values(merged.values()) == ten[:6]
+assert values(dict(pairs(3)).keys() | items(6)) == ten[:6]
+assert sorted(repr(set(items(3)))[1:-1].split(", ")) == ["I0", "I1", "I2"]
+assert repr(list(items(3))) == "[I0, I1, I2]"
+assert repr(dict(pairs(2))) == "{I0: I0, I1: I1}"
+for group in zip(slow(4), slow(4), slow(4), strict=True): assert len(set(values(group))) == 1
+for group in itertools.zip_longest(slow(3), slow(4), fillvalue=Item(3)):
+    assert len(set(values(group))) == 1
+assert list(map(lambda *all: len(set(values(all))), slow(4), slow(4))) == [1] * 4
+assert [values(batch) for batch in itertools.batched(slow(4), 2)] == [[0, 1], [2, 3]]
+assert [values(p) for p in itertools.product(slow(2), slow(2))] == [[0, 0], [0, 1], [0, 1], [1, 1]]
+assert list(itertools.permutations([1, 2], 3)) == []
+
+# Comparisons that change the container they search.
+class Clears(Item):
+    def __eq__(self, other): target.clear(); churn(); return False
+for operation in (lambda: target.index(Item(9)), lambda: target.count(Item(9)),
+                  lambda: Item(9) in target, lambda: target.remove(Item(9)),
+                  lambda: target == [Item(9)] * 9):
+    target = [Clears(i) for i in range(9)]
+    try: assert not operation() or operation() == 0
+    except ValueError: pass
+target = [Item(1), Item(2)]
+def replacement():
+    target.append(Item(3))
+    yield Item(0)
+target[:1] = replacement()
+assert values(target) == [0, 2, 3]
+
+# Values held only by an object the collector does not trace, or by arguments
+# that are still being collected.
+class Mapping:
+    def keys(self): return [f"k{i}" for i in range(3)]
+    def __getitem__(self, key): churn(); return Item(5)
+def keywords(first, **others): return first.value, [other.value for other in others.values()]
+assert keywords(Item(1), z=Item(2), **Mapping()) == (1, [2, 5, 5, 5])
+class Meta(type):
+    def __new__(meta, name, bases, namespace, **keywords):
+        cls = type.__new__(meta, name, bases, namespace)
+        cls.keywords = values(keywords.values())
+        return cls
+    def __init__(cls, *args, **keywords): pass
+class Made(metaclass=Meta, z=Item(2), **Mapping()): pass
+assert Made.keywords == [2, 5, 5, 5]
+alias = list["Node%d" % 3]
+code = values.__code__.replace(co_name="name%d" % 5, co_consts=(None, "q%d" % 3))
+churn(); churn()
+assert alias.__args__ == ("Node3",) and repr(alias) == "list['Node3']"
+assert code.co_name == "name5" and code.co_consts == (None, "q3")
+def two():
+    for name in "ab":
+        churn()
+        yield name, Item(1)
+assert values(dict(two(), z=Item(2), y=Item(3)).values()) == [1, 1, 2, 3]
+class Clearing:
+    def __init__(self, text): self.text = text
+    def __str__(self): error.args = (); churn(); return self.text
+error = OSError(*map(Clearing, ("1", "two")))
+assert str(error) == "[Errno 1] two", str(error)
+
+# A comparison that changes the list: CPython orders and removes what is there
+# by then.
+class Edits:
+    def __init__(self, edit, result): self.edit, self.result = edit, result
+    def __eq__(self, other): self.edit(); return self.result
+items = [Edits(lambda: items.__setitem__(0, 1), False)]
+assert items < [2]
+items = [Edits(lambda: items.pop(0), True), 10, 3, 4]
+items.remove(10)
+assert items == [3, 4] or items == [10, 3, 4], items
+
+type Lazy = ["Lazy%d" % 1, Item(1)]
+assert Lazy.__value__[0] == "Lazy1"
+def make_alias(value):
+    type Late = value
+    return Late
+late = [make_alias([Item(n)]) for n in range(5)]
+churn(); churn()
+assert Lazy.__value__[0] == "Lazy1" and Lazy.__value__[1].value == 1
+assert [alias.__value__[0].value for alias in late] == list(range(5))
+
+def annotated(n):
+    def function(a: ["Note%d" % n]): pass
+    return function
+functions = [annotated(n) for n in range(5)]
+churn(); churn()
+assert [f.__annotations__["a"] for f in functions] == [["Note%d" % n] for n in range(5)]
+
+# Lists of different lengths are unequal without comparing elements.
+class Never:
+    def __eq__(self, other): raise ValueError
+assert [Never()] != [1, 2] and not [Never()] == [1, 2]
+
+# The check for a dead reference and the removal are one step.
+import _weakref, weakref
+class Key:
+    hashed = 0
+    def __hash__(self):
+        self.hashed += 1
+        if self.hashed == 3: table[self] = weakref.ref(kept)
+        return 7
+kept, key = Item(1), Key()
+def dead():
+    return weakref.ref(Item(2))
+table = {key: dead()}
+churn(); churn()
+assert table[key]() is None
+key.hashed = 1
+_weakref._remove_dead_weakref(table, key)
+assert key.hashed == 2 and not table, (key.hashed, table)
+class Table(dict): pass
+table = Table()
+table["a"] = dead()
+churn(); churn()
+_weakref._remove_dead_weakref(table, "a")
+assert not table
+try: _weakref._remove_dead_weakref(table, [])
+except TypeError: pass
+else: raise AssertionError
+
+# A dict or set that changes during a lookup must not match a stale entry.
+class Moves(Item):
+    def __hash__(self): return 1
+    def __eq__(self, other):
+        global armed
+        if armed:
+            armed = False
+            table.remove(first) if type(table) is set else table.pop(first)
+            churn()
+            table.add(twin) if type(table) is set else table.setdefault(twin, twin)
+        return self.value == other.value
+for make in (dict, set):
+    armed = False
+    first, twin = Moves(1), Moves(2)
+    table = make()
+    table.add(first) if make is set else table.setdefault(first, first)
+    armed = True
+    table.add(Moves(2)) if make is set else table.setdefault(Moves(2), None)
+    assert len(table) == 1
+class Counted(str):
+    hashes = 0
+    def __hash__(self): Counted.hashes += 1; return 5
+{}.setdefault(Counted("a"))
+assert Counted.hashes == 1
+
+# Several threads can resume one generator; all but one get an error.
+def body():
+    while True: yield sum(range(300))
+generator, results, errors = body(), [], []
+def resume():
+    for _ in range(300):
+        try: results.append(next(generator))
+        except ValueError as error: errors.append(str(error))
+threads = [threading.Thread(target=resume) for _ in range(3)]
+for thread in threads: thread.start()
+for thread in threads: thread.join()
+assert set(results) == {44850} and set(errors) <= {"generator already executing"}
+
+# Lookups while another thread changes the container.
+shared, numbers, done = {}, [], False
+def change():
+    global done
+    for i in range(20_000):
+        shared[i % 50] = i
+        shared.pop((i + 7) % 50, None)
+        numbers.append(i)
+        if len(numbers) > 40: del numbers[:30]
+    done = True
+def read():
+    while not done:
+        shared.get(3), 3 in shared, shared.copy(), len(shared)
+        numbers[:], 5 in numbers, numbers == [1], repr(numbers[-2:])
+threads = [threading.Thread(target=target) for target in (change, read, read)]
+for thread in threads: thread.start()
+for thread in threads: thread.join()
+assert done
+"#,
+	);
+}
+
+/// A fork while the background compiler had work made every collection wait for
+/// that thread, which never stops.
+#[cfg(unix)]
+#[test]
+fn collections_do_not_wait_for_the_background_compiler() {
+	assert_script_passes(
+		"pon-fork-compiler",
+		r#"
+import gc, os, threading, time
+functions = {}
+# All in one module, which makes the compilations slow.
+exec("\n".join(f"def f{i}(x):\n s = 0\n for i in range(50): s += i * x\n return s"
+               for i in range(300)), functions)
+stop = False
+def warm():
+    for i in range(300):
+        if stop: return
+        function = functions[f"f{i}"]
+        for _ in range(400): function(2)
+def fork():
+    start = time.monotonic()
+    child = os.fork()
+    if not child: os._exit(0)
+    os.waitpid(child, 0)
+    return time.monotonic() - start
+thread = threading.Thread(target=warm)
+thread.start()
+end = time.monotonic() + 3
+times = []
+while thread.is_alive() and time.monotonic() < end: times.append(fork())
+assert sorted(times)[-2] < 0.9, times
+stop = True
+thread.join()
+# With no other Python thread, there is nothing to wait for.
+assert min(fork() for _ in range(3)) < 0.9
+gc.collect()
+"#,
+	);
+}
+
+/// A signal handler could make a socket call go on with a descriptor that is
+/// another file's by then, or did not run before the call ended.
+#[cfg(unix)]
+#[test]
+fn interrupted_calls_behave_as_in_cpython() {
+	assert_script_passes(
+		"pon-interrupted-calls",
+		r#"
+import gc, io, signal, socket, tempfile, threading, time
+big = b'x' * 10_000_000
+def during(seconds, handler, call):
+    signal.signal(signal.SIGALRM, lambda *_: handler())
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try: return call()
+    except Exception as error: return error
+    finally: signal.setitimer(signal.ITIMER_REAL, 0)
+
+# A handler closes the socket, and its descriptor goes to another one.
+def replace():
+    first.close()
+    fresh.extend(socket.socketpair())
+    for end in fresh: end.setblocking(False)
+    fresh[0].send(b'private')
+    fresh[1].send(b'private')
+for timeout in None, 5:
+    for call in (lambda: first.recv(10), lambda: first.recv_into(bytearray(10)),
+                 lambda: first.recvfrom(10), lambda: first.sendall(big)):
+        fresh = []
+        first, second = socket.socketpair()
+        first.settimeout(timeout)
+        error = during(0.05, replace, call)
+        assert isinstance(error, OSError) and error.errno == 9, (timeout, error)
+        assert [end.recv(99) for end in fresh] == [b'private'] * 2
+
+# The first part of the data is sent, the rest waits for a reader.
+def fail(): raise KeyError
+first, second = socket.socketpair()
+assert isinstance(during(0.05, fail, lambda: first.sendall(big)), KeyError)
+
+# The main thread keeps its place among the threads that wait for a lock.
+lock, stop = threading.Lock(), False
+def use():
+    while not stop:
+        with lock: time.sleep(0.02)
+        time.sleep(0.001)
+threads = [threading.Thread(target=use) for _ in range(6)]
+for thread in threads: thread.start()
+time.sleep(0.1)
+for _ in range(5): assert lock.acquire(True, 5); lock.release()
+stop = True
+for thread in threads: thread.join()
+
+# Readers over raw objects written in Python.
+first, second = socket.socketpair()
+second.sendall(b'one\ntwo\n')
+second.close()
+assert first.makefile('rb').readlines() == [b'one\n', b'two\n']
+class Raw(io.RawIOBase):
+    def readable(self): return True
+    def readinto(self, buffer): raise KeyError
+try: io.BufferedReader(Raw()).read(3)
+except KeyError: pass
+else: assert False
+Raw.readinto = lambda self, buffer: 999_999
+try: io.BufferedReader(Raw()).read(3)
+except OSError: pass
+else: assert False
+class Packets(Raw):
+    def __init__(self): self.packets = [b'one\ntwo\nth', b'ree\n', b'']
+    def readinto(self, buffer):
+        packet = self.packets.pop(0)
+        buffer[:len(packet)] = packet
+        return len(packet)
+assert list(io.BufferedReader(Packets())) == [b'one\n', b'two\n', b'three\n']
+assert list(io.TextIOWrapper(io.BufferedReader(Packets()))) == ['one\n', 'two\n', 'three\n']
+reader = io.BufferedReader(Packets())
+assert reader.read(3) == b'one' and reader.peek(1) == b'\ntwo\nth'
+with tempfile.TemporaryDirectory() as directory:
+    with open(directory + '/file', 'wb+') as file:
+        file.write(b'0123456789')
+        file.seek(2)
+        file.peek(1)
+        assert file.tell() == 2 and file.write(b'X') == 1 and file.read(1) == b'3'
+        file.peek(1)
+        assert file.seek(2, 1) == 6 and file.read() == b'6789'
+
+# A finalizer can take a lock that waits for a thread stopped by the collection.
+class Garbage:
+    def __init__(self, lock): self.cycle, self.lock = self, lock
+    def __del__(self):
+        with self.lock: pass
+for lock in threading.Lock(), threading.RLock():
+    def use():
+        with lock: pass
+    for _ in range(5):
+        lock.acquire()
+        thread = threading.Thread(target=use)
+        thread.start()
+        time.sleep(0.01)
+        for _ in range(3): Garbage(lock)
+        lock.release()
+        gc.collect()
+        thread.join()
+"#,
+	);
+}
+
+/// A thread in a blocking system call held up every collection until the call
+/// returned, and a lookup kept the container locked during `__eq__`.
+#[cfg(unix)]
+#[test]
+fn blocked_threads_do_not_hold_up_others() {
+	assert_script_passes(
+		"pon-blocked-threads",
+		r#"
+import fcntl, gc, os, select, sys, tempfile, threading, time
+
+def poll(fd):
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    assert poller.poll()
+    os.read(fd, 1)
+def read_into(fd):
+    buffer = bytearray(4)
+    assert os.readinto(fd, buffer) == 1 and buffer == b"x\0\0\0"
+def wait_ready(fd):
+    assert select.select([fd], [], [])[0] == [fd]
+    os.read(fd, 1)
+def read_vectors(fd):
+    buffers = [bytearray(0), bytearray(1), bytearray(2)]
+    assert os.readv(fd, buffers) == 1 and buffers == [b"", b"x", b"\0\0"]
+for call in lambda fd: os.read(fd, 1), read_into, read_vectors, poll, wait_ready:
+    reader, writer = os.pipe()
+    thread = threading.Thread(target=call, args=(reader,))
+    thread.start()
+    time.sleep(0.05)
+    gc.collect()
+    os.write(writer, b"x")
+    thread.join()
+
+with tempfile.TemporaryDirectory() as directory:
+    path = os.path.join(directory, "lock")
+    first, second = (os.open(path, os.O_RDWR | os.O_CREAT) for _ in range(2))
+    fcntl.flock(first, fcntl.LOCK_EX)
+    thread = threading.Thread(target=fcntl.flock, args=(second, fcntl.LOCK_EX))
+    thread.start()
+    time.sleep(0.05)
+    gc.collect()
+    fcntl.flock(first, fcntl.LOCK_UN)
+    thread.join()
+    os.close(first)
+    os.close(second)
+
+reader, writer = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.read(reader, 1)
+    os._exit(3)
+thread = threading.Thread(target=lambda: statuses.append(os.waitpid(pid, 0)[1]))
+statuses = []
+thread.start()
+time.sleep(0.05)
+gc.collect()
+os.write(writer, b"x")
+thread.join()
+assert os.waitstatus_to_exitcode(statuses[0]) == 3
+
+# A forked child does not wait for the threads it left behind.
+reader, writer = os.pipe()
+busy, stop = threading.Event(), False
+def spin():
+    busy.set()
+    while not stop: pass
+threads = [threading.Thread(target=os.read, args=(reader, 1)), threading.Thread(target=spin)]
+for thread in threads: thread.start()
+busy.wait()
+for _ in range(10):
+    pid = os.fork()
+    if pid == 0:
+        gc.collect()
+        os._exit(4)
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 4
+stop = True
+os.write(writer, b"x")
+for thread in threads: thread.join()
+
+# They count as finished there. So does one that blocks in a socket call, for
+# which neither a fork nor a collection has to wait.
+import _thread, socket
+server = socket.create_server(("127.0.0.1", 0))
+served = []
+def serve():
+    connection, _ = server.accept()
+    while part := connection.recv(10): served.append(part)
+    connection.close()
+thread = threading.Thread(target=serve)
+thread.start()
+time.sleep(0.05)
+gc.collect()
+pid = os.fork()
+if pid == 0:
+    assert not thread.is_alive() and _thread._count() == 1
+    thread.join()
+    threading._shutdown()
+    with socket.create_connection(server.getsockname()) as client: client.sendall(b"hi")
+    os._exit(5)
+assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 5
+thread.join()
+assert served == [b"hi"]
+
+# The forking thread is the child's main thread and handles its signals. The
+# child can use a lock that threads of the parent wait for, and compile.
+import signal
+compiling, stop = True, False
+def compile_much():
+    source = "\n".join(f"def f{i}(x): return [x + {i} for _ in range(3)]" for i in range(60))
+    while not stop: exec(source, {})
+def child(held):
+    got = []
+    signal.signal(signal.SIGUSR1, lambda *_: got.append(1))
+    os.kill(os.getpid(), signal.SIGUSR1)
+    while not got: time.sleep(0.001)
+    assert held.locked() and not held.acquire(False)
+    exec("def f(x): return x + 1\nassert f(1) == 2", {})
+    held.release()
+    waiter = threading.Thread(target=held.acquire)
+    waiter.start()
+    waiter.join()
+def fork_much():
+    held = _thread.allocate_lock()
+    held.acquire()
+    def poll():
+        while not stop: held.acquire(True, 0.0005)
+    def wait(): held.acquire()
+    others = [threading.Thread(target=target) for target in (compile_much, poll, poll, wait)]
+    for other in others: other.start()
+    for _ in range(10):
+        pid = os.fork()
+        if pid == 0:
+            try: child(held)
+            except BaseException as error: os.write(2, repr(error).encode()); os._exit(1)
+            os._exit(6)
+        exits.append(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+    held.release()
+exits = []
+thread = threading.Thread(target=fork_much)
+thread.start()
+while len(exits) < 10 and thread.is_alive(): time.sleep(0.01)
+stop = True
+thread.join()
+assert exits == [6] * 10, exits
+
+# A signal handler runs, and can raise, while a socket call blocks.
+def interrupt(*_): raise InterruptedError
+signal.signal(signal.SIGALRM, interrupt)
+signal.setitimer(signal.ITIMER_REAL, 0.05)
+try: server.accept()
+except InterruptedError: pass
+else: raise AssertionError("accept was not interrupted")
+
+# A buffer that is resized while data is awaited stays allocated.
+left, right = socket.socketpair()
+buffer = bytearray(1 << 16)
+thread = threading.Thread(target=left.recv_into, args=(buffer,))
+thread.start()
+time.sleep(0.05)
+buffer.clear()
+junk = [bytearray(1 << 16) for _ in range(20)]
+right.sendall(b"x" * (1 << 16))
+thread.join()
+assert not any(any(part) for part in junk)
+
+# A full stdout does not keep errors from being reported.
+out, full = os.pipe()
+errors, stderr = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.dup2(full, 1)
+    os.dup2(stderr, 2)
+    threading.Thread(target=print, args=("x" * 1000000,), daemon=True).start()
+    time.sleep(0.1)
+    sys.excepthook(ValueError, ValueError("reported"), None)
+    os._exit(7)
+assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 7
+assert b"reported" in os.read(errors, 1000)
+
+# Writing in parts, and through several buffers.
+reader, writer = os.pipe()
+os.set_blocking(writer, False)
+data = memoryview(bytearray(bytes(range(256))) * (3 << 12))
+received = []
+def receive():
+    while part := os.read(reader, 1 << 16): received.append(part)
+thread = threading.Thread(target=receive)
+thread.start()
+left = data
+while left:
+    try: left = left[os.write(writer, left):]
+    except BlockingIOError: time.sleep(0.0005)
+os.set_blocking(writer, True)
+assert os.writev(writer, [b"a", bytearray(b"bc"), memoryview(b"d")]) == 4
+os.close(writer)
+thread.join()
+assert b"".join(received) == bytes(data) + b"abcd"
+
+class Waits:
+    def __hash__(self): return 1
+    def __eq__(self, other):
+        global waiting
+        waiting = True
+        while not written: pass
+        return False
+for lookup in (lambda: table.get(Waits()), lambda: Waits() in table, lambda: Waits() in {Waits()}):
+    table, written, waiting = {}, True, False
+    table[Waits()] = 1
+    written = False
+    def write():
+        global written
+        while not waiting: time.sleep(0.001)
+        table["key"] = 1
+        written = True
+    thread = threading.Thread(target=write)
+    thread.start()
+    lookup()
+    thread.join()
+
+# A message is sent whole.
+import socket
+first, second = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+for end in first, second:
+    for option in socket.SO_SNDBUF, socket.SO_RCVBUF:
+        end.setsockopt(socket.SOL_SOCKET, option, 4 << 20)
+first.setblocking(False)
+size = (1 << 20) + 5000
+try: sent = os.write(first.fileno(), bytearray(size))
+except OSError: pass # The system does not allow so large a buffer.
+else: assert sent == size == len(second.recv(size * 2))
+
+# Writes during a comparison do not make the lookup start over for good.
+class Slow:
+    compared = 0
+    def __init__(self, value): self.value = value
+    def __hash__(self): return 1
+    def __eq__(self, other):
+        Slow.compared += 1
+        time.sleep(0.003)
+        return self.value == other.value
+for table in {Slow(1): 1, Slow(2): 2}, {Slow(1), Slow(2)}:
+    Slow.compared, done = 0, False
+    def change():
+        number = 10
+        while not done:
+            number += 1
+            if isinstance(table, dict): table[number] = 1; del table[number]
+            else: table.add(number); table.discard(number)
+            time.sleep(0.0005)
+    thread = threading.Thread(target=change)
+    thread.start()
+    assert Slow(3) not in table and Slow(2) in table
+    done = True
+    thread.join()
+    assert Slow.compared <= 20, Slow.compared
+"#,
+	);
+}

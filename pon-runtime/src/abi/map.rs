@@ -12,6 +12,7 @@ use pon_gc::{GcTypeInfo, TypeId};
 
 use crate::{
 	object::{PyObject, PyType, as_object_ptr},
+	rooted::Rooted,
 	thread_state::pon_err_set,
 	types::{dict, frozenset, method, set_},
 };
@@ -73,7 +74,7 @@ fn ensure_runtime_for_map() -> Result<(), String> {
 	super::ensure_runtime_initialized()
 }
 
-fn null_error(message: impl Into<String>) -> *mut PyObject {
+pub(crate) fn null_error(message: impl Into<String>) -> *mut PyObject {
 	let message = message.into();
 	if super::exc::pending_exception_object().is_some() {
 		return ptr::null_mut();
@@ -298,8 +299,7 @@ pub unsafe extern "C" fn pon_build_map(
 ///
 /// Same deadlock contract as [`pon_build_map`]: element hashing and dedup
 /// equality run BEFORE `with_runtime`; the lock scope allocates and fills
-/// storage from the pre-computed hashes (the set layout stores no hashes, so
-/// the fill must never rehash elements).
+/// storage from the pre-computed hashes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pon_build_set(items: *mut *mut PyObject, count: usize) -> *mut PyObject {
 	super::catch_object_helper(|| {
@@ -624,7 +624,7 @@ pub unsafe extern "C" fn pon_dict_get_method(
 			Some(value) => value,
 			None => return null_error("runtime is not initialized"),
 		};
-		match unsafe { dict::dict_get(map, key) } {
+		match unsafe { dict::dict_get_locked(map, key) } {
 			Ok(Some(value)) => value,
 			Ok(None) => fallback,
 			Err(message) => null_error(message),
@@ -694,7 +694,7 @@ pub(crate) fn alloc_dict_subclass_instance(
 					weakrefs: ptr::null_mut(),
 					finalized: false,
 				},
-				storage: dict::PyDictStorage { entries: Vec::new(), buckets: Vec::new() },
+				storage: dict::PyDictStorage { entries: Vec::new(), buckets: Vec::new(), version: 0 },
 			});
 		}
 		Ok(as_object_ptr(object))
@@ -845,12 +845,14 @@ pub(crate) unsafe extern "C" fn dict_copy_method_trampoline(
 		Ok(entries) => entries,
 		Err(message) => return null_error(message),
 	};
-	let mut pairs = Vec::with_capacity(entries.len() * 2);
-	for entry in entries {
-		pairs.push(entry.key);
-		pairs.push(entry.value);
+	match super::with_runtime(|runtime| {
+		let copy = alloc_dict(runtime, entries.len());
+		unsafe { dict::dict_fill_prehashed(copy, &entries) }.map(|()| copy)
+	}) {
+		Some(Ok(copy)) => copy,
+		Some(Err(message)) => null_error(message),
+		None => null_error("runtime is not initialized"),
 	}
-	unsafe { pon_build_map(pairs.as_mut_ptr(), pairs.len() / 2) }
 }
 
 pub(crate) unsafe extern "C" fn dict_setdefault_method_trampoline(
@@ -1034,14 +1036,12 @@ pub unsafe extern "C" fn pon_dict_setdefault(
 			None => return null_error("runtime is not initialized"),
 		};
 		let _guard = crate::sync::begin_critical_section(map);
-		match unsafe { dict::dict_get(map, key) } {
-			Ok(Some(existing)) => existing,
-			Ok(None) => match unsafe { dict::dict_insert(map, key, value) } {
-				Ok(()) => {
+		match unsafe { dict::dict_setdefault(map, key, value) } {
+			Ok((value, inserted)) => {
+				if inserted {
 					crate::dynexec::sync_globals_dict_set(map, key, value);
-					value
-				},
-				Err(message) => null_error(message),
+				}
+				value
 			},
 			Err(message) => null_error(message),
 		}
@@ -1168,8 +1168,8 @@ pub unsafe extern "C" fn pon_dict_iter_next(iterator: *mut PyObject) -> *mut PyO
 		let dict = unsafe { (*iterator.cast::<dict::PyDictIter>()).dict };
 		let _guard = crate::sync::begin_critical_section2(iterator, dict);
 		let iter = unsafe { &mut *iterator.cast::<dict::PyDictIter>() };
-		let entries = match unsafe { dict::dict_entries_snapshot(iter.dict) } {
-			Ok(entries) => entries,
+		let entries = match unsafe { dict::dict_ref(iter.dict) } {
+			Ok(storage) => &storage.entries,
 			Err(message) => return null_error(message),
 		};
 		let Some(entry) = entries.get(iter.index).copied() else {
@@ -1218,13 +1218,13 @@ fn dict_view_type_name(kind: dict::DictIterKind) -> &'static str {
 fn dict_projection_entries(
 	map: *mut PyObject,
 	kind: dict::DictIterKind,
-) -> Result<Vec<*mut PyObject>, String> {
+) -> Result<Rooted<*mut PyObject>, String> {
 	let entries = unsafe { dict::dict_entries_snapshot(map)? };
 	Ok(match kind {
 		dict::DictIterKind::Keys => entries.into_iter().map(|entry| entry.key).collect(),
 		dict::DictIterKind::Values => entries.into_iter().map(|entry| entry.value).collect(),
 		dict::DictIterKind::Items => {
-			let mut projected = Vec::with_capacity(entries.len());
+			let mut projected = Rooted::new();
 			for entry in entries {
 				let pair = match super::with_runtime(|runtime| {
 					super::seq::alloc_tuple_from_slice(runtime, &[entry.key, entry.value])
@@ -1240,7 +1240,7 @@ fn dict_projection_entries(
 	})
 }
 
-fn dict_view_set_entries(view: *mut PyObject) -> Result<Vec<*mut PyObject>, String> {
+fn dict_view_set_entries(view: *mut PyObject) -> Result<Rooted<*mut PyObject>, String> {
 	let Some(view_ref) = (unsafe { dict::dict_view_ref(view) }) else {
 		return Err("expected dict view object".to_owned());
 	};
@@ -1250,7 +1250,7 @@ fn dict_view_set_entries(view: *mut PyObject) -> Result<Vec<*mut PyObject>, Stri
 	dict_projection_entries(view_ref.dict, view_ref.kind)
 }
 
-fn set_binary_rhs_entries(object: *mut PyObject) -> Result<Vec<*mut PyObject>, String> {
+fn set_binary_rhs_entries(object: *mut PyObject) -> Result<Rooted<*mut PyObject>, String> {
 	if unsafe { dict::is_setlike_dict_view(object) } {
 		dict_view_set_entries(object)
 	} else {
@@ -1340,7 +1340,9 @@ fn dict_view_contains(view: *mut PyObject, item: *mut PyObject) -> Result<bool, 
 		return Err("expected dict view object".to_owned());
 	};
 	match view_ref.kind {
-		dict::DictIterKind::Keys => unsafe { dict::dict_contains(view_ref.dict, item) },
+		dict::DictIterKind::Keys => {
+			Ok(unsafe { dict::dict_get_locked(view_ref.dict, item)? }.is_some())
+		},
 		dict::DictIterKind::Values => {
 			let entries = unsafe { dict::dict_entries_snapshot(view_ref.dict)? };
 			for entry in entries {
@@ -1391,10 +1393,10 @@ fn set_op_entries(
 	left: &[*mut PyObject],
 	right: &[*mut PyObject],
 	op: DictViewSetOp,
-) -> Result<Vec<*mut PyObject>, String> {
+) -> Result<Rooted<*mut PyObject>, String> {
 	match op {
 		DictViewSetOp::Difference => {
-			let mut entries = Vec::new();
+			let mut entries = Rooted::new();
 			for item in left {
 				if unsafe { set_::find_element_index(right, *item)? }.is_none() {
 					entries.push(*item);
@@ -1403,7 +1405,7 @@ fn set_op_entries(
 			Ok(entries)
 		},
 		DictViewSetOp::Intersection => {
-			let mut entries = Vec::new();
+			let mut entries = Rooted::new();
 			for item in left {
 				if unsafe { set_::find_element_index(right, *item)? }.is_some() {
 					entries.push(*item);
@@ -1412,12 +1414,12 @@ fn set_op_entries(
 			Ok(entries)
 		},
 		DictViewSetOp::Union => {
-			let mut entries = left.to_vec();
+			let mut entries = Rooted::from(left.to_vec());
 			unsafe { set_::insert_unique_entries(&mut entries, right)? };
 			Ok(entries)
 		},
 		DictViewSetOp::SymmetricDifference => {
-			let mut entries = Vec::new();
+			let mut entries = Rooted::new();
 			for item in left {
 				if unsafe { set_::find_element_index(right, *item)? }.is_none() {
 					entries.push(*item);
@@ -1458,12 +1460,10 @@ fn dict_view_set_op(
 				Ok(entries) => entries,
 				Err(message) => return null_error(message),
 			};
-			let left_guard = super::scoped_roots(&left as *const _);
 			let right = match set_argument_entries(other) {
 				Ok(entries) => entries,
 				Err(message) => return null_error(message),
 			};
-			drop(left_guard);
 			(left, right)
 		};
 		let left_entries = match unsafe { frozenset::unique_entries(&left_values) } {
@@ -1478,7 +1478,8 @@ fn dict_view_set_op(
 			Ok(entries) => entries,
 			Err(message) => return null_error(message),
 		};
-		match super::with_runtime(|runtime| build_plain_set_from_entries(runtime, entries)) {
+		match super::with_runtime(|runtime| build_plain_set_from_entries(runtime, entries.into_vec()))
+		{
 			Some(object) => object,
 			None => null_error("runtime is not initialized"),
 		}
@@ -1551,7 +1552,7 @@ pub unsafe extern "C" fn pon_dict_view_reflected_symmetric_difference(
 
 fn dict_view_compare_rhs_entries(
 	object: *mut PyObject,
-) -> Option<Result<Vec<*mut PyObject>, String>> {
+) -> Option<Result<Rooted<*mut PyObject>, String>> {
 	if unsafe { dict::is_setlike_dict_view(object) } {
 		Some(dict_view_set_entries(object))
 	} else if unsafe { set_::is_any_set(object) } {
@@ -1641,7 +1642,6 @@ pub unsafe extern "C" fn pon_dict_view_richcompare(
 
 fn dict_view_is_disjoint(view: *mut PyObject, other: *mut PyObject) -> Result<bool, String> {
 	let view_entries = dict_view_set_entries(view)?;
-	let _guard = super::scoped_roots(&view_entries as *const _);
 	let left_entries = unsafe { frozenset::unique_entries(&view_entries)? };
 	Ok(!argument_has_member(&left_entries, other, true)?)
 }
@@ -1713,13 +1713,11 @@ pub unsafe extern "C" fn pon_set_update(
 			Ok(values) => values,
 			Err(message) => return null_error(message),
 		};
-		let guard = super::scoped_roots(&values as *const _);
-		for item in values.iter().copied() {
+		for &item in &values {
 			if unsafe { pon_set_add(set, item) }.is_null() {
 				return ptr::null_mut();
 			}
 		}
-		drop(guard);
 		return set;
 	}
 	loop {
@@ -1758,11 +1756,12 @@ pub unsafe extern "C" fn pon_set_discard(set: *mut PyObject, item: *mut PyObject
 pub unsafe extern "C" fn pon_contains(container: *mut PyObject, item: *mut PyObject) -> c_int {
 	crate::untag_prelude!(err = -1; container, item);
 	super::catch_status_helper(|| {
-		let _guard = crate::sync::begin_critical_section(container);
 		if unsafe { dict::is_dict(container) } {
+			let _guard = crate::sync::begin_critical_section(container);
 			return contains_result(unsafe { dict::dict_contains(container, item) });
 		}
 		if unsafe { set_::is_any_set(container) } {
+			let _guard = crate::sync::begin_critical_section(container);
 			return contains_result(unsafe { set_::set_contains(container, item) });
 		}
 		if let Some(slot) = unsafe { sequence_contains_slot(container) } {
@@ -1901,9 +1900,12 @@ pub unsafe extern "C" fn pon_set_iter_next(iterator: *mut PyObject) -> *mut PyOb
 		let set = unsafe { (*iterator.cast::<set_::PySetIter>()).set };
 		let _guard = crate::sync::begin_critical_section2(iterator, set);
 		let iter = unsafe { &mut *iterator.cast::<set_::PySetIter>() };
-		let entries = match unsafe { set_::entries_snapshot(iter.set) } {
-			Ok(entries) => entries,
-			Err(message) => return null_error(message),
+		let entries = match unsafe { set_::set_ref(iter.set) } {
+			Ok(set) => &set.entries,
+			Err(_) => match unsafe { frozenset::frozenset_ref(iter.set) } {
+				Ok(set) => &set.entries,
+				Err(message) => return null_error(message),
+			},
 		};
 		let Some(value) = entries.get(iter.index).copied() else {
 			return raise_stop_iteration();
@@ -1931,7 +1933,9 @@ pub unsafe extern "C" fn pon_set_union(left: *mut PyObject, right: *mut PyObject
 		if let Err(message) = unsafe { set_::insert_unique_entries(&mut entries, &right_entries) } {
 			return null_error(message);
 		}
-		match super::with_runtime(|runtime| build_set_binary_result(runtime, left, right, entries)) {
+		match super::with_runtime(|runtime| {
+			build_set_binary_result(runtime, left, right, entries.into_vec())
+		}) {
 			Some(object) => object,
 			None => null_error("runtime is not initialized"),
 		}
@@ -1955,7 +1959,7 @@ pub unsafe extern "C" fn pon_set_intersection(
 			Ok(entries) => entries,
 			Err(message) => return null_error(message),
 		};
-		let mut entries = Vec::new();
+		let mut entries = Rooted::new();
 		for item in left_entries {
 			match unsafe { set_::find_element_index(&right_entries, item) } {
 				Ok(Some(_)) => entries.push(item),
@@ -1963,7 +1967,9 @@ pub unsafe extern "C" fn pon_set_intersection(
 				Err(message) => return null_error(message),
 			}
 		}
-		match super::with_runtime(|runtime| build_set_binary_result(runtime, left, right, entries)) {
+		match super::with_runtime(|runtime| {
+			build_set_binary_result(runtime, left, right, entries.into_vec())
+		}) {
 			Some(object) => object,
 			None => null_error("runtime is not initialized"),
 		}
@@ -1987,7 +1993,7 @@ pub unsafe extern "C" fn pon_set_difference(
 			Ok(entries) => entries,
 			Err(message) => return null_error(message),
 		};
-		let mut entries = Vec::new();
+		let mut entries = Rooted::new();
 		for item in left_entries {
 			match unsafe { set_::find_element_index(&right_entries, item) } {
 				Ok(Some(_)) => {},
@@ -1995,7 +2001,9 @@ pub unsafe extern "C" fn pon_set_difference(
 				Err(message) => return null_error(message),
 			}
 		}
-		match super::with_runtime(|runtime| build_set_binary_result(runtime, left, right, entries)) {
+		match super::with_runtime(|runtime| {
+			build_set_binary_result(runtime, left, right, entries.into_vec())
+		}) {
 			Some(object) => object,
 			None => null_error("runtime is not initialized"),
 		}
@@ -2005,9 +2013,9 @@ pub unsafe extern "C" fn pon_set_difference(
 unsafe fn symmetric_difference_entries(
 	left_entries: &[*mut PyObject],
 	right_values: &[*mut PyObject],
-) -> Result<Vec<*mut PyObject>, String> {
+) -> Result<Rooted<*mut PyObject>, String> {
 	let right_entries = unsafe { frozenset::unique_entries(right_values)? };
-	let mut entries = Vec::with_capacity(left_entries.len().saturating_add(right_entries.len()));
+	let mut entries = Rooted::new();
 	for item in left_entries {
 		if unsafe { set_::find_element_index(&right_entries, *item)? }.is_none() {
 			entries.push(*item);
@@ -2042,7 +2050,9 @@ pub unsafe extern "C" fn pon_set_symmetric_difference(
 			Ok(entries) => entries,
 			Err(message) => return null_error(message),
 		};
-		match super::with_runtime(|runtime| build_set_binary_result(runtime, left, right, entries)) {
+		match super::with_runtime(|runtime| {
+			build_set_binary_result(runtime, left, right, entries.into_vec())
+		}) {
 			Some(object) => object,
 			None => null_error("runtime is not initialized"),
 		}
@@ -2088,7 +2098,6 @@ fn visit_set_argument(
 			super::seq::sequence_to_vec(object)?
 		},
 	};
-	let _guard = super::scoped_roots(&entries as *const _);
 	for &item in &entries {
 		if visit(item, from_iterable)? {
 			break;
@@ -2099,17 +2108,12 @@ fn visit_set_argument(
 
 /// Collects every element of a set-method argument. The accumulated `Vec` is
 /// registered as a root, because advancing an iterator can re-enter pon.
-fn set_argument_entries(object: *mut PyObject) -> Result<Vec<*mut PyObject>, String> {
-	let mut entries = Vec::new();
-	let guard = super::scoped_roots(&entries as *const _);
-	// SAFETY: Only the closure touches the vector while it runs; the root
-	// registration reads it through its address.
-	let target = &raw mut entries;
+fn set_argument_entries(object: *mut PyObject) -> Result<Rooted<*mut PyObject>, String> {
+	let mut entries = Rooted::new();
 	visit_set_argument(object, &mut |item, _| {
-		unsafe { (*target).push(item) };
+		entries.push(item);
 		Ok(false)
 	})?;
-	drop(guard);
 	Ok(entries)
 }
 
@@ -2217,6 +2221,7 @@ unsafe extern "C" fn set_contains_method_trampoline(
 			args.len().saturating_sub(1)
 		));
 	}
+	let _guard = crate::sync::begin_critical_section(args[0]);
 	match unsafe { set_::set_contains(args[0], args[1]) } {
 		Ok(value) => unsafe { super::number::pon_const_bool(c_int::from(value)) },
 		Err(message) => null_error(message),
@@ -2264,10 +2269,9 @@ fn fold_set_op_entries(
 	receiver: *mut PyObject,
 	others: &[*mut PyObject],
 	op: DictViewSetOp,
-) -> Result<Vec<*mut PyObject>, String> {
+) -> Result<Rooted<*mut PyObject>, String> {
 	let left_values = unsafe { set_::entries_snapshot(receiver) }?;
-	let mut entries = unsafe { frozenset::unique_entries(&left_values) }?;
-	let _guard = super::scoped_roots(&entries as *const _);
+	let mut entries = Rooted::from(unsafe { frozenset::unique_entries(&left_values) }?);
 	for other in others {
 		if matches!(op, DictViewSetOp::Intersection) {
 			let mut found = members_in_argument(&entries, *other)?.into_iter();
@@ -2292,7 +2296,9 @@ fn set_method_folded_result(
 		Ok(entries) => entries,
 		Err(message) => return null_error(message),
 	};
-	match super::with_runtime(|runtime| build_set_from_entries(runtime, receiver, entries)) {
+	match super::with_runtime(|runtime| {
+		build_set_from_entries(runtime, receiver, entries.into_vec())
+	}) {
 		Some(object) => object,
 		None => null_error("runtime is not initialized"),
 	}
@@ -2357,12 +2363,9 @@ unsafe extern "C" fn set_intersection_update_method_trampoline(
 		Err(message) => return null_error(message),
 	};
 	let _guard = crate::sync::begin_critical_section(args[0]);
-	let set = match unsafe { set_::set_mut(args[0]) } {
-		Ok(set) => set,
-		Err(message) => return null_error(message),
-	};
-	set.entries = entries;
-	set.buckets.clear();
+	if let Err(message) = unsafe { set_::replace_entries(args[0], entries.into_vec()) } {
+		return null_error(message);
+	}
 	map_none()
 }
 
@@ -2379,17 +2382,19 @@ unsafe extern "C" fn set_difference_update_method_trampoline(
 			"set.difference_update() expected at least 1 argument".to_owned(),
 		);
 	}
-	let entries = match fold_set_op_entries(args[0], &args[1..], DictViewSetOp::Difference) {
-		Ok(entries) => entries,
-		Err(message) => return null_error(message),
-	};
-	let _guard = crate::sync::begin_critical_section(args[0]);
-	let set = match unsafe { set_::set_mut(args[0]) } {
-		Ok(set) => set,
-		Err(message) => return null_error(message),
-	};
-	set.entries = entries;
-	set.buckets.clear();
+	// One element at a time, so changes made meanwhile are kept.
+	for &other in &args[1..] {
+		let values = match set_argument_entries(other) {
+			Ok(values) => values,
+			Err(message) => return null_error(message),
+		};
+		for &value in &values {
+			let _guard = crate::sync::begin_critical_section(args[0]);
+			if let Err(message) = unsafe { set_::set_remove(args[0], value) } {
+				return null_error(message);
+			}
+		}
+	}
 	map_none()
 }
 
@@ -2411,7 +2416,6 @@ unsafe extern "C" fn set_symmetric_difference_method_trampoline(
 		Ok(entries) => entries,
 		Err(message) => return null_error(message),
 	};
-	let _left_guard = super::scoped_roots(&left_entries as *const _);
 	let right_values = match set_argument_entries(args[1]) {
 		Ok(entries) => entries,
 		Err(message) => return null_error(message),
@@ -2420,7 +2424,8 @@ unsafe extern "C" fn set_symmetric_difference_method_trampoline(
 		Ok(entries) => entries,
 		Err(message) => return null_error(message),
 	};
-	match super::with_runtime(|runtime| build_set_from_entries(runtime, args[0], entries)) {
+	match super::with_runtime(|runtime| build_set_from_entries(runtime, args[0], entries.into_vec()))
+	{
 		Some(object) => object,
 		None => null_error("runtime is not initialized"),
 	}
@@ -2440,26 +2445,20 @@ unsafe extern "C" fn set_symmetric_difference_update_method_trampoline(
 			args.len().saturating_sub(1)
 		));
 	}
-	let left_entries = match unsafe { set_::entries_snapshot(args[0]) } {
-		Ok(entries) => entries,
-		Err(message) => return null_error(message),
-	};
-	let _left_guard = super::scoped_roots(&left_entries as *const _);
-	let right_values = match set_argument_entries(args[1]) {
-		Ok(entries) => entries,
-		Err(message) => return null_error(message),
-	};
-	let entries = match unsafe { symmetric_difference_entries(&left_entries, &right_values) } {
-		Ok(entries) => entries,
-		Err(message) => return null_error(message),
-	};
-	let _guard = crate::sync::begin_critical_section(args[0]);
-	let set = match unsafe { set_::set_mut(args[0]) } {
-		Ok(set) => set,
-		Err(message) => return null_error(message),
-	};
-	set.entries = entries;
-	set.buckets.clear();
+	let result = set_argument_entries(args[1]).and_then(|values| {
+		let values = Rooted::from(unsafe { frozenset::unique_entries(&values)? });
+		// One element at a time, so changes made meanwhile are kept.
+		for &value in &values {
+			let _guard = crate::sync::begin_critical_section(args[0]);
+			if !unsafe { set_::set_remove(args[0], value)? } {
+				unsafe { set_::set_add(args[0], value)? };
+			}
+		}
+		Ok(())
+	});
+	if let Err(message) = result {
+		return null_error(message);
+	}
 	map_none()
 }
 
@@ -2613,7 +2612,9 @@ unsafe extern "C" fn set_copy_method_trampoline(
 		Ok(entries) => entries,
 		Err(message) => return null_error(message),
 	};
-	match super::with_runtime(|runtime| build_set_from_entries(runtime, receiver, entries)) {
+	match super::with_runtime(|runtime| {
+		build_set_from_entries(runtime, receiver, entries.into_vec())
+	}) {
 		Some(object) => object,
 		None => null_error("runtime is not initialized"),
 	}

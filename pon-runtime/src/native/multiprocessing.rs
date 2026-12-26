@@ -864,7 +864,7 @@ fn current_ident() -> u64 {
 fn sem_wait_blocking(handle: SemHandle) -> Result<(), ErrnoSnapshot> {
 	loop {
 		// SAFETY: `handle` is a live POSIX semaphore handle.
-		if unsafe { libc::sem_wait(handle) } == 0 {
+		if crate::sync::blocking(|| unsafe { libc::sem_wait(handle) }) == 0 {
 			return Ok(());
 		}
 		let error = errno_snapshot("sem_wait");
@@ -883,7 +883,7 @@ fn sem_wait_deadline(handle: SemHandle, seconds: f64) -> Result<bool, ErrnoSnaps
 		if Instant::now() >= deadline {
 			return Ok(false);
 		}
-		std::thread::sleep(POLL_INTERVAL);
+		crate::sync::blocking(|| std::thread::sleep(POLL_INTERVAL));
 	}
 }
 

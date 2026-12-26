@@ -114,6 +114,22 @@ impl Default for ThreadRegistry {
 
 static THREAD_REGISTRY: ThreadRegistry = ThreadRegistry::new();
 
+/// Runs `fork` and, in the child, forgets the threads that exist only in the
+/// parent. A collection in the child would wait for them forever.
+///
+/// The other threads should be stopped, see [`crate::abi::fork_stopped`].
+pub(crate) fn fork_registered(fork: impl FnOnce() -> libc::pid_t) -> libc::pid_t {
+	let current = THREAD_REGISTRY.attach_current();
+	let mut threads = lock_records(&THREAD_REGISTRY.threads);
+	let pid = fork();
+	if pid == 0 {
+		threads.retain(|record| ptr::eq(record.state, current));
+		crate::native::thread::after_fork_in_child();
+		crate::sys::stdio_after_fork_in_child();
+	}
+	pid
+}
+
 /// Returns the process registry for attached runtime threads.
 #[must_use]
 pub fn thread_registry() -> &'static ThreadRegistry {
@@ -138,6 +154,12 @@ impl Drop for LocalAttachment {
 
 thread_local! {
  static LOCAL_THREAD_STATE:LocalAttachment=const{LocalAttachment(std::cell::Cell::new(None))};
+}
+
+/// Whether collections wait for this thread. The background compiler is not
+/// attached: it runs no Python code and passes no safepoint.
+pub(crate) fn current_thread_is_attached() -> bool {
+	LOCAL_THREAD_STATE.with(|slot| slot.0.get().is_some())
 }
 
 /// Returns the current OS thread's runtime state, attaching it lazily.
@@ -301,6 +323,9 @@ pub unsafe extern "C" fn pon_thread_start_new(entry: *const u8, arg: *mut PyObje
 					crate::aot_entry::capture_stack_base(
 						ptr::addr_of_mut!(stack_base_marker).cast::<u8>(),
 					);
+					// A collection that began before this thread was registered did
+					// not wait for it.
+					crate::sync::park_for_collection();
 					let _ = catch_unwind(AssertUnwindSafe(|| {
 						// SAFETY: The ABI caller supplied a function with PonThreadEntry shape.
 						let entry: PonThreadEntry = unsafe { std::mem::transmute(entry_addr) };
@@ -332,9 +357,7 @@ pub unsafe extern "C" fn pon_thread_start_new(entry: *const u8, arg: *mut PyObje
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pon_gc_safe_region_enter() -> i32 {
 	match catch_unwind(AssertUnwindSafe(|| {
-		let mut marker = 0usize;
-		let mut state = crate::thread_state::thread_state_lock();
-		state.enter_gc_safe_region((&mut marker as *mut usize).cast::<u8>());
+		crate::sync::enter_blocking_region();
 		0
 	})) {
 		Ok(status) => status,
@@ -348,18 +371,12 @@ pub unsafe extern "C" fn pon_gc_safe_region_enter() -> i32 {
 /// Leaves a GC-safe region previously entered by this thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pon_gc_safe_region_leave() -> i32 {
-	match catch_unwind(AssertUnwindSafe(|| {
-		let result = {
-			let mut state = crate::thread_state::thread_state_lock();
-			state.leave_gc_safe_region()
-		};
-		match result {
-			Ok(()) => 0,
-			Err(message) => {
-				pon_err_set(message);
-				-1
-			},
-		}
+	match catch_unwind(AssertUnwindSafe(|| match crate::sync::leave_blocking_region() {
+		Ok(()) => 0,
+		Err(message) => {
+			pon_err_set(message);
+			-1
+		},
 	})) {
 		Ok(status) => status,
 		Err(_) => {

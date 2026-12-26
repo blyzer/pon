@@ -46,6 +46,7 @@ use crate::{
 	abi,
 	intern::intern,
 	object::{CallFunc, PyObject, PyObjectHeader, PyType, as_object_ptr},
+	rooted::Rooted,
 	thread_state::{pon_err_message, pon_err_occurred, pon_err_set},
 };
 
@@ -842,8 +843,8 @@ unsafe extern "C" fn cfunction_call(
 	// Keyword operands snapshot: tp_call hands kwargs as a dict (or NULL).
 	// The tuple conventions forward the dict itself; the fastcall
 	// convention flattens it into `argv[nargs..]` + a kwnames tuple below.
-	let kwarg_entries: Vec<crate::types::dict::DictEntry> = if _kwargs.is_null() {
-		Vec::new()
+	let kwarg_entries: Rooted<crate::types::dict::DictEntry> = if _kwargs.is_null() {
+		Rooted::new()
 	} else {
 		match unsafe { crate::types::dict::dict_entries_snapshot(crate::tag::untag_arg(_kwargs)) } {
 			Ok(entries) => entries,

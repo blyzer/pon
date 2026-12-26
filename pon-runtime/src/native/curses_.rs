@@ -24,6 +24,7 @@ use crate::{
 	abi::{self, pon_const_int, pon_const_str, pon_make_function},
 	intern::intern,
 	object::{PyObject, PyObjectHeader, PyType},
+	rooted::Rooted,
 	thread_state::{pon_err_clear, pon_err_message},
 	types::{
 		bytearray_ as bytearray_type, bytes_ as bytes_type,
@@ -923,18 +924,21 @@ fn cstring_bytes_arg(object: *mut PyObject, name: &str) -> Result<CString, *mut 
 		.map_err(|_| value_error("embedded null character"))
 }
 
-fn sequence_items(object: *mut PyObject, name: &str) -> Result<Vec<*mut PyObject>, *mut PyObject> {
+fn sequence_items(
+	object: *mut PyObject,
+	name: &str,
+) -> Result<Rooted<*mut PyObject>, *mut PyObject> {
 	let object = untag(object);
 	if object.is_null() {
 		return Err(type_error(&format!("{name} must be a sequence")));
 	}
 	match unsafe { crate::types::dict::type_name(object) } {
-		Some("list") => {
-			Ok(unsafe { (*object.cast::<crate::types::list::PyList>()).as_slice() }.to_vec())
-		},
-		Some("tuple") => {
-			Ok(unsafe { (*object.cast::<crate::types::tuple::PyTuple>()).as_slice() }.to_vec())
-		},
+		Some("list") => Ok(unsafe { (*object.cast::<crate::types::list::PyList>()).as_slice() }
+			.to_vec()
+			.into()),
+		Some("tuple") => Ok(unsafe { (*object.cast::<crate::types::tuple::PyTuple>()).as_slice() }
+			.to_vec()
+			.into()),
 		_ => Err(type_error(&format!("{name} must be a sequence, not '{}'", type_name(object)))),
 	}
 }

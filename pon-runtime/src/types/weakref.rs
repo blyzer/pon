@@ -700,7 +700,7 @@ pub fn clear_weakrefs(referent: *mut PyObject) {
 			let result = unsafe { crate::abi::pon_call(callback, argv.as_mut_ptr(), 1) };
 			if result.is_null() && pon_err_occurred() {
 				if let Some(message) = pon_err_message() {
-					eprintln!("Exception ignored in weakref callback: {message}");
+					crate::sys::report(&format!("Exception ignored in weakref callback: {message}"));
 				}
 				pon_err_clear();
 			}
@@ -799,13 +799,13 @@ unsafe extern "C" fn run_del(object: *mut u8) {
 				let result = unsafe { crate::abi::pon_call(bound, ptr::null_mut(), 0) };
 				if result.is_null() && pon_err_occurred() {
 					if let Some(message) = pon_err_message() {
-						eprintln!("Exception ignored in __del__: {message}");
+						crate::sys::report(&format!("Exception ignored in __del__: {message}"));
 					}
 					pon_err_clear();
 				}
 			} else if pon_err_occurred() {
 				if let Some(message) = pon_err_message() {
-					eprintln!("Exception ignored in __del__ binding: {message}");
+					crate::sys::report(&format!("Exception ignored in __del__ binding: {message}"));
 				}
 				pon_err_clear();
 			}

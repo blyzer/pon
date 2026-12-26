@@ -12,6 +12,7 @@ use crate::{
 	abi::{CodeInfo, ParamSpec, pon_const_str},
 	intern::intern,
 	object::PyObject,
+	rooted::Rooted,
 	types::exc::ExceptionKind,
 };
 unsafe extern "C" {
@@ -976,13 +977,14 @@ unsafe extern "C" fn os_popen(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 			);
 		}
 	}
-	let output = match std::process::Command::new("/bin/sh")
-		.arg("-c")
-		.arg(command)
-		.stdin(std::process::Stdio::inherit())
-		.stderr(std::process::Stdio::inherit())
-		.output()
-	{
+	let output = match crate::sync::blocking(|| {
+		std::process::Command::new("/bin/sh")
+			.arg("-c")
+			.arg(command)
+			.stdin(std::process::Stdio::inherit())
+			.stderr(std::process::Stdio::inherit())
+			.output()
+	}) {
 		Ok(output) => output,
 		Err(error) => return raise_errno(error.raw_os_error().unwrap_or(libc::EIO), Some(command)),
 	};
@@ -2343,7 +2345,7 @@ unsafe extern "C" fn environ_update_method(argv: *mut *mut PyObject, argc: usize
 		));
 	}
 	if let Some(&other) = args.first() {
-		let mut pairs = Vec::new();
+		let mut pairs = Rooted::new();
 		// SAFETY: Pair collection follows the normal dict-update error contract.
 		if unsafe { super::builtins_mod::collect_dict_update_pairs(other, &mut pairs) }.is_err() {
 			return std::ptr::null_mut();
@@ -2494,7 +2496,7 @@ fn raw_environ_get(
 
 fn raw_environ_entries(
 	environ: *mut PyObject,
-) -> Result<Vec<crate::types::dict::DictEntry>, *mut PyObject> {
+) -> Result<Rooted<crate::types::dict::DictEntry>, *mut PyObject> {
 	let _guard = crate::sync::begin_critical_section(environ);
 	// SAFETY: The caller passes a dict-layout environment object.
 	match unsafe { crate::types::dict::dict_entries_snapshot(environ) } {
@@ -4273,31 +4275,110 @@ fn iov_count_arg(len: usize) -> Result<libc::c_int, *mut PyObject> {
 	Ok(len as libc::c_int)
 }
 
-fn readable_iovecs(object: *mut PyObject) -> Result<Vec<libc::iovec>, *mut PyObject> {
+/// A copy of `payload` unless `data` is `bytes`: other threads can change
+/// anything else while a system call reads it.
+fn stable_payload<'a>(data: *mut PyObject, payload: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+	if unsafe { crate::types::dict::type_name(data) } == Some("bytes") {
+		std::borrow::Cow::Borrowed(payload)
+	} else {
+		std::borrow::Cow::Owned(payload.to_vec())
+	}
+}
+
+/// Whether `fd` is a non-blocking byte stream, which takes only what fits, so
+/// that callers loop over their writes. Not a socket that sends each write as
+/// one message.
+fn is_nonblocking_stream(fd: libc::c_int) -> bool {
+	let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+	// SAFETY: `stat` is a live out-slot; both calls accept any descriptor.
+	let mode = unsafe {
+		let flags = libc::fcntl(fd, libc::F_GETFL);
+		if flags < 0 || flags & libc::O_NONBLOCK == 0 || libc::fstat(fd, stat.as_mut_ptr()) != 0 {
+			return false;
+		}
+		stat.assume_init().st_mode & libc::S_IFMT
+	};
+	match mode {
+		libc::S_IFIFO => true,
+		libc::S_IFCHR => unsafe { libc::isatty(fd) == 1 },
+		libc::S_IFSOCK => {
+			let mut kind: libc::c_int = 0;
+			let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+			// SAFETY: `kind` and `len` are live out-slots of matching size.
+			let status = unsafe {
+				libc::getsockopt(
+					fd,
+					libc::SOL_SOCKET,
+					libc::SO_TYPE,
+					(&raw mut kind).cast(),
+					&raw mut len,
+				)
+			};
+			status == 0 && kind == libc::SOCK_STREAM
+		},
+		_ => false,
+	}
+}
+
+/// I/O vectors, with the buffers and copies they point into.
+type Iovecs<'a> = (Vec<libc::iovec>, Rooted<*mut PyObject>, Vec<std::borrow::Cow<'a, [u8]>>);
+
+fn readable_iovecs<'a>(object: *mut PyObject) -> Result<Iovecs<'a>, *mut PyObject> {
 	let buffers =
 		crate::abi::seq::sequence_to_vec(object).map_err(crate::abi::return_null_with_error)?;
 	let _ = iov_count_arg(buffers.len())?;
 	let mut iovecs = Vec::with_capacity(buffers.len());
-	for buffer in buffers {
-		let payload = readable_bytes_payload(crate::tag::untag_arg(buffer))?;
+	let mut payloads = Vec::with_capacity(buffers.len());
+	for &buffer in &buffers {
+		let buffer = crate::tag::untag_arg(buffer);
+		let payload = stable_payload(buffer, readable_bytes_payload(buffer)?);
 		iovecs.push(libc::iovec {
 			iov_base: payload.as_ptr() as *mut libc::c_void,
 			iov_len:  payload.len(),
 		});
+		payloads.push(payload);
 	}
-	Ok(iovecs)
+	Ok((iovecs, buffers, payloads))
 }
 
-fn writable_iovecs(object: *mut PyObject) -> Result<Vec<libc::iovec>, *mut PyObject> {
-	let buffers =
+/// Fills the buffers in `object` with what `read` reads into the given vectors,
+/// and returns the byte count or a negative value.
+///
+/// Not straight into the buffers: other threads can change them meanwhile.
+fn read_vectors(
+	object: *mut PyObject,
+	read: impl FnOnce(*mut libc::iovec, libc::c_int) -> isize,
+) -> Result<isize, *mut PyObject> {
+	let targets =
 		crate::abi::seq::sequence_to_vec(object).map_err(crate::abi::return_null_with_error)?;
-	let _ = iov_count_arg(buffers.len())?;
-	let mut iovecs = Vec::with_capacity(buffers.len());
-	for buffer in buffers {
-		let (ptr, len) = writable_bytes_target(crate::tag::untag_arg(buffer))?;
-		iovecs.push(libc::iovec { iov_base: ptr.cast::<libc::c_void>(), iov_len: len });
+	let vectors = iov_count_arg(targets.len())?;
+	let mut buffers = Vec::with_capacity(targets.len());
+	for &target in &targets {
+		let (_, len) = writable_bytes_target(crate::tag::untag_arg(target))?;
+		buffers.push((Vec::<u8>::with_capacity(len), len));
 	}
-	Ok(iovecs)
+	let mut iovecs = buffers
+		.iter_mut()
+		.map(|(buffer, len)| libc::iovec { iov_base: buffer.as_mut_ptr().cast(), iov_len: *len })
+		.collect::<Vec<_>>();
+	let count = crate::sync::blocking(|| read(iovecs.as_mut_ptr(), vectors));
+	if count < 0 {
+		return Err(raise_errno(last_errno(), None));
+	}
+	let mut left = count as usize;
+	for (&target, (buffer, len)) in targets.iter().zip(&buffers) {
+		if left == 0 {
+			break;
+		}
+		let filled = left.min(*len);
+		let (dst, dst_len) = writable_bytes_target(crate::tag::untag_arg(target))?;
+		// SAFETY: The system call filled this much of the private buffer.
+		unsafe {
+			std::ptr::copy_nonoverlapping(buffer.as_ptr(), dst.cast::<u8>(), dst_len.min(filled));
+		}
+		left -= filled;
+	}
+	Ok(count)
 }
 
 unsafe extern "C" fn os_readv(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
@@ -4309,14 +4390,10 @@ unsafe extern "C" fn os_readv(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 		Ok(fd) => fd as libc::c_int,
 		Err(error) => return error,
 	};
-	let mut iovecs = match writable_iovecs(args[1]) {
-		Ok(iovecs) => iovecs,
+	let count = match read_vectors(args[1], |iovecs, len| unsafe { libc::readv(fd, iovecs, len) }) {
+		Ok(count) => count,
 		Err(error) => return error,
 	};
-	let count = unsafe { libc::readv(fd, iovecs.as_mut_ptr(), iovecs.len() as libc::c_int) };
-	if count < 0 {
-		return raise_errno(last_errno(), None);
-	}
 	unsafe { crate::abi::pon_const_int(count as i64) }
 }
 
@@ -4329,11 +4406,13 @@ unsafe extern "C" fn os_writev(argv: *mut *mut PyObject, argc: usize) -> *mut Py
 		Ok(fd) => fd as libc::c_int,
 		Err(error) => return error,
 	};
-	let iovecs = match readable_iovecs(args[1]) {
+	let (iovecs, _buffers, _payloads) = match readable_iovecs(args[1]) {
 		Ok(iovecs) => iovecs,
 		Err(error) => return error,
 	};
-	let count = unsafe { libc::writev(fd, iovecs.as_ptr(), iovecs.len() as libc::c_int) };
+	let count = crate::sync::blocking(|| unsafe {
+		libc::writev(fd, iovecs.as_ptr(), iovecs.len() as libc::c_int)
+	});
 	if count < 0 {
 		return raise_errno(last_errno(), None);
 	}
@@ -4361,19 +4440,15 @@ unsafe extern "C" fn os_preadv(argv: *mut *mut PyObject, argc: usize) -> *mut Py
 		Ok(fd) => fd as libc::c_int,
 		Err(error) => return error,
 	};
-	let mut iovecs = match writable_iovecs(args[1]) {
-		Ok(iovecs) => iovecs,
-		Err(error) => return error,
-	};
 	let offset = match int_arg(args[2], "preadv offset") {
 		Ok(offset) => offset as libc::off_t,
 		Err(error) => return error,
 	};
 	let count =
-		unsafe { libc::preadv(fd, iovecs.as_mut_ptr(), iovecs.len() as libc::c_int, offset) };
-	if count < 0 {
-		return raise_errno(last_errno(), None);
-	}
+		match read_vectors(args[1], |iovecs, len| unsafe { libc::preadv(fd, iovecs, len, offset) }) {
+			Ok(count) => count,
+			Err(error) => return error,
+		};
 	unsafe { crate::abi::pon_const_int(count as i64) }
 }
 
@@ -4398,7 +4473,7 @@ unsafe extern "C" fn os_pwritev(argv: *mut *mut PyObject, argc: usize) -> *mut P
 		Ok(fd) => fd as libc::c_int,
 		Err(error) => return error,
 	};
-	let iovecs = match readable_iovecs(args[1]) {
+	let (iovecs, _buffers, _payloads) = match readable_iovecs(args[1]) {
 		Ok(iovecs) => iovecs,
 		Err(error) => return error,
 	};
@@ -4406,7 +4481,9 @@ unsafe extern "C" fn os_pwritev(argv: *mut *mut PyObject, argc: usize) -> *mut P
 		Ok(offset) => offset as libc::off_t,
 		Err(error) => return error,
 	};
-	let count = unsafe { libc::pwritev(fd, iovecs.as_ptr(), iovecs.len() as libc::c_int, offset) };
+	let count = crate::sync::blocking(|| unsafe {
+		libc::pwritev(fd, iovecs.as_ptr(), iovecs.len() as libc::c_int, offset)
+	});
 	if count < 0 {
 		return raise_errno(last_errno(), None);
 	}
@@ -4475,8 +4552,9 @@ unsafe extern "C" fn os_sendfile(argv: *mut *mut PyObject, argc: usize) -> *mut 
 	#[cfg(target_os = "macos")]
 	{
 		let mut count = count;
-		let result =
-			unsafe { libc::sendfile(in_fd, out_fd, offset, &mut count, std::ptr::null_mut(), flags) };
+		let result = crate::sync::blocking(|| unsafe {
+			libc::sendfile(in_fd, out_fd, offset, &mut count, std::ptr::null_mut(), flags)
+		});
 		if result < 0 && count == 0 {
 			return raise_errno(last_errno(), None);
 		}
@@ -4488,7 +4566,9 @@ unsafe extern "C" fn os_sendfile(argv: *mut *mut PyObject, argc: usize) -> *mut 
 		// returns the byte count; the Darwin-only flags word does not apply.
 		let _ = flags;
 		let mut offset = offset;
-		let sent = unsafe { libc::sendfile(out_fd, in_fd, &mut offset, count as usize) };
+		let sent = crate::sync::blocking(|| unsafe {
+			libc::sendfile(out_fd, in_fd, &mut offset, count as usize)
+		});
 		if sent < 0 {
 			return raise_errno(last_errno(), None);
 		}
@@ -4507,7 +4587,7 @@ unsafe extern "C" fn os_wait3(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 	};
 	let mut status: libc::c_int = 0;
 	let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
-	let pid = unsafe { wait3(&mut status, options, usage.as_mut_ptr()) };
+	let pid = crate::sync::blocking(|| unsafe { wait3(&mut status, options, usage.as_mut_ptr()) });
 	if pid < 0 {
 		return raise_errno(last_errno(), None);
 	}
@@ -4529,7 +4609,8 @@ unsafe extern "C" fn os_wait4(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 	};
 	let mut status: libc::c_int = 0;
 	let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
-	let reaped = unsafe { wait4(pid, &mut status, options, usage.as_mut_ptr()) };
+	let reaped =
+		crate::sync::blocking(|| unsafe { wait4(pid, &mut status, options, usage.as_mut_ptr()) });
 	if reaped < 0 {
 		return raise_errno(last_errno(), None);
 	}
@@ -4571,7 +4652,8 @@ unsafe extern "C" fn os_waitid(argv: *mut *mut PyObject, argc: usize) -> *mut Py
 		Err(error) => return error,
 	};
 	let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-	if unsafe { libc::waitid(idtype, id, info.as_mut_ptr(), options) } < 0 {
+	if crate::sync::blocking(|| unsafe { libc::waitid(idtype, id, info.as_mut_ptr(), options) }) < 0
+	{
 		return raise_errno(last_errno(), None);
 	}
 	let info = unsafe { info.assume_init() };
@@ -4800,7 +4882,7 @@ fn spawn_mode_dispatch(
 	};
 	if mode == 0 {
 		let mut status = 0 as libc::c_int;
-		if unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
+		if crate::sync::blocking(|| unsafe { libc::waitpid(pid, &mut status, 0) }) < 0 {
 			return raise_errno(last_errno(), None);
 		}
 		unsafe { crate::abi::pon_const_int(i64::from(libc::WEXITSTATUS(status))) }
@@ -5003,7 +5085,10 @@ fn spawn_setup_error(errno: libc::c_int, context: &str) -> *mut PyObject {
 }
 
 /// A `file_actions` entry or container as a slice of items (list or tuple).
-fn spawn_sequence(object: *mut PyObject, what: &str) -> Result<Vec<*mut PyObject>, *mut PyObject> {
+fn spawn_sequence(
+	object: *mut PyObject,
+	what: &str,
+) -> Result<Rooted<*mut PyObject>, *mut PyObject> {
 	crate::abi::seq::sequence_to_vec(object)
 		.map_err(|_| raise_type_error(&format!("{what} must be a sequence")))
 }
@@ -5684,13 +5769,13 @@ unsafe extern "C" fn os_fork(_argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 	if let Err(error) = call_at_fork_callbacks(&callbacks.before, true) {
 		return error;
 	}
-	let pid = unsafe { libc::fork() };
+	let (pid, errno) = crate::abi::fork_stopped(|| unsafe { libc::fork() });
 	if pid == 0 {
 		if let Err(error) = call_at_fork_callbacks(&callbacks.after_in_child, false) {
 			return error;
 		}
 	} else {
-		let fork_errno = (pid < 0).then(last_errno);
+		let fork_errno = (pid < 0).then_some(errno);
 		if let Err(error) = call_at_fork_callbacks(&callbacks.after_in_parent, false) {
 			return error;
 		}
@@ -5943,7 +6028,7 @@ unsafe extern "C" fn os_fsync(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 		Ok(fd) => fd,
 		Err(error) => return error,
 	};
-	if unsafe { libc::fsync(fd) } < 0 {
+	if crate::sync::blocking(|| unsafe { libc::fsync(fd) }) < 0 {
 		return raise_errno(last_errno(), None);
 	}
 	unsafe { crate::abi::pon_none() }
@@ -6461,14 +6546,14 @@ unsafe extern "C" fn os_pread(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 		return raise_errno(libc::EINVAL, None);
 	}
 	let mut buffer = vec![0u8; size as usize];
-	let count = unsafe {
+	let count = crate::sync::blocking(|| unsafe {
 		libc::pread(
 			fd as libc::c_int,
 			buffer.as_mut_ptr().cast(),
 			buffer.len(),
 			offset as libc::off_t,
 		)
-	};
+	});
 	if count < 0 {
 		return raise_errno(last_errno(), None);
 	}
@@ -6493,9 +6578,10 @@ unsafe extern "C" fn os_pwrite(argv: *mut *mut PyObject, argc: usize) -> *mut Py
 		Ok(value) => value,
 		Err(error) => return error,
 	};
-	let count = unsafe {
+	let payload = stable_payload(data, payload);
+	let count = crate::sync::blocking(|| unsafe {
 		libc::pwrite(fd as libc::c_int, payload.as_ptr().cast(), payload.len(), offset as libc::off_t)
-	};
+	});
 	if count < 0 {
 		return raise_errno(last_errno(), None);
 	}
@@ -6651,7 +6737,7 @@ unsafe extern "C" fn os_system(argv: *mut *mut PyObject, argc: usize) -> *mut Py
 			);
 		},
 	};
-	let status = unsafe { libc::system(c_command.as_ptr()) };
+	let status = crate::sync::blocking(|| unsafe { libc::system(c_command.as_ptr()) });
 	unsafe { crate::abi::pon_const_int(i64::from(status)) }
 }
 
@@ -6752,7 +6838,7 @@ unsafe extern "C" fn os_wait(_argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 		return crate::abi::return_null_with_error("os.wait expected no arguments");
 	}
 	let mut status = 0 as libc::c_int;
-	let pid = unsafe { libc::wait(&mut status) };
+	let pid = crate::sync::blocking(|| unsafe { libc::wait(&mut status) });
 	if pid < 0 {
 		return raise_errno(last_errno(), None);
 	}
@@ -6860,15 +6946,15 @@ unsafe extern "C" fn os_forkpty(_argv: *mut *mut PyObject, argc: usize) -> *mut 
 		return error;
 	}
 	let mut master = 0 as libc::c_int;
-	let pid = unsafe {
+	let (pid, errno) = crate::abi::fork_stopped(|| unsafe {
 		libc::forkpty(&mut master, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
-	};
+	});
 	if pid == 0 {
 		if let Err(error) = call_at_fork_callbacks(&callbacks.after_in_child, false) {
 			return error;
 		}
 	} else {
-		let fork_errno = (pid < 0).then(last_errno);
+		let fork_errno = (pid < 0).then_some(errno);
 		if let Err(error) = call_at_fork_callbacks(&callbacks.after_in_parent, false) {
 			if pid > 0 {
 				unsafe { libc::close(master) };
@@ -7293,7 +7379,10 @@ unsafe extern "C" fn os_lockf(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 		Ok(value) => value,
 		Err(error) => return error,
 	};
-	if unsafe { libc::lockf(fd as libc::c_int, cmd as libc::c_int, len as libc::off_t) } < 0 {
+	let locked = crate::sync::blocking(|| unsafe {
+		libc::lockf(fd as libc::c_int, cmd as libc::c_int, len as libc::off_t)
+	});
+	if locked < 0 {
 		return raise_errno(last_errno(), None);
 	}
 	unsafe { crate::abi::pon_none() }
@@ -7700,8 +7789,9 @@ unsafe extern "C" fn os_open(argv: *mut *mut PyObject, argc: usize) -> *mut PyOb
 	};
 	// SAFETY: `c_path` is NUL-terminated; the variadic mode argument uses the
 	// default-promoted c_uint width `open(2)` expects.
-	let fd =
-		unsafe { libc::openat(dir_fd, c_path.as_ptr(), flags as libc::c_int, mode as libc::c_uint) };
+	let fd = crate::sync::blocking(|| unsafe {
+		libc::openat(dir_fd, c_path.as_ptr(), flags as libc::c_int, mode as libc::c_uint)
+	});
 	if fd < 0 {
 		return raise_errno(last_errno(), Some(&String::from_utf8_lossy(&path)));
 	}
@@ -7818,7 +7908,9 @@ unsafe extern "C" fn os_read(argv: *mut *mut PyObject, argc: usize) -> *mut PyOb
 	}
 	let mut buffer = vec![0u8; size as usize];
 	// SAFETY: `buffer` owns `size` writable bytes for the syscall to fill.
-	let count = unsafe { libc::read(fd as libc::c_int, buffer.as_mut_ptr().cast(), buffer.len()) };
+	let count = crate::sync::blocking(|| unsafe {
+		libc::read(fd as libc::c_int, buffer.as_mut_ptr().cast(), buffer.len())
+	});
 	if count < 0 {
 		return raise_errno(last_errno(), None);
 	}
@@ -7839,14 +7931,26 @@ unsafe extern "C" fn os_readinto(argv: *mut *mut PyObject, argc: usize) -> *mut 
 		Err(error) => return error,
 	};
 	let target = crate::tag::untag_arg(args[1]);
+	let len = match writable_bytes_target(target) {
+		Ok((_, len)) => len,
+		Err(error) => return error,
+	};
+	// Not straight into the target: other threads can change it meanwhile.
+	let mut buffer = Vec::<u8>::with_capacity(len);
+	// SAFETY: `buffer` owns `len` writable bytes for the syscall to fill.
+	let count = crate::sync::blocking(|| unsafe {
+		libc::read(fd as libc::c_int, buffer.as_mut_ptr().cast(), len)
+	});
+	if count < 0 {
+		return raise_errno(last_errno(), None);
+	}
 	let (dst, dst_len) = match writable_bytes_target(target) {
 		Ok(parts) => parts,
 		Err(error) => return error,
 	};
-	// SAFETY: `dst` addresses `dst_len` writable bytes for the syscall fill.
-	let count = unsafe { libc::read(fd as libc::c_int, dst.cast(), dst_len) };
-	if count < 0 {
-		return raise_errno(last_errno(), None);
+	// SAFETY: The system call filled `count` bytes of the private buffer.
+	unsafe {
+		std::ptr::copy_nonoverlapping(buffer.as_ptr(), dst.cast::<u8>(), dst_len.min(count as usize));
 	}
 	// SAFETY: Integer boxing helper follows the NULL-sentinel error contract.
 	unsafe { crate::abi::pon_const_int(count as i64) }
@@ -7868,8 +7972,19 @@ unsafe extern "C" fn os_write(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 		Ok(payload) => payload,
 		Err(error) => return error,
 	};
-	// SAFETY: `payload` borrows live object bytes for the syscall to read.
-	let count = unsafe { libc::write(fd as libc::c_int, payload.as_ptr().cast(), payload.len()) };
+	// Copying what does not fit anyway would make a loop of partial writes
+	// quadratic.
+	const PARTIAL_WRITE: usize = 1 << 20;
+	let payload = if payload.len() > PARTIAL_WRITE && is_nonblocking_stream(fd as libc::c_int) {
+		&payload[..PARTIAL_WRITE]
+	} else {
+		payload
+	};
+	let payload = stable_payload(data, payload);
+	// SAFETY: `payload` holds the bytes for the syscall to read.
+	let count = crate::sync::blocking(|| unsafe {
+		libc::write(fd as libc::c_int, payload.as_ptr().cast(), payload.len())
+	});
 	if count < 0 {
 		return raise_errno(last_errno(), None);
 	}
@@ -7975,6 +8090,8 @@ fn writable_bytes_target(object: *mut PyObject) -> Result<(*mut u8, usize), *mut
 	// SAFETY: Heap pointer with a live header after the tag checks.
 	let ty = unsafe { (*object).ob_type };
 	if crate::types::bytearray_::is_bytearray_type(ty) {
+		// Another thread can resize it while this one waits for data.
+		crate::types::memoryview::mark_viewed(object);
 		let bytearray = unsafe { &mut *object.cast::<crate::types::bytearray_::PyByteArray>() };
 		return Ok((bytearray.bytes.as_mut_ptr(), bytearray.bytes.len()));
 	}
@@ -8330,7 +8447,9 @@ unsafe extern "C" fn os_waitpid(argv: *mut *mut PyObject, argc: usize) -> *mut P
 	};
 	let mut status: libc::c_int = 0;
 	// SAFETY: `status` is a live out-slot for the syscall to fill.
-	let reaped = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, options as libc::c_int) };
+	let reaped = crate::sync::blocking(|| unsafe {
+		libc::waitpid(pid as libc::pid_t, &mut status, options as libc::c_int)
+	});
 	if reaped < 0 {
 		return raise_errno(last_errno(), None);
 	}

@@ -586,7 +586,7 @@ fn object_to_value(
 				let type_name = unsafe { dict::type_name(object) }.unwrap_or("object");
 				let container = if let Some(items) = unsafe { abi::seq::exact_tuple_slice(object) } {
 					Some((ObjectContainerKind::Tuple, items.to_vec()))
-				} else if let Some(items) = unsafe { abi::seq::exact_list_slice(object) } {
+				} else if let Some(items) = unsafe { abi::seq::exact_list_items(object) } {
 					Some((ObjectContainerKind::List, items.to_vec()))
 				} else if unsafe { dict::is_dict(object) } {
 					let entries = unsafe { dict::dict_entries_snapshot(object) }
@@ -613,7 +613,8 @@ fn object_to_value(
 					Some((ObjectContainerKind::Set, items))
 				} else if type_name == "frozenset" {
 					let mut items = unsafe { crate::types::frozenset::entries_snapshot(object) }
-						.map_err(|_| "could not read frozenset for marshal".to_owned())?;
+						.map_err(|_| "could not read frozenset for marshal".to_owned())?
+						.into_vec();
 					if version >= 3 {
 						let mut keyed = items
 							.into_iter()
@@ -829,7 +830,7 @@ fn object_to_value_inner(
 		active.remove(&address);
 		return result;
 	}
-	if let Some(values) = unsafe { abi::seq::exact_list_slice(object) } {
+	if let Some(values) = unsafe { abi::seq::exact_list_items(object) } {
 		if !active.insert(address) {
 			return Err("recursive object cannot be marshalled".to_owned());
 		}
@@ -874,7 +875,7 @@ fn object_to_value_inner(
 		}
 		let values = unsafe { crate::types::frozenset::entries_snapshot(object) }
 			.map_err(|_| "could not read frozenset for marshal".to_owned())?;
-		let result = nested(values, active).map(MarshalValue::FrozenSet);
+		let result = nested(values.into_vec(), active).map(MarshalValue::FrozenSet);
 		active.remove(&address);
 		return result;
 	}

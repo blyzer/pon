@@ -351,6 +351,17 @@ pub unsafe extern "C" fn pon_make_generator(
 	})
 }
 
+/// A generator whose body this thread is running; dropping it ends the claim.
+struct RunningGenerator(*mut PyGenerator);
+
+impl Drop for RunningGenerator {
+	fn drop(&mut self) {
+		let _guard = crate::sync::begin_critical_section(as_generator_object(self.0));
+		// SAFETY: The driver roots the generator while its body runs.
+		unsafe { (*self.0).running = false };
+	}
+}
+
 /// Resumes a generator/coroutine/async-generator body once: the shared driver
 /// core behind `send`, `throw`, and `close` (pin J0.1 §4.1).
 ///
@@ -374,7 +385,7 @@ unsafe fn pon_gen_resume(
 		Ok(pair) => pair,
 		Err(message) => return raise_type_error(&message),
 	};
-	let _guard = crate::sync::begin_critical_section(as_generator_object(generator));
+	let guard = crate::sync::begin_critical_section(as_generator_object(generator));
 	// SAFETY: `expect_generator` proved the layout.
 	let generator_ref = unsafe { &mut *generator };
 	let kind = GeneratorKind::from_u8(generator_ref.kind).unwrap_or(GeneratorKind::Generator);
@@ -384,10 +395,11 @@ unsafe fn pon_gen_resume(
 		return super::return_null_with_error("generator frame pointer is null");
 	}
 
-	// 2-3. RUNNING guard (single-writer discipline: the body wrote this).
+	// 2-3. RUNNING guard (the body wrote the state, `running` covers the time
+	// before it does).
 	// SAFETY: `frame` is non-NULL and owned by this generator.
 	let state = unsafe { (*frame).resume_state };
-	if state == RESUME_RUNNING {
+	if generator_ref.running || state == RESUME_RUNNING {
 		return raise_value_error(&format!("{} already executing", kind_noun(kind)));
 	}
 
@@ -426,12 +438,19 @@ unsafe fn pon_gen_resume(
 		return ptr::null_mut();
 	}
 
-	// 6. Write the payload through the frame (write-barriered).
+	// 6. Write the payload through the frame (write-barriered) and claim the
+	// generator. The body runs outside the critical section: it can take any
+	// time, and other threads must get the error above meanwhile.
 	unsafe {
-		let _frame_guard = crate::sync::begin_critical_section(frame.cast::<PyObject>());
 		crate::sync::store_heap_pointer(ptr::addr_of_mut!((*frame).sent_value), sent);
 		crate::sync::store_heap_pointer(ptr::addr_of_mut!((*frame).thrown_exc), thrown);
 	}
+
+	let body = generator_ref.body;
+	let function = generator_ref.function;
+	generator_ref.running = true;
+	drop(guard);
+	let running = RunningGenerator(generator);
 
 	// 7. Root the frame for GC + traceback identity; clear stale errors.
 	// The cast is sound: frame_stack consumers treat entries as opaque
@@ -445,15 +464,12 @@ unsafe fn pon_gen_resume(
 	// is cleared here and (re-)armed by `pon_gen_delegate_step`, so on return
 	// it tells a genuine async yield from a delegation passthrough.
 	DELEGATION_YIELD.with(|flag| flag.set(false));
-	let body = generator_ref.body;
-	let call_guard = super::push_current_call(
-		generator_ref.function.cast::<crate::object::PyFunction>(),
-		ptr::null_mut(),
-		0,
-	);
+	let call_guard =
+		super::push_current_call(function.cast::<crate::object::PyFunction>(), ptr::null_mut(), 0);
 	// SAFETY: `body` was supplied by codegen with the GenResumeBodyFn ABI; `frame`
 	// is live.
 	let result = unsafe { body(frame) };
+	drop(running);
 	drop(call_guard);
 
 	// 9. Unroot.
@@ -523,7 +539,7 @@ pub unsafe extern "C" fn pon_gen_close(generator: *mut PyObject) -> *mut PyObjec
 			}
 			// SAFETY: `frame` is non-NULL and owned by this generator.
 			let state = unsafe { (*frame).resume_state };
-			if state == RESUME_RUNNING {
+			if generator_ref.running || state == RESUME_RUNNING {
 				return raise_value_error("generator already executing");
 			}
 			if generator_ref.closed || state == RESUME_FINISHED || state == RESUME_START {
@@ -1163,7 +1179,7 @@ pub(crate) unsafe fn async_gen_awaitable_step(
 		let Some(awaitable) = (unsafe { expect_awaitable(awaitable, types) }) else {
 			return raise_type_error("expected an async generator asend/athrow awaitable");
 		};
-		let _guard = crate::sync::begin_critical_section(awaitable.cast::<PyObject>());
+		let guard = crate::sync::begin_critical_section(awaitable.cast::<PyObject>());
 		// SAFETY: `expect_awaitable` proved the layout.
 		let awaitable_ref = unsafe { &mut *awaitable };
 		if awaitable_ref.state == AWAITABLE_STATE_CLOSED {
@@ -1179,6 +1195,8 @@ pub(crate) unsafe fn async_gen_awaitable_step(
 		awaitable_ref.state = AWAITABLE_STATE_ITER;
 		let mode = awaitable_ref.mode;
 		let payload = awaitable_ref.payload;
+		// The generator can run for any time.
+		drop(guard);
 
 		let result = if !thrown.is_null() {
 			// throw() into the awaitable forwards into the generator.
@@ -1215,6 +1233,7 @@ pub(crate) unsafe fn async_gen_awaitable_step(
 			// SAFETY: As above.
 			unsafe { pon_gen_send(agen, sent) }
 		};
+		let _guard = crate::sync::begin_critical_section(awaitable.cast::<PyObject>());
 		// SAFETY: `awaitable_ref` stays live; `result` follows the sentinel ABI.
 		unsafe { classify_agen_step(awaitable_ref, types, result) }
 	})
