@@ -380,6 +380,7 @@ pub fn compile_function<M: Module>(
 	builder.ins().return_(&[null]);
 	builder.seal_all_blocks();
 	builder.finalize();
+	crate::isa::use_absolute_addresses(module, &mut ctx.func);
 	Ok(())
 }
 

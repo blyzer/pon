@@ -191,8 +191,12 @@ pub use region::{
 
 #[cfg(test)]
 mod tests {
+	use cranelift_codegen::{binemit::Reloc, control::ControlPlane, ir::Signature, isa::TargetIsa};
 	use cranelift_frontend::FunctionBuilderContext;
-	use cranelift_module::{Module, default_libcall_names};
+	use cranelift_module::{
+		DataDescription, DataId, Module, ModuleDeclarations, ModuleReloc, ModuleResult,
+		default_libcall_names,
+	};
 	use pon_ir::{
 		ir::{
 			Block, BlockId, Function, FunctionId, Inst, InstKind, LocalId, Module as IrModule,
@@ -219,7 +223,9 @@ mod tests {
 	}
 
 	fn register_threading_symbols(builder: &mut cranelift_jit::JITBuilder) {
-		unsafe extern "C" fn safepoint_poll() -> i32 { 0 }
+		unsafe extern "C" fn safepoint_poll() -> i32 {
+			0
+		}
 		unsafe extern "C" fn write_barrier(
 			_slot: *mut *mut pon_runtime::object::PyObject,
 			_new: *mut pon_runtime::object::PyObject,
@@ -299,5 +305,159 @@ mod tests {
 			"optimized entry should emit typed guard control flow rather than pure boxed \
 			 CLIF:\n{optimized}"
 		);
+	}
+
+	/// Forwards to a JIT module and keeps the kinds of references in its code.
+	struct Recorder {
+		module: cranelift_jit::JITModule,
+		kinds:  Vec<Reloc>,
+	}
+
+	impl ClifModule for Recorder {
+		fn isa(&self) -> &dyn TargetIsa {
+			self.module.isa()
+		}
+
+		fn declarations(&self) -> &ModuleDeclarations {
+			self.module.declarations()
+		}
+
+		fn declare_function(
+			&mut self,
+			name: &str,
+			linkage: Linkage,
+			signature: &Signature,
+		) -> ModuleResult<FuncId> {
+			self.module.declare_function(name, linkage, signature)
+		}
+
+		fn declare_anonymous_function(&mut self, signature: &Signature) -> ModuleResult<FuncId> {
+			self.module.declare_anonymous_function(signature)
+		}
+
+		fn declare_data(
+			&mut self,
+			name: &str,
+			linkage: Linkage,
+			writable: bool,
+			tls: bool,
+		) -> ModuleResult<DataId> {
+			self.module.declare_data(name, linkage, writable, tls)
+		}
+
+		fn declare_anonymous_data(&mut self, writable: bool, tls: bool) -> ModuleResult<DataId> {
+			self.module.declare_anonymous_data(writable, tls)
+		}
+
+		fn define_function_with_control_plane(
+			&mut self,
+			id: FuncId,
+			ctx: &mut Context,
+			plane: &mut ControlPlane,
+		) -> ModuleResult<()> {
+			self
+				.module
+				.define_function_with_control_plane(id, ctx, plane)?;
+			let code = ctx.compiled_code().expect("compiled just now");
+			self
+				.kinds
+				.extend(code.buffer.relocs().iter().map(|reloc| reloc.kind));
+			Ok(())
+		}
+
+		fn define_function_bytes(
+			&mut self,
+			id: FuncId,
+			alignment: u64,
+			bytes: &[u8],
+			relocs: &[ModuleReloc],
+		) -> ModuleResult<()> {
+			self
+				.module
+				.define_function_bytes(id, alignment, bytes, relocs)
+		}
+
+		fn define_data(&mut self, id: DataId, data: &DataDescription) -> ModuleResult<()> {
+			self.module.define_data(id, data)
+		}
+	}
+
+	/// The JIT maps each block of code or data on its own. Two can be further
+	/// apart than any shorter reference reaches, which aborts the process.
+	#[test]
+	fn jit_code_uses_only_full_addresses() {
+		let source = "
+def outer(a, b=2, *rest, key=3):
+    return [lambda x: x + a, lambda: b * key]
+def count(n):
+    for i in range(n):
+        yield 'text'
+class Point:
+    def __init__(self, x): self.x = x
+    def double(self): return self.x * 2
+def typed(n):
+    while n < 9:
+        n = n + 1
+    return 'text'
+def loop(n):
+    while n:
+        n = 'text'
+";
+		let mut program = pon_ir::lower_source(source).expect("valid source");
+		infer_module_types(&mut program, &ModuleAnnotations::default());
+		let function = |name: &str| {
+			let functions = &program.functions;
+			functions
+				.iter()
+				.find(|function| function.name == name)
+				.expect("function")
+		};
+		assert!(
+			plan_function(function("typed")).is_some_and(|plan| optimizing::can_compile_plan(&plan)),
+			"the optimizing tier must take this function"
+		);
+
+		// Each has references to its own module, whichever tier compiles it.
+		let check = |compile: &dyn Fn(&mut Recorder, &mut Context, &mut FunctionBuilderContext)| {
+			let mut module = Recorder { module: jit_module(), kinds: Vec::new() };
+			let mut ctx = module.make_context();
+			compile(&mut module, &mut ctx, &mut FunctionBuilderContext::new());
+			assert!(!module.kinds.is_empty());
+			assert!(module.kinds.iter().all(|kind| *kind == Reloc::Abs8), "{:?}", module.kinds);
+		};
+		check(&|module, ctx, fctx| {
+			compile_ir_module(module, &program, CompileMode::Jit, ctx, fctx).expect("compiles");
+		});
+		check(&|module, ctx, fctx| {
+			compile_optimized_ir_module(module, &program, CompileMode::Jit, ctx, fctx)
+				.expect("compiles");
+		});
+		// The entry that a running loop switches to.
+		check(&|module, ctx, fctx| {
+			let ir = function("loop");
+			let Terminator::Jump(header) = ir.blocks[0].term else {
+				panic!("{:?}", ir.blocks[0].term);
+			};
+			let helpers = declare_helpers(module).expect("declares");
+			let func_ids = declare_ir_functions(module, &program, CompileMode::Jit).expect("declares");
+			let names = NameMap::from_ir_module(&program);
+			baseline::compile_osr_function(
+				module,
+				&helpers,
+				&func_ids,
+				&program.functions,
+				&names,
+				ir,
+				header,
+				&[],
+				ctx,
+				fctx,
+			)
+			.expect("compiles");
+			let id = module
+				.declare_function("osr", Linkage::Local, &ctx.func.signature)
+				.expect("declares");
+			module.define_function(id, ctx).expect("compiles");
+		});
 	}
 }

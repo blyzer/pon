@@ -249,6 +249,7 @@ fn compile_generator_stub<M: Module>(
 		super::declare_gc_values(&mut builder, ptr_ty);
 	}
 	builder.finalize();
+	crate::isa::use_absolute_addresses(module, &mut ctx.func);
 
 	Ok(())
 }
@@ -409,6 +410,7 @@ fn compile_generator_body<M: Module>(
 		super::declare_gc_values(&mut builder, ptr_ty);
 	}
 	builder.finalize();
+	crate::isa::use_absolute_addresses(module, &mut ctx.func);
 
 	Ok(())
 }

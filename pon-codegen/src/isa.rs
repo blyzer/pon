@@ -6,9 +6,11 @@
 //! relocation behavior.
 
 use cranelift_codegen::{
+	ir::{self, GlobalValueData},
 	isa::OwnedTargetIsa,
 	settings::{self, Configurable, Flags},
 };
+use cranelift_module::Module;
 
 /// Optimization level exposed by `pon-codegen`.
 ///
@@ -69,6 +71,27 @@ pub fn make_isa(opt: OptLevel, pic: bool) -> OwnedTargetIsa {
 		.expect("host architecture must be supported by Cranelift native builder")
 		.finish(make_shared_flags(opt, pic))
 		.expect("native Cranelift ISA must accept Pon shared flags")
+}
+
+/// Makes JIT code refer to the functions and data of its own module by 64-bit
+/// address.
+///
+/// Cranelift expects those within 2 GiB, but the JIT maps every block of code
+/// or data on its own, anywhere in the address space, and aborts the process if
+/// two of them end up further apart. AoT code is position-independent and
+/// linked as a whole.
+pub(crate) fn use_absolute_addresses(module: &impl Module, func: &mut ir::Function) {
+	if module.isa().flags().is_pic() {
+		return;
+	}
+	for (_, callee) in func.dfg.ext_funcs.iter_mut() {
+		callee.colocated = false;
+	}
+	for (_, value) in func.global_values.iter_mut() {
+		if let GlobalValueData::Symbol { colocated, .. } = value {
+			*colocated = false;
+		}
+	}
 }
 
 #[cfg(test)]
