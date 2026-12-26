@@ -19,6 +19,7 @@ use std::{
 };
 
 use crate::{
+	gcroot::{HeldRoots, alloc_traced},
 	intern::resolve,
 	object::{
 		PyFunction, PyMappingMethods, PyNumberMethods, PyObject, PyObjectHeader, PyType, PyUnicode,
@@ -88,6 +89,26 @@ pub struct PyUnionType {
 	pub ob_base: PyObjectHeader,
 	/// Union members in source order.
 	pub args:    Vec<*mut PyObject>,
+}
+
+impl HeldRoots for PyTypeAlias {
+	unsafe fn held_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
+		push(self.thunk);
+		push(self.value);
+	}
+}
+
+impl HeldRoots for PyGenericAlias {
+	unsafe fn held_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
+		push(self.origin);
+		self.args.iter().copied().for_each(push);
+	}
+}
+
+impl HeldRoots for PyUnionType {
+	unsafe fn held_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
+		self.args.iter().copied().for_each(push);
+	}
 }
 
 fn resolved_name(name_interned: u32) -> String {
@@ -179,10 +200,6 @@ pub fn is_generic_alias(object: *mut PyObject) -> bool {
 }
 
 /// Allocates a boxed `TypeAliasType` with a lazy value thunk.
-///
-/// The object is leaked intentionally: aliases are module-lifetime objects and
-/// the runtime has no registered GC family for them (same accepted pattern as
-/// the function metadata side tables).
 #[must_use]
 pub fn new_type_alias(
 	name_interned: u32,
@@ -190,7 +207,7 @@ pub fn new_type_alias(
 	type_type: *const PyType,
 ) -> *mut PyObject {
 	let ty = type_alias_type(type_type);
-	as_object_ptr(Box::into_raw(Box::new(PyTypeAlias::new(ty.cast_const(), name_interned, thunk))))
+	alloc_traced(PyTypeAlias::new(ty.cast_const(), name_interned, thunk))
 }
 
 /// Allocates a boxed minimal `TypeVar`.
@@ -206,12 +223,11 @@ pub fn new_typevar(name_interned: u32) -> *mut PyObject {
 /// Allocates a boxed `GenericAlias` for `origin[args]`.
 #[must_use]
 pub fn new_generic_alias(origin: *mut PyObject, args: Vec<*mut PyObject>) -> *mut PyObject {
-	let object = Box::new(PyGenericAlias {
+	alloc_traced(PyGenericAlias {
 		ob_base: PyObjectHeader::new(generic_alias_type().cast_const()),
 		origin,
 		args,
-	});
-	as_object_ptr(Box::into_raw(object))
+	})
 }
 
 unsafe extern "C" fn generic_alias_new(
@@ -257,9 +273,7 @@ fn make_generic_alias_from_args(args: *mut PyObject) -> *mut PyObject {
 /// Allocates a boxed normalized `UnionType` for `left | right`.
 #[must_use]
 pub fn new_union_type(args: Vec<*mut PyObject>) -> *mut PyObject {
-	let object =
-		Box::new(PyUnionType { ob_base: PyObjectHeader::new(union_type().cast_const()), args });
-	as_object_ptr(Box::into_raw(object))
+	alloc_traced(PyUnionType { ob_base: PyObjectHeader::new(union_type().cast_const()), args })
 }
 
 /// Installs PEP 604 `type.__or__`/`type.__ror__` slots on the metatype.
@@ -347,7 +361,7 @@ fn substitute_type_params(
 	if crate::stack_guard::native_stack_exhausted("") {
 		return ptr::null_mut();
 	}
-	let mut args = Vec::with_capacity(nested.len());
+	let mut args = crate::rooted::Rooted::new();
 	for &arg in nested {
 		let arg = substitute_type_params(arg, bindings);
 		if arg.is_null() {
@@ -356,9 +370,9 @@ fn substitute_type_params(
 		args.push(arg);
 	}
 	if is_generic_alias(value) {
-		new_generic_alias(unsafe { &*value.cast::<PyGenericAlias>() }.origin, args)
+		new_generic_alias(unsafe { &*value.cast::<PyGenericAlias>() }.origin, args.into_vec())
 	} else {
-		new_union_type(args)
+		new_union_type(args.into_vec())
 	}
 }
 

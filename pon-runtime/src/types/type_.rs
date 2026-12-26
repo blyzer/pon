@@ -14,6 +14,7 @@ use crate::{
 		NewFunc, PyMappingMethods, PyObject, PyObjectHeader, PySequenceMethods, PyType, PyUnicode,
 		as_object_ptr, update_slot_from_dunder,
 	},
+	rooted::Rooted,
 	thread_state::pon_err_set,
 	types::{dict, function, list::PyList, tuple::PyTuple},
 };
@@ -274,14 +275,32 @@ pub(crate) unsafe fn class_dict_view_len(object: *mut PyObject) -> Result<usize,
 
 pub(crate) unsafe fn class_dict_view_entries_snapshot(
 	object: *mut PyObject,
-) -> Result<Vec<dict::DictEntry>, String> {
+) -> Result<Rooted<dict::DictEntry>, String> {
 	let (_, dict) = unsafe { class_dict_view_parts(object) }?;
 	let pairs = unsafe { (&*dict).iter().collect::<Vec<_>>() };
-	let mut entries = Vec::with_capacity(pairs.len());
+	let mut entries = Rooted::new();
 	for (name, value) in pairs {
 		entries.push(dict::DictEntry { key: class_dict_key_object(name)?, value, hash: 0 });
 	}
 	Ok(entries)
+}
+
+/// The interned names in a class dict view, in order.
+pub(crate) unsafe fn class_dict_view_names(object: *mut PyObject) -> Result<Vec<u32>, String> {
+	let (_, dict) = unsafe { class_dict_view_parts(object) }?;
+	Ok(unsafe { (&*dict).iter().map(|(name, _)| name).collect() })
+}
+
+/// The entry of one interned name in a class dict view, if there is one.
+pub(crate) unsafe fn class_dict_view_entry(
+	object: *mut PyObject,
+	name: u32,
+) -> Result<Option<dict::DictEntry>, String> {
+	let (_, dict) = unsafe { class_dict_view_parts(object) }?;
+	let Some(value) = (unsafe { (&*dict).get(name) }) else {
+		return Ok(None);
+	};
+	Ok(Some(dict::DictEntry { key: class_dict_key_object(name)?, value, hash: 0 }))
 }
 
 pub(crate) unsafe fn class_dict_view_clear(object: *mut PyObject) -> Result<(), String> {

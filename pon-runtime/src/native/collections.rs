@@ -38,6 +38,7 @@ use crate::{
 	abstract_op::{RICH_EQ, RICH_NE},
 	intern::intern,
 	object::{PyObject, PyObjectHeader, PySequenceMethods, PyType},
+	rooted::Rooted,
 	thread_state::pon_err_clear,
 	types::{exc::ExceptionKind, type_::unicode_text},
 };
@@ -147,7 +148,7 @@ impl<'a> Snapshot<'a> {
 }
 
 /// The entries of `object`, all from one moment, if it is a deque.
-pub(crate) fn deque_entries(object: *mut PyObject) -> Option<Vec<*mut PyObject>> {
+pub(crate) fn deque_entries(object: *mut PyObject) -> Option<Rooted<*mut PyObject>> {
 	// SAFETY: Callers pass a live object.
 	let deque = unsafe { as_deque(object) }?;
 	Some(deque.lock().entries.iter().copied().collect())
@@ -1186,7 +1187,7 @@ unsafe extern "C" fn defaultdict_init_method(
 	unsafe { (&mut *dict).set(intern(DEFAULT_FACTORY), factory) };
 	if let Some(&source) = args.get(1) {
 		let source = untag(source);
-		let mut pairs = Vec::new();
+		let mut pairs = Rooted::new();
 		// SAFETY: Update-pair collection follows the error-sentinel contract.
 		if unsafe { super::builtins_mod::collect_dict_update_pairs(source, &mut pairs) }.is_err() {
 			return ptr::null_mut();

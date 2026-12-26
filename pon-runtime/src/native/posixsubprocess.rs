@@ -22,6 +22,7 @@ use crate::{
 	abi::{pon_const_str, pon_make_function},
 	intern::intern,
 	object::PyObject,
+	rooted::Rooted,
 	types::exc::ExceptionKind,
 };
 
@@ -651,18 +652,24 @@ fn object_type_display(object: *mut PyObject) -> &'static str {
 	}
 }
 
-fn sequence_items<'a>(
+/// A copy, because converting an item can run Python code that changes
+/// `object`.
+fn sequence_items(
 	object: *mut PyObject,
 	what: &str,
-) -> Result<&'a [*mut PyObject], *mut PyObject> {
+) -> Result<Rooted<*mut PyObject>, *mut PyObject> {
 	let raw = crate::tag::untag_arg(object);
 	if raw.is_null() || crate::tag::is_small_int(raw) {
 		return Err(type_error(&format!("{what} must be a list or tuple")));
 	}
 	// SAFETY: Heap pointer with a live header after the checks above.
 	match unsafe { crate::types::dict::type_name(raw) } {
-		Some("list") => Ok(unsafe { (*raw.cast::<crate::types::list::PyList>()).as_slice() }),
-		Some("tuple") => Ok(unsafe { (*raw.cast::<crate::types::tuple::PyTuple>()).as_slice() }),
+		Some("list") => Ok(unsafe { (*raw.cast::<crate::types::list::PyList>()).as_slice() }
+			.to_vec()
+			.into()),
+		Some("tuple") => Ok(unsafe { (*raw.cast::<crate::types::tuple::PyTuple>()).as_slice() }
+			.to_vec()
+			.into()),
 		_ => Err(type_error(&format!("{what} must be a list or tuple"))),
 	}
 }

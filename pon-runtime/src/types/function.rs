@@ -169,6 +169,9 @@ pub fn visit_function_gc_refs(function: *mut PyObject, visitor: &mut dyn FnMut(*
 	{
 		visitor(stored as *mut u8);
 	}
+	if let Some(annotate) = function_annotate(function) {
+		visitor(annotate.cast::<u8>());
+	}
 	if let Some(module_object) = function_module_object(function)
 		&& let Some(values) = crate::import::module_object_attr_values(module_object)
 	{
@@ -315,15 +318,30 @@ struct PyFunctionCodeObject {
 	body:      CodeBody,
 	/// co_* attribute replacements installed by `code.replace(**kwargs)`:
 	/// `(interned co_* name, replacement object)` pairs, last write wins.
-	/// Values are raw unrooted addresses — the accepted `FUNCTION_RECORDS`
-	/// defaults/closures pattern (code shells are Box-allocated and never
-	/// GC-traced).  `function_code_getattro` consults these before the
-	/// derived metadata views, so a replaced field reads back exactly the
-	/// object that was passed (CPython `code.replace` returns a new code
-	/// object with the named fields swapped; pon's shells carry no
+	/// Code shells are Box-allocated and never GC-traced, so
+	/// [`REPLACED_CODE`] roots the values.  `function_code_getattro` consults
+	/// these before the derived metadata views, so a replaced field reads back
+	/// exactly the object that was passed (CPython `code.replace` returns a new
+	/// code object with the named fields swapped; pon's shells carry no
 	/// executable payload, so swapping the visible metadata IS the whole
 	/// CPython-observable effect here).
 	overrides: Vec<(u32, *mut PyObject)>,
+}
+
+static REPLACED_CODE: crate::gcroot::RootRegistry =
+	crate::gcroot::RootRegistry::named("replaced code");
+
+impl crate::gcroot::HeldRoots for PyFunctionCodeObject {
+	unsafe fn held_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
+		for &(_, value) in &self.overrides {
+			push(value);
+		}
+	}
+}
+
+/// Values held by the results of `code.replace()`, for `crate::abi::collect`.
+pub(crate) fn replaced_code_roots() -> Vec<*mut PyObject> {
+	REPLACED_CODE.held_roots()
 }
 
 fn function_code_type() -> *mut PyType {
@@ -819,13 +837,15 @@ unsafe extern "C" fn function_code_replace_trampoline(
 			None => overrides.push((name, value)),
 		}
 	}
-	Box::into_raw(Box::new(PyFunctionCodeObject {
-		ob_base: PyObjectHeader::new(function_code_type()),
-		metadata: code.metadata.clone(),
-		body: code.body,
-		overrides,
-	}))
-	.cast::<PyObject>()
+	REPLACED_CODE.register::<PyFunctionCodeObject>(
+		Box::into_raw(Box::new(PyFunctionCodeObject {
+			ob_base: PyObjectHeader::new(function_code_type()),
+			metadata: code.metadata.clone(),
+			body: code.body,
+			overrides,
+		}))
+		.cast::<PyObject>(),
+	)
 }
 
 /// Allocates the bound `code.replace` method for `function_code_getattro`
@@ -1039,15 +1059,18 @@ pub fn set_function_closure(
 	Ok(())
 }
 
-/// Remove side-table metadata for a function object (Phase-B record and any
-/// live defaults overrides), so a reused allocation address can never
-/// resurrect stale metadata.
+/// Remove side-table metadata for a function object (Phase-B record, any live
+/// defaults overrides and the `__annotate__` function), so a reused allocation
+/// address can never resurrect stale metadata.
 pub fn unregister_function_record(function: *mut PyObject) {
 	if let Ok(mut records) = FUNCTION_RECORDS.lock() {
 		records.remove(&(function as usize));
 	}
 	if let Ok(mut overrides) = FUNCTION_DEFAULT_OVERRIDES.lock() {
 		overrides.remove(&(function as usize));
+	}
+	if let Ok(mut annotates) = ANNOTATE_FUNCTIONS.lock() {
+		annotates.remove(&(function as usize));
 	}
 }
 
@@ -1294,7 +1317,7 @@ pub unsafe extern "C" fn function_getattro(
 			if key.is_null() {
 				return return_null_with_error("failed to allocate function attribute key");
 			}
-			match unsafe { dict::dict_get(dict, key) } {
+			match unsafe { dict::dict_get_locked(dict, key) } {
 				Ok(Some(value)) => return value,
 				Ok(None) => {},
 				Err(message) => return return_null_with_error(message),
@@ -1374,6 +1397,7 @@ pub unsafe extern "C" fn function_setattro(
 				pon_err_set("failed to allocate function attribute key");
 				return -1;
 			}
+			let _guard = crate::sync::begin_critical_section(dict);
 			match unsafe { dict::dict_remove(dict, key) } {
 				Ok(Some(_)) => return 0,
 				Ok(None) => {},
@@ -1396,6 +1420,7 @@ pub unsafe extern "C" fn function_setattro(
 		pon_err_set("failed to allocate function attribute key");
 		return -1;
 	}
+	let _guard = crate::sync::begin_critical_section(dict);
 	match unsafe { dict::dict_insert(dict, key, value) } {
 		Ok(()) => 0,
 		Err(message) => {
@@ -1424,7 +1449,7 @@ pub(crate) fn stamp_function_qualname(function: *mut PyObject, qualname: &str) {
 		return;
 	}
 	// A compile-time or user-assigned qualname wins.
-	if matches!(unsafe { dict::dict_get(dict, key) }, Ok(Some(_))) {
+	if matches!(unsafe { dict::dict_get_locked(dict, key) }, Ok(Some(_))) {
 		return;
 	}
 	let value = const_str(qualname);
@@ -1451,8 +1476,8 @@ pub unsafe fn set_function_annotations(
 }
 
 /// PEP 649 side table: function object address -> synthesized `__annotate__`
-/// function object address.  Entries are raw unrooted pointers, the same
-/// accepted pattern as `FUNCTION_RECORDS` defaults/closures.
+/// function object address.  [`visit_function_gc_refs`] keeps the values alive
+/// with their function.
 static ANNOTATE_FUNCTIONS: LazyLock<Mutex<HashMap<usize, usize>>> =
 	LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -1806,7 +1831,7 @@ pub(crate) unsafe fn extend_keywords_from_mapping(
 	names: &mut Vec<u32>,
 	values: &mut Vec<*mut PyObject>,
 ) -> Result<(), String> {
-	let mut pairs = Vec::new();
+	let mut pairs = crate::rooted::Rooted::new();
 	match unsafe { crate::native::builtins_mod::collect_mapping_pairs(mapping, &mut pairs) } {
 		// The collection legs raised (keys()/subscript failure); the boxed
 		// exception is pending, so the message channel stays generic.
@@ -2063,13 +2088,20 @@ pub fn bind_arguments(
 		));
 	}
 	let mut positional_values = positional.to_vec();
+	let mut keyword_names = keywords.names.to_vec();
+	let mut keyword_values = keywords.values.to_vec();
+	// Expanding a star argument can run Python code.
+	let _roots = (star.is_some() || dstar.is_some()).then(|| {
+		(
+			crate::abi::scoped_roots(&raw const positional_values),
+			crate::abi::scoped_roots(&raw const keyword_values),
+		)
+	});
 	if let Some(star) = star {
 		positional_values.extend(unsafe { positional_args_from_star(star) }?);
 	}
 	let positional = positional_values.as_slice();
 
-	let mut keyword_names = keywords.names.to_vec();
-	let mut keyword_values = keywords.values.to_vec();
 	if let Some(dstar) = dstar {
 		unsafe {
 			extend_keywords_from_mapping(function, dstar, &mut keyword_names, &mut keyword_values)

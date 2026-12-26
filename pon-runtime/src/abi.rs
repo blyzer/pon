@@ -30,7 +30,6 @@ use std::{
 	cell::{Cell, RefCell},
 	collections::HashMap,
 	ffi::c_void,
-	io::{self, Write},
 	mem,
 	panic::{AssertUnwindSafe, catch_unwind},
 	ptr,
@@ -3794,6 +3793,7 @@ pub(super) unsafe fn call_builtin_type_with_keywords(
 		Ok(argv) => argv,
 		Err(message) => return Some(return_null_with_error(message)),
 	};
+	let _argv_roots = scoped_roots(&raw const argv);
 	Some(unsafe {
 		constructor(
 			if argv.is_empty() {
@@ -4360,7 +4360,7 @@ unsafe extern "C" fn builtin_dict_new(
 			positional.len()
 		));
 	}
-	let mut pairs = Vec::new();
+	let mut pairs = crate::rooted::Rooted::new();
 	if let Some(&source) = positional.first() {
 		if unsafe { crate::native::builtins_mod::collect_dict_update_pairs(source, &mut pairs) }
 			.is_err()
@@ -4813,7 +4813,7 @@ thread_local! {
 /// Implemented by helper-owned buffers whose GC pointers must survive a
 /// collection while their frame re-enters Python. Register with
 /// [`scoped_roots`]; the guard unregisters on drop.
-pub(crate) trait ScopedRootSource {
+pub trait ScopedRootSource {
 	fn push_roots(&self, push: &mut dyn FnMut(*mut PyObject));
 }
 
@@ -4830,6 +4830,23 @@ impl ScopedRootSource for Vec<(*mut PyObject, *mut PyObject)> {
 		for &(first, second) in self {
 			push(first);
 			push(second);
+		}
+	}
+}
+
+impl ScopedRootSource for Vec<crate::types::dict::DictEntry> {
+	fn push_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
+		for entry in self {
+			push_heap_root(entry.key, push);
+			push_heap_root(entry.value, push);
+		}
+	}
+}
+
+impl ScopedRootSource for Vec<(u32, *mut PyObject)> {
+	fn push_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
+		for &(_, value) in self {
+			push_heap_root(value, push);
 		}
 	}
 }
@@ -4915,7 +4932,7 @@ pub(crate) fn scoped_roots<T: ScopedRootSource>(source: *const T) -> ScopedRoots
 	ScopedRootsGuard { addr }
 }
 
-pub(crate) struct ScopedRootsGuard {
+pub struct ScopedRootsGuard {
 	addr: usize,
 }
 
@@ -6032,12 +6049,12 @@ pub unsafe extern "C" fn pon_build_class_full(
 		let Some(name) = crate::intern::resolve(name_interned) else {
 			return return_null_with_error(format!("class name id {name_interned} is not interned"));
 		};
-		let mut base_vec =
+		let mut base_vec: crate::rooted::Rooted<*mut PyObject> =
 			match unsafe { crate::types::function::positional_args_from_star(bases_seq) } {
-				Ok(bases) => bases,
+				Ok(bases) => bases.into(),
 				Err(message) => return return_null_with_error(message),
 			};
-		for base in &mut base_vec {
+		for base in base_vec.iter_mut() {
 			let original = *base;
 			let normalized = crate::tag::untag_arg(original);
 			if crate::tag::is_small_int(original) && normalized.is_null() {
@@ -6050,11 +6067,12 @@ pub unsafe extern "C" fn pon_build_class_full(
 		} else {
 			unsafe { core::slice::from_raw_parts(kw_names, kw_count) }.to_vec()
 		};
-		let mut values = if kw_count == 0 {
+		let mut values: crate::rooted::Rooted<*mut PyObject> = if kw_count == 0 {
 			Vec::new()
 		} else {
 			unsafe { core::slice::from_raw_parts(kw_values, kw_count) }.to_vec()
-		};
+		}
+		.into();
 		if !dstar.is_null() {
 			if let Err(message) = unsafe {
 				crate::types::function::extend_keywords_from_mapping(
@@ -6069,7 +6087,7 @@ pub unsafe extern "C" fn pon_build_class_full(
 		}
 		// Untag AFTER the `**` extend so mapping-sourced values get the same
 		// normalization as static ones (untagging a heap pointer is identity).
-		for value in &mut values {
+		for value in values.iter_mut() {
 			let original = *value;
 			let normalized = crate::tag::untag_arg(original);
 			if crate::tag::is_small_int(original) && normalized.is_null() {
@@ -6618,8 +6636,8 @@ pub unsafe extern "C" fn pon_print(value: *mut PyObject) -> *mut PyObject {
 			Err(_) if crate::thread_state::pon_err_occurred() => return ptr::null_mut(),
 			Err(_) => crate::native::builtins_mod::str_text(value),
 		};
-		let mut stdout = io::stdout().lock();
-		if let Err(error) = writeln!(stdout, "{text}").and_then(|()| stdout.flush()) {
+		let line = format!("{text}\n");
+		if let Err(error) = crate::sys::write_stdio(crate::sys::Stdio::Out, line.as_bytes()) {
 			return return_null_with_error(format!("failed to write stdout: {error}"));
 		}
 		// SAFETY: `pon_none` returns the initialized immortal singleton.
@@ -6962,24 +6980,55 @@ fn lock_collect_mutex() -> MutexGuard<'static, ()> {
 	}
 }
 
-struct GcStopGuard;
+struct GcStopGuard {
+	released: crate::sync::ReleasedSections,
+}
 
 impl GcStopGuard {
-	fn request() -> Self {
+	/// Stops the other threads, or as many as do so before `deadline`.
+	fn request(deadline: Option<Instant>) -> Self {
 		let _ = crate::thread::thread_registry().attach_current();
+		// Another thread may be waiting for one, and finalizers may need any.
+		let released = crate::sync::release_critical_sections();
 		pon_gc::request_global_stop();
-		wait_for_registered_threads_to_stop();
-		Self
+		wait_for_registered_threads_to_stop(deadline);
+		Self { released }
 	}
 }
 
 impl Drop for GcStopGuard {
 	fn drop(&mut self) {
 		pon_gc::resume_global_stop();
+		crate::sync::reacquire_critical_sections(core::mem::take(&mut self.released));
 	}
 }
 
-fn wait_for_registered_threads_to_stop() {
+/// Runs `fork` with the other threads stopped as for a collection. They then
+/// hold no lock of the runtime, which would stay locked in the child.
+///
+/// A thread that does not stop soon is in native code, possibly waiting for
+/// what this thread does next. The fork then goes ahead without it.
+///
+/// Returns the process id and, if that is negative, the `errno`.
+pub(crate) fn fork_stopped(fork: impl FnOnce() -> libc::pid_t) -> (libc::pid_t, i32) {
+	let fork = || {
+		let pid = crate::thread::fork_registered(fork);
+		(pid, std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+	};
+	// A finalizer forks while its thread has already stopped the others.
+	let Some(_collecting) = CollectingGuard::enter() else {
+		let _compiling = crate::sync::block_compiling();
+		return pon_gc::global_handshake().with_lock_held(fork);
+	};
+	let _collect_lock = lock_collect_mutex();
+	// Can take seconds, during which the other threads go on. Not before the
+	// lock, which a thread can have whose finalizer compiles.
+	let _compiling = crate::sync::blocking(crate::sync::block_compiling);
+	let _stop = GcStopGuard::request(Some(Instant::now() + Duration::from_secs(1)));
+	pon_gc::global_handshake().with_lock_held(fork)
+}
+
+fn wait_for_registered_threads_to_stop(deadline: Option<Instant>) {
 	let current = crate::thread::current_os_thread_id();
 	loop {
 		let mut all_stopped = true;
@@ -6988,7 +7037,7 @@ fn wait_for_registered_threads_to_stop() {
 				all_stopped = false;
 			}
 		});
-		if all_stopped {
+		if all_stopped || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
 			return;
 		}
 		std::thread::sleep(Duration::from_micros(50));
@@ -7073,6 +7122,7 @@ fn push_registered_thread_roots(roots: &mut Vec<*mut u8>) {
 					&mut |_, root| roots.push(root),
 				);
 			}
+			roots.extend(state.saved_registers.iter().map(|&word| word as *mut u8));
 		}
 	});
 }
@@ -7088,7 +7138,6 @@ pub fn collect() -> Result<(), String> {
 	collect_impl()
 }
 
-#[inline(never)]
 thread_local! {
 	/// Set while this thread is inside [`collect_impl`], which holds
 	/// [`COLLECT_MUTEX`] while finalizers run Python code.
@@ -7111,6 +7160,7 @@ impl Drop for CollectingGuard {
 	}
 }
 
+#[inline(never)]
 fn collect_impl() -> Result<(), String> {
 	// A `__del__` that collects, directly or by allocating, would wait for the
 	// lock its own thread holds. As in CPython, the inner request does nothing.
@@ -7118,7 +7168,7 @@ fn collect_impl() -> Result<(), String> {
 		return Ok(());
 	};
 	let _collect_lock = lock_collect_mutex();
-	let _stop = GcStopGuard::request();
+	let _stop = GcStopGuard::request(None);
 	crate::types::weakref::snapshot_del_classes();
 	let mut slot = runtime_lock();
 	let Some(runtime) = slot.as_mut() else {
@@ -7230,6 +7280,10 @@ fn collect_impl() -> Result<(), String> {
 	// References held by traced native objects allocated before the GC heap
 	// existed (leaked boxes that `alloc_traced` could not place on it).
 	for value in crate::gcroot::gc_held_roots() {
+		push_namespace_value_roots(value, &mut roots);
+	}
+	// `code.replace()` values: the code objects holding them are leaked boxes.
+	for value in function::replaced_code_roots() {
 		push_namespace_value_roots(value, &mut roots);
 	}
 	// Python handler objects held by the native `_signal` handler table,

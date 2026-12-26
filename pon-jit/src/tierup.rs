@@ -395,6 +395,7 @@ fn process_request(
 	shutting_down: &AtomicBool,
 	request: CompileRequest,
 ) {
+	let _compiling = pon_runtime::sync::compiling();
 	let function = request.function.as_ptr();
 	if function.is_null() {
 		return;

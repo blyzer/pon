@@ -12,6 +12,7 @@ use crate::{
 	abi::{self, pon_const_int, pon_const_str, pon_make_function},
 	intern::intern,
 	object::{PyObject, PyObjectHeader, PySequenceMethods, PyType},
+	rooted::Rooted,
 	types::{exc::ExceptionKind, type_::unicode_text},
 };
 
@@ -306,7 +307,10 @@ fn rlim_object(value: libc::rlim_t) -> *mut PyObject {
 	}
 }
 
-fn sequence_items(object: *mut PyObject, what: &str) -> Result<Vec<*mut PyObject>, *mut PyObject> {
+fn sequence_items(
+	object: *mut PyObject,
+	what: &str,
+) -> Result<Rooted<*mut PyObject>, *mut PyObject> {
 	let object = crate::tag::untag_arg(object);
 	if object.is_null() {
 		return Err(ptr::null_mut());
@@ -314,11 +318,11 @@ fn sequence_items(object: *mut PyObject, what: &str) -> Result<Vec<*mut PyObject
 	match unsafe { crate::types::dict::type_name(object) } {
 		Some("list") => {
 			let list = unsafe { &*object.cast::<crate::types::list::PyList>() };
-			Ok(unsafe { list.as_slice() }.to_vec())
+			Ok(unsafe { list.as_slice() }.to_vec().into())
 		},
 		Some("tuple") => {
 			let tuple = unsafe { &*object.cast::<crate::types::tuple::PyTuple>() };
-			Ok(unsafe { tuple.as_slice() }.to_vec())
+			Ok(unsafe { tuple.as_slice() }.to_vec().into())
 		},
 		_ => Err(raise_type_error(&format!("{what} must be a sequence"))),
 	}

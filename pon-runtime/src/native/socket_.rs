@@ -27,6 +27,8 @@ use crate::{
 	abi,
 	intern::intern,
 	object::{PyObject, PyObjectHeader, PyType},
+	rooted::Rooted,
+	sync::blocking,
 	thread_state::{pon_err_clear, pon_err_message, pon_err_set},
 	types::{
 		exc::ExceptionKind,
@@ -710,6 +712,33 @@ enum WaitError {
 	Raised,
 }
 
+impl WaitError {
+	fn raise(self) -> *mut PyObject {
+		match self {
+			Self::Timeout => timeout_error(),
+			Self::Errno(errno) => crate::native::os::raise_errno(errno, None),
+			Self::Raised => ptr::null_mut(),
+		}
+	}
+}
+
+/// Runs signal handlers before a system call on `receiver`'s descriptor `fd`
+/// is made again. A handler may have closed the socket, and `fd` can belong to
+/// another file by now.
+fn after_interrupt(receiver: *mut PyObject, fd: i32) -> Result<(), WaitError> {
+	if crate::sync::safepoint_poll() != 0 {
+		return Err(WaitError::Raised);
+	}
+	let sockets = live_sockets();
+	if sockets
+		.get(&(receiver as usize))
+		.is_none_or(|state| state.fd != fd)
+	{
+		return Err(WaitError::Errno(libc::EBADF));
+	}
+	Ok(())
+}
+
 fn timeout_error() -> *mut PyObject {
 	abi::exc::raise_kind_error_text(ExceptionKind::TimeoutError, "timed out")
 }
@@ -734,6 +763,7 @@ fn is_would_block(errno: i32) -> bool {
 }
 
 fn wait_ready_status(
+	receiver: *mut PyObject,
 	fd: i32,
 	want_write: bool,
 	deadline: Option<Instant>,
@@ -773,9 +803,7 @@ fn wait_ready_status(
 		}
 		let errno = last_socket_errno();
 		if errno == libc::EINTR {
-			if crate::sync::safepoint_poll() != 0 {
-				return Err(WaitError::Raised);
-			}
+			after_interrupt(receiver, fd)?;
 			continue;
 		}
 		return Err(WaitError::Errno(errno));
@@ -787,20 +815,17 @@ fn wait_ready_status(
 /// `deadline` is absolute and shared by the whole Python call.  A timed-out
 /// wait raises `TimeoutError("timed out")`; nonblocking callers should avoid
 /// this helper and surface their original `EAGAIN`/`EWOULDBLOCK` instead.
-pub(crate) fn wait_ready(
+fn wait_ready(
+	receiver: *mut PyObject,
 	fd: i32,
 	want_write: bool,
 	deadline: Option<Instant>,
 ) -> Result<(), *mut PyObject> {
-	match wait_ready_status(fd, want_write, deadline) {
-		Ok(()) => Ok(()),
-		Err(WaitError::Timeout) => Err(timeout_error()),
-		Err(WaitError::Errno(errno)) => Err(crate::native::os::raise_errno(errno, None)),
-		Err(WaitError::Raised) => Err(ptr::null_mut()),
-	}
+	wait_ready_status(receiver, fd, want_write, deadline).map_err(WaitError::raise)
 }
 
 fn wait_or_blocking_error(
+	receiver: *mut PyObject,
 	fd: i32,
 	want_write: bool,
 	timeout: Option<f64>,
@@ -808,7 +833,7 @@ fn wait_or_blocking_error(
 	errno: i32,
 ) -> Result<(), *mut PyObject> {
 	if matches!(timeout, Some(seconds) if seconds > 0.0) {
-		wait_ready(fd, want_write, deadline)
+		wait_ready(receiver, fd, want_write, deadline)
 	} else {
 		Err(crate::native::os::raise_errno(errno, None))
 	}
@@ -1015,6 +1040,7 @@ unsafe extern "C" fn socket_dup_method(argv: *mut *mut PyObject, argc: usize) ->
 }
 
 fn send_with_wait(
+	receiver: *mut PyObject,
 	fd: i32,
 	data: &[u8],
 	flags: i32,
@@ -1024,7 +1050,7 @@ fn send_with_wait(
 ) -> Result<isize, *mut PyObject> {
 	loop {
 		let sent = match address {
-			Some(address) => unsafe {
+			Some(address) => blocking(|| unsafe {
 				libc::sendto(
 					fd,
 					data.as_ptr().cast(),
@@ -1033,18 +1059,19 @@ fn send_with_wait(
 					address.as_sockaddr(),
 					address.len,
 				)
-			},
-			None => unsafe { libc::send(fd, data.as_ptr().cast(), data.len(), flags) },
+			}),
+			None => blocking(|| unsafe { libc::send(fd, data.as_ptr().cast(), data.len(), flags) }),
 		};
 		if sent >= 0 {
 			return Ok(sent);
 		}
 		let errno = last_socket_errno();
 		if errno == libc::EINTR {
+			after_interrupt(receiver, fd).map_err(WaitError::raise)?;
 			continue;
 		}
 		if is_would_block(errno) {
-			wait_or_blocking_error(fd, true, timeout, deadline, errno)?;
+			wait_or_blocking_error(receiver, fd, true, timeout, deadline, errno)?;
 			continue;
 		}
 		return Err(crate::native::os::raise_errno(errno, None));
@@ -1052,6 +1079,7 @@ fn send_with_wait(
 }
 
 fn recv_with_wait(
+	receiver: *mut PyObject,
 	fd: i32,
 	buffer: *mut u8,
 	len: usize,
@@ -1061,16 +1089,17 @@ fn recv_with_wait(
 ) -> Result<usize, *mut PyObject> {
 	loop {
 		// SAFETY: Caller supplies a writable `len`-byte destination.
-		let received = unsafe { libc::recv(fd, buffer.cast(), len, flags) };
+		let received = blocking(|| unsafe { libc::recv(fd, buffer.cast(), len, flags) });
 		if received >= 0 {
 			return Ok(received as usize);
 		}
 		let errno = last_socket_errno();
 		if errno == libc::EINTR {
+			after_interrupt(receiver, fd).map_err(WaitError::raise)?;
 			continue;
 		}
 		if is_would_block(errno) {
-			wait_or_blocking_error(fd, false, timeout, deadline, errno)?;
+			wait_or_blocking_error(receiver, fd, false, timeout, deadline, errno)?;
 			continue;
 		}
 		return Err(crate::native::os::raise_errno(errno, None));
@@ -1078,6 +1107,7 @@ fn recv_with_wait(
 }
 
 fn recvfrom_with_wait(
+	receiver: *mut PyObject,
 	fd: i32,
 	buffer: *mut u8,
 	len: usize,
@@ -1091,18 +1121,19 @@ fn recvfrom_with_wait(
 		let mut addr_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
 		// SAFETY: Caller supplies a writable `len`-byte destination and address
 		// storage.
-		let received = unsafe {
+		let received = blocking(|| unsafe {
 			libc::recvfrom(fd, buffer.cast(), len, flags, (&raw mut storage).cast(), &mut addr_len)
-		};
+		});
 		if received >= 0 {
 			return Ok((received as usize, HostAddress { storage, len: addr_len }));
 		}
 		let errno = last_socket_errno();
 		if errno == libc::EINTR {
+			after_interrupt(receiver, fd).map_err(WaitError::raise)?;
 			continue;
 		}
 		if is_would_block(errno) {
-			wait_or_blocking_error(fd, false, timeout, deadline, errno)?;
+			wait_or_blocking_error(receiver, fd, false, timeout, deadline, errno)?;
 			continue;
 		}
 		return Err(crate::native::os::raise_errno(errno, None));
@@ -1132,7 +1163,7 @@ unsafe extern "C" fn socket_send_method(argv: *mut *mut PyObject, argc: usize) -
 		Ok(deadline) => deadline,
 		Err(raised) => return raised,
 	};
-	match send_with_wait(snapshot.fd, &data, flags, None, snapshot.timeout, deadline) {
+	match send_with_wait(receiver, snapshot.fd, &data, flags, None, snapshot.timeout, deadline) {
 		Ok(sent) => unsafe { abi::pon_const_int(sent as i64) },
 		Err(raised) => raised,
 	}
@@ -1163,7 +1194,13 @@ unsafe extern "C" fn socket_sendall_method(argv: *mut *mut PyObject, argc: usize
 	};
 	let mut offset = 0usize;
 	while offset < data.len() {
+		// A signal leaves no other trace if it came while the data was copied, or
+		// if it ended the last call after a part.
+		if let Err(error) = after_interrupt(receiver, snapshot.fd) {
+			return error.raise();
+		}
 		let sent = match send_with_wait(
+			receiver,
 			snapshot.fd,
 			&data[offset..],
 			flags,
@@ -1175,7 +1212,7 @@ unsafe extern "C" fn socket_sendall_method(argv: *mut *mut PyObject, argc: usize
 			Err(raised) => return raised,
 		};
 		if sent == 0 {
-			match wait_ready(snapshot.fd, true, deadline) {
+			match wait_ready(receiver, snapshot.fd, true, deadline) {
 				Ok(()) => continue,
 				Err(raised) => return raised,
 			}
@@ -1218,7 +1255,15 @@ unsafe extern "C" fn socket_sendto_method(argv: *mut *mut PyObject, argc: usize)
 		Ok(deadline) => deadline,
 		Err(raised) => return raised,
 	};
-	match send_with_wait(snapshot.fd, &data, flags, Some(&address), snapshot.timeout, deadline) {
+	match send_with_wait(
+		receiver,
+		snapshot.fd,
+		&data,
+		flags,
+		Some(&address),
+		snapshot.timeout,
+		deadline,
+	) {
 		Ok(sent) => unsafe { abi::pon_const_int(sent as i64) },
 		Err(raised) => raised,
 	}
@@ -1251,6 +1296,7 @@ unsafe extern "C" fn socket_recv_method(argv: *mut *mut PyObject, argc: usize) -
 	};
 	let mut buffer = vec![0u8; size.max(1)];
 	let received = match recv_with_wait(
+		receiver,
 		snapshot.fd,
 		buffer.as_mut_ptr(),
 		size,
@@ -1306,7 +1352,7 @@ unsafe extern "C" fn socket_recv_into_method(
 		Ok(deadline) => deadline,
 		Err(raised) => return raised,
 	};
-	match recv_with_wait(snapshot.fd, dst, nbytes, flags, snapshot.timeout, deadline) {
+	match recv_with_wait(receiver, snapshot.fd, dst, nbytes, flags, snapshot.timeout, deadline) {
 		Ok(received) => unsafe { abi::pon_const_int(received as i64) },
 		Err(raised) => raised,
 	}
@@ -1342,6 +1388,7 @@ unsafe extern "C" fn socket_recvfrom_method(
 	};
 	let mut buffer = vec![0u8; size.max(1)];
 	let (received, address) = match recvfrom_with_wait(
+		receiver,
 		snapshot.fd,
 		buffer.as_mut_ptr(),
 		size,
@@ -1401,11 +1448,18 @@ unsafe extern "C" fn socket_recvfrom_into_method(
 		Ok(deadline) => deadline,
 		Err(raised) => return raised,
 	};
-	let (received, address) =
-		match recvfrom_with_wait(snapshot.fd, dst, nbytes, flags, snapshot.timeout, deadline) {
-			Ok(parts) => parts,
-			Err(raised) => return raised,
-		};
+	let (received, address) = match recvfrom_with_wait(
+		receiver,
+		snapshot.fd,
+		dst,
+		nbytes,
+		flags,
+		snapshot.timeout,
+		deadline,
+	) {
+		Ok(parts) => parts,
+		Err(raised) => return raised,
+	};
 	let count = unsafe { abi::pon_const_int(received as i64) };
 	let address = address_to_object(&address);
 	if count.is_null() || address.is_null() {
@@ -1487,17 +1541,20 @@ unsafe extern "C" fn socket_sendmsg_method(argv: *mut *mut PyObject, argc: usize
 			msg.msg_namelen = address.len;
 		}
 		// SAFETY: msghdr points at live immutable send buffers/control data.
-		let sent = unsafe { libc::sendmsg(snapshot.fd, &msg, flags) };
+		let sent = blocking(|| unsafe { libc::sendmsg(snapshot.fd, &msg, flags) });
 		if sent >= 0 {
 			return unsafe { abi::pon_const_int(sent as i64) };
 		}
 		let errno = last_socket_errno();
 		if errno == libc::EINTR {
+			if let Err(error) = after_interrupt(receiver, snapshot.fd) {
+				return error.raise();
+			}
 			continue;
 		}
 		if is_would_block(errno) {
 			if let Err(raised) =
-				wait_or_blocking_error(snapshot.fd, true, snapshot.timeout, deadline, errno)
+				wait_or_blocking_error(receiver, snapshot.fd, true, snapshot.timeout, deadline, errno)
 			{
 				return raised;
 			}
@@ -1561,7 +1618,7 @@ unsafe extern "C" fn socket_recvmsg_method(argv: *mut *mut PyObject, argc: usize
 			msg.msg_controllen = control.len() as _;
 		}
 		// SAFETY: msghdr points at live writable data/control/name buffers.
-		let received = unsafe { libc::recvmsg(snapshot.fd, &mut msg, flags) };
+		let received = blocking(|| unsafe { libc::recvmsg(snapshot.fd, &mut msg, flags) });
 		if received >= 0 {
 			buffer.truncate(received as usize);
 			let data = unsafe { abi::str_::pon_const_bytes(buffer.as_ptr(), buffer.len()) };
@@ -1579,11 +1636,14 @@ unsafe extern "C" fn socket_recvmsg_method(argv: *mut *mut PyObject, argc: usize
 		}
 		let errno = last_socket_errno();
 		if errno == libc::EINTR {
+			if let Err(error) = after_interrupt(receiver, snapshot.fd) {
+				return error.raise();
+			}
 			continue;
 		}
 		if is_would_block(errno) {
 			if let Err(raised) =
-				wait_or_blocking_error(snapshot.fd, false, snapshot.timeout, deadline, errno)
+				wait_or_blocking_error(receiver, snapshot.fd, false, snapshot.timeout, deadline, errno)
 			{
 				return raised;
 			}
@@ -1836,14 +1896,14 @@ fn getaddrinfo_records(
 	hints.ai_flags = flags;
 	let mut result: *mut libc::addrinfo = ptr::null_mut();
 	// SAFETY: All pointers are live for the call; result is freed below.
-	let status = unsafe {
+	let status = blocking(|| unsafe {
 		libc::getaddrinfo(
 			c_host.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
 			c_service.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
 			&hints,
 			&mut result,
 		)
-	};
+	});
 	if status != 0 {
 		// SAFETY: gai_strerror returns a static message for the status code.
 		let detail = unsafe { CStr::from_ptr(libc::gai_strerror(status)) }
@@ -2007,6 +2067,7 @@ fn socket_so_error(fd: i32) -> Result<i32, i32> {
 }
 
 fn connect_with_timeout(
+	receiver: *mut PyObject,
 	fd: i32,
 	address: &HostAddress,
 	timeout: Option<f64>,
@@ -2014,13 +2075,17 @@ fn connect_with_timeout(
 	let deadline = timeout_deadline(timeout).map_err(|_| ConnectError::Errno(libc::EINVAL))?;
 	loop {
 		// SAFETY: Plain connect(2) on a validated fd and a filled sockaddr.
-		let rc = unsafe { libc::connect(fd, address.as_sockaddr(), address.len) };
+		let rc = blocking(|| unsafe { libc::connect(fd, address.as_sockaddr(), address.len) });
 		if rc == 0 {
 			return Ok(());
 		}
 		let errno = last_socket_errno();
 		if errno == libc::EINTR {
-			continue;
+			match after_interrupt(receiver, fd) {
+				Ok(()) => continue,
+				Err(WaitError::Errno(errno)) => return Err(ConnectError::Errno(errno)),
+				Err(_) => return Err(ConnectError::Raised),
+			}
 		}
 		if errno == libc::EISCONN {
 			return Ok(());
@@ -2030,7 +2095,7 @@ fn connect_with_timeout(
 		if !in_progress || !matches!(timeout, Some(seconds) if seconds > 0.0) {
 			return Err(ConnectError::Errno(errno));
 		}
-		match wait_ready_status(fd, true, deadline) {
+		match wait_ready_status(receiver, fd, true, deadline) {
 			Ok(()) => {},
 			Err(WaitError::Timeout) => return Err(ConnectError::Timeout),
 			Err(WaitError::Errno(errno)) => return Err(ConnectError::Errno(errno)),
@@ -2060,7 +2125,7 @@ unsafe extern "C" fn socket_connect_method(argv: *mut *mut PyObject, argc: usize
 		Ok(address) => address,
 		Err(raised) => return raised,
 	};
-	match connect_with_timeout(snapshot.fd, &address, snapshot.timeout) {
+	match connect_with_timeout(receiver, snapshot.fd, &address, snapshot.timeout) {
 		Ok(()) => unsafe { abi::pon_none() },
 		Err(ConnectError::Timeout) => timeout_error(),
 		Err(ConnectError::Errno(errno)) => crate::native::os::raise_errno(errno, None),
@@ -2087,7 +2152,7 @@ unsafe extern "C" fn socket_connect_ex_method(
 		Ok(address) => address,
 		Err(raised) => return raised,
 	};
-	let errno = match connect_with_timeout(snapshot.fd, &address, snapshot.timeout) {
+	let errno = match connect_with_timeout(receiver, snapshot.fd, &address, snapshot.timeout) {
 		Ok(()) => 0,
 		Err(ConnectError::Timeout) => libc::ETIMEDOUT,
 		Err(ConnectError::Errno(errno)) => errno,
@@ -2161,7 +2226,8 @@ unsafe extern "C" fn socket_accept_method(argv: *mut *mut PyObject, argc: usize)
 		let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
 		let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
 		// SAFETY: Plain accept(2) writing into the storage above.
-		let conn = unsafe { libc::accept(snapshot.fd, (&raw mut storage).cast(), &mut len) };
+		let conn =
+			blocking(|| unsafe { libc::accept(snapshot.fd, (&raw mut storage).cast(), &mut len) });
 		if conn >= 0 {
 			let address = address_to_object(&HostAddress { storage, len });
 			if address.is_null() {
@@ -2181,11 +2247,14 @@ unsafe extern "C" fn socket_accept_method(argv: *mut *mut PyObject, argc: usize)
 		}
 		let errno = last_socket_errno();
 		if errno == libc::EINTR {
+			if let Err(error) = after_interrupt(receiver, snapshot.fd) {
+				return error.raise();
+			}
 			continue;
 		}
 		if is_would_block(errno) {
 			if let Err(raised) =
-				wait_or_blocking_error(snapshot.fd, false, snapshot.timeout, deadline, errno)
+				wait_or_blocking_error(receiver, snapshot.fd, false, snapshot.timeout, deadline, errno)
 			{
 				return raised;
 			}
@@ -3314,7 +3383,7 @@ fn getnameinfo_host_service(
 	let mut host = [0 as libc::c_char; libc::NI_MAXHOST as usize];
 	let mut service = [0 as libc::c_char; 32];
 	// SAFETY: Buffers are writable and sized per getnameinfo(3)'s contract.
-	let rc = unsafe {
+	let rc = blocking(|| unsafe {
 		libc::getnameinfo(
 			address.as_sockaddr(),
 			address.len,
@@ -3324,7 +3393,7 @@ fn getnameinfo_host_service(
 			service.len() as _,
 			flags,
 		)
-	};
+	});
 	if rc != 0 {
 		let detail = unsafe { CStr::from_ptr(libc::gai_strerror(rc)) }.to_string_lossy();
 		return Err(raise_os_error_text(&format!("[Errno {rc}] {detail}")));
@@ -3366,6 +3435,8 @@ fn writable_buffer(object: *mut PyObject, method: &str) -> Result<(*mut u8, usiz
 	}
 	let ty = unsafe { (*object).ob_type };
 	if crate::types::bytearray_::is_bytearray_type(ty) {
+		// Another thread can resize it while this one waits for data.
+		crate::types::memoryview::mark_viewed(object);
 		let bytearray = unsafe { &mut *object.cast::<crate::types::bytearray_::PyByteArray>() };
 		return Ok((bytearray.bytes.as_mut_ptr(), bytearray.bytes.len()));
 	}
@@ -3392,13 +3463,16 @@ fn writable_buffer(object: *mut PyObject, method: &str) -> Result<(*mut u8, usiz
 	)))
 }
 
-fn sequence_items(object: *mut PyObject, name: &str) -> Result<Vec<*mut PyObject>, *mut PyObject> {
+fn sequence_items(
+	object: *mut PyObject,
+	name: &str,
+) -> Result<Rooted<*mut PyObject>, *mut PyObject> {
 	let object = untag(object);
 	if let Some(items) = unsafe { crate::abi::seq::exact_tuple_slice(object) } {
-		return Ok(items.to_vec());
+		return Ok(items.to_vec().into());
 	}
-	if let Some(items) = unsafe { crate::abi::seq::exact_list_slice(object) } {
-		return Ok(items.to_vec());
+	if let Some(items) = unsafe { crate::abi::seq::exact_list_items(object) } {
+		return Ok(items);
 	}
 	Err(raise_type_error(&format!("{name} must be a list or tuple")))
 }

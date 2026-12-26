@@ -112,21 +112,25 @@ unsafe extern "C" fn native_remove_dead_weakref(
 	};
 	let dct = crate::tag::untag_arg(args[0]);
 	let key = args[1];
-	let value = match unsafe { dict::dict_get(dct, key) } {
-		Ok(value) => value,
-		Err(_) => return raise_type_error("_remove_dead_weakref: first argument must be a dict"),
+	let _guard = crate::sync::begin_critical_section(dct);
+	if !unsafe { dict::has_dict_storage(dct) } {
+		return raise_type_error("_remove_dead_weakref: first argument must be a dict");
+	}
+	let mut is_weakref = true;
+	let removed = unsafe {
+		dict::dict_remove_if(dct, key, |value| match weakref_types::weakref_referent_any(value) {
+			Some(referent) => referent.is_null(),
+			None => {
+				is_weakref = false;
+				false
+			},
+		})
 	};
-	let Some(value) = value else {
-		return unsafe { pon_none() };
-	};
-	let Some(referent) = (unsafe { weakref_types::weakref_referent_any(value) }) else {
+	if !is_weakref {
 		return raise_type_error("not a weakref");
-	};
-	if referent.is_null() {
-		if let Err(message) = unsafe { dict::dict_remove(dct, key) } {
-			pon_err_set(message);
-			return ptr::null_mut();
-		}
+	}
+	if let Err(message) = removed {
+		return crate::abi::map::null_error(message);
 	}
 	unsafe { pon_none() }
 }

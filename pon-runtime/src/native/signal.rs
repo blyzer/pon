@@ -195,6 +195,13 @@ fn note_main_thread() {
 	let _ = MAIN_THREAD_ID.compare_exchange(0, current, Ordering::AcqRel, Ordering::Acquire);
 }
 
+/// The forking thread is the main thread of the child. Signals that the parent
+/// has yet to handle are not the child's.
+pub(crate) fn after_fork_in_child() {
+	MAIN_THREAD_ID.store(pthread_self_word(), Ordering::Release);
+	take_pending_words();
+}
+
 fn pthread_self_word() -> usize {
 	unsafe { libc::pthread_self() as usize }
 }

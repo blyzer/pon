@@ -12,6 +12,7 @@ use crate::{
 	abi,
 	gcroot::HeldRoots,
 	object::{PyObject, PyObjectHeader, PyType},
+	rooted::Rooted,
 	thread_state::{pon_err_clear, thread_state_lock},
 };
 
@@ -324,7 +325,7 @@ unsafe extern "C" fn iterator_next(object: *mut PyObject) -> *mut PyObject {
 
 unsafe fn map_next(iter: *mut PyMap) -> *mut PyObject {
 	let iter = unsafe { &mut *iter };
-	let mut args = Vec::with_capacity(iter.iters.len());
+	let mut args = Rooted::new();
 	for source in iter.iters.iter().copied() {
 		match unsafe { next_item(source) } {
 			NextItem::Value(value) => args.push(value),
@@ -367,7 +368,7 @@ unsafe fn zip_next(iter: *mut PyZip) -> *mut PyObject {
 		return raise_stop_iteration();
 	}
 
-	let mut items = Vec::with_capacity(iter.iters.len());
+	let mut items = Rooted::new();
 	for (index, source) in iter.iters.iter().copied().enumerate() {
 		match unsafe { next_item(source) } {
 			NextItem::Value(value) => items.push(value),

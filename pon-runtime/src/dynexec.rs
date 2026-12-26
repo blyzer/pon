@@ -22,6 +22,7 @@ use crate::{
 	abi::{self, map, pon_const_str, pon_none, return_null_with_error},
 	intern::{intern, resolve},
 	object::{PyObject, PyObjectHeader, PyType, PyUnicode, is_exact_type},
+	rooted::Rooted,
 	types::{dict, int, type_},
 };
 
@@ -440,7 +441,7 @@ fn locked_dict_remove(dict_object: *mut PyObject, key: *mut PyObject) -> Result<
 	unsafe { dict::dict_remove(dict_object, key) }.map(|_| ())
 }
 
-fn locked_dict_entries(dict_object: *mut PyObject) -> Result<Vec<dict::DictEntry>, String> {
+fn locked_dict_entries(dict_object: *mut PyObject) -> Result<Rooted<dict::DictEntry>, String> {
 	let _guard = crate::sync::begin_critical_section(dict_object);
 	// SAFETY: Callers pass a live dict.
 	unsafe { dict::dict_entries_snapshot(dict_object) }

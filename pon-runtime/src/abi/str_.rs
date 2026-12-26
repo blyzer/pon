@@ -2676,7 +2676,7 @@ fn escaped_method(
 		super::surrogate::alloc(bytes)
 	};
 	if matches!(method, STR_METHOD_SPLIT | STR_METHOD_RSPLIT | STR_METHOD_SPLITLINES) {
-		let Some(items) = (unsafe { super::seq::exact_list_slice(result) }) else {
+		let Some(items) = (unsafe { super::seq::exact_list_items(result) }) else {
 			return result;
 		};
 		let mut values: Vec<_> = items.iter().copied().map(restore).collect();
@@ -2992,8 +2992,8 @@ fn str_join_method(
 	if args.len() != 1 {
 		return raise_type_error("str.join expected exactly one argument");
 	}
-	if let Some(values) = unsafe { super::seq::exact_list_slice(args[0]) } {
-		return str_join_objects(original, receiver, values);
+	if let Some(values) = unsafe { super::seq::exact_list_items(args[0]) } {
+		return str_join_objects(original, receiver, &values);
 	}
 	if let Some(values) = unsafe { super::seq::exact_tuple_slice(args[0]) } {
 		return str_join_objects(original, receiver, values);
