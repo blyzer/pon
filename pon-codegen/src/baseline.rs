@@ -526,6 +526,7 @@ pub fn compile_function<M: Module>(
 		declare_gc_values(&mut builder, ptr_ty);
 	}
 	builder.finalize();
+	crate::isa::use_absolute_addresses(module, &mut ctx.func);
 
 	Ok(())
 }
@@ -626,6 +627,7 @@ pub fn compile_osr_function<M: Module>(
 	// OSR entries are never map-registered (tier-up owns their lifetime);
 	// their frames stay on the conservative scan path.
 	builder.finalize();
+	crate::isa::use_absolute_addresses(module, &mut ctx.func);
 	Ok(())
 }
 
