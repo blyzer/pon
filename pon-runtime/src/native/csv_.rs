@@ -986,7 +986,8 @@ unsafe extern "C" fn writerows_method(argv: *mut *mut PyObject, argc: usize) -> 
 	let Some(writer) = (unsafe { as_writer(args[0]) }) else {
 		return raise_type_error("writerows() receiver is invalid");
 	};
-	let iter = unsafe { pon_get_iter(args[1], ptr::null_mut()) };
+	let whole = crate::native::collections::stable_iterable(args[1]);
+	let iter = unsafe { pon_get_iter(whole, ptr::null_mut()) };
 	if iter.is_null() {
 		return ptr::null_mut();
 	}

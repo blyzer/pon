@@ -4416,6 +4416,7 @@ fn bytearray_resize_method(receiver: *mut PyObject, args: &[*mut PyObject]) -> *
 /// `int.from_bytes`: each item goes through the `__index__` protocol and
 /// must land in `range(0, 256)`.
 fn bytes_items_from_iterable(iterable: *mut PyObject) -> Option<Vec<u8>> {
+	let iterable = crate::native::collections::stable_iterable(iterable);
 	let iter = unsafe { super::iter::pon_get_iter(iterable, ptr::null_mut()) };
 	if iter.is_null() {
 		if !super::exc::clear_type_error() {
