@@ -706,6 +706,8 @@ fn alloc_socket_object_from_snapshot(snapshot: SockSnapshot, fd: i32) -> *mut Py
 enum WaitError {
 	Timeout,
 	Errno(i32),
+	/// A signal handler raised the pending exception.
+	Raised,
 }
 
 fn timeout_error() -> *mut PyObject {
@@ -771,6 +773,9 @@ fn wait_ready_status(
 		}
 		let errno = last_socket_errno();
 		if errno == libc::EINTR {
+			if crate::sync::safepoint_poll() != 0 {
+				return Err(WaitError::Raised);
+			}
 			continue;
 		}
 		return Err(WaitError::Errno(errno));
@@ -791,6 +796,7 @@ pub(crate) fn wait_ready(
 		Ok(()) => Ok(()),
 		Err(WaitError::Timeout) => Err(timeout_error()),
 		Err(WaitError::Errno(errno)) => Err(crate::native::os::raise_errno(errno, None)),
+		Err(WaitError::Raised) => Err(ptr::null_mut()),
 	}
 }
 
@@ -1982,6 +1988,8 @@ fn raise_os_error_text(message: &str) -> *mut PyObject {
 enum ConnectError {
 	Errno(i32),
 	Timeout,
+	/// A signal handler raised the pending exception.
+	Raised,
 }
 
 fn socket_so_error(fd: i32) -> Result<i32, i32> {
@@ -2026,6 +2034,7 @@ fn connect_with_timeout(
 			Ok(()) => {},
 			Err(WaitError::Timeout) => return Err(ConnectError::Timeout),
 			Err(WaitError::Errno(errno)) => return Err(ConnectError::Errno(errno)),
+			Err(WaitError::Raised) => return Err(ConnectError::Raised),
 		}
 		match socket_so_error(fd) {
 			Ok(0) => return Ok(()),
@@ -2055,6 +2064,7 @@ unsafe extern "C" fn socket_connect_method(argv: *mut *mut PyObject, argc: usize
 		Ok(()) => unsafe { abi::pon_none() },
 		Err(ConnectError::Timeout) => timeout_error(),
 		Err(ConnectError::Errno(errno)) => crate::native::os::raise_errno(errno, None),
+		Err(ConnectError::Raised) => ptr::null_mut(),
 	}
 }
 
@@ -2081,6 +2091,7 @@ unsafe extern "C" fn socket_connect_ex_method(
 		Ok(()) => 0,
 		Err(ConnectError::Timeout) => libc::ETIMEDOUT,
 		Err(ConnectError::Errno(errno)) => errno,
+		Err(ConnectError::Raised) => return ptr::null_mut(),
 	};
 	unsafe { abi::pon_const_int(i64::from(errno)) }
 }

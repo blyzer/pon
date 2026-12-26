@@ -2012,12 +2012,10 @@ unsafe extern "C" fn capi_import_add_module(name: *const c_char) -> *mut PyObjec
 }
 
 unsafe extern "C" fn capi_module_get_dict(module: *mut PyObject) -> *mut PyObject {
-	let Some(module_name) = crate::import::module_object_registry_key(module) else {
-		return raise_system_error_null("PyModule_GetDict called with non-module object");
-	};
-	match crate::dynexec::module_namespace_dict(module_name) {
-		Ok(dict) => dict,
-		Err(message) => abi::return_null_with_error(message),
+	match crate::import::module_namespace_for_object(module) {
+		Some(Ok(dict)) => dict,
+		Some(Err(message)) => abi::return_null_with_error(message),
+		None => raise_system_error_null("PyModule_GetDict called with non-module object"),
 	}
 }
 
@@ -2040,7 +2038,7 @@ unsafe extern "C" fn capi_module_get_state(module: *mut PyObject) -> *mut c_void
 }
 
 unsafe extern "C" fn capi_module_get_name(module: *mut PyObject) -> *const c_char {
-	let Some(module_name) = crate::import::module_object_registry_key(module) else {
+	let Some(module_name) = crate::import::module_object_name(module) else {
 		raise_system_error("PyModule_GetName called with non-module object");
 		return ptr::null();
 	};

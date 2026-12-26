@@ -326,6 +326,27 @@ pub fn pon_err_clear() {
 	state.diagnostic_message = None;
 }
 
+/// Runs `action` without the pending exception, if any, and makes that
+/// exception pending again afterwards.
+pub(crate) fn with_error_set_aside(action: impl FnOnce()) {
+	let (exception, message) = {
+		let mut state = thread_state_lock();
+		let exception = core::mem::replace(&mut state.current_exc, ptr::null_mut());
+		(exception, state.diagnostic_message.take())
+	};
+	let mut roots = Vec::new();
+	if !exception.is_null() && !crate::abi::exc::is_diagnostic_sentinel(exception) {
+		roots.push(exception);
+	}
+	let _guard = crate::abi::scoped_roots(&raw const roots);
+	action();
+	if !exception.is_null() {
+		let mut state = thread_state_lock();
+		state.current_exc = exception;
+		state.diagnostic_message = message;
+	}
+}
+
 /// Returns true when an exception is pending.
 #[must_use]
 pub fn pon_err_occurred() -> bool {

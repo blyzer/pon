@@ -345,14 +345,13 @@ fn raise_class(class_slot: &LazyLock<usize>, fallback: ExceptionKind, text: &str
 	unsafe { abi::exc::pon_raise(instance, ptr::null_mut()) }
 }
 
-unsafe fn module_attr_object(module_name: &str, attr_name: &str) -> Option<*mut PyObject> {
+fn module_attr_object(module_name: &str, attr_name: &str) -> Option<*mut PyObject> {
 	let module = crate::import::cached_module(intern(module_name))?;
-	let module = module.cast::<crate::import::PyModuleObject>();
-	unsafe { (*module).attrs.get(&intern(attr_name)).copied() }
+	crate::import::module_object_attr(module, intern(attr_name))
 }
 
 fn sqlite_registry_dict(attr_name: &str) -> Result<*mut PyObject, *mut PyObject> {
-	let Some(dict) = (unsafe { module_attr_object("_sqlite3", attr_name) }) else {
+	let Some(dict) = module_attr_object("_sqlite3", attr_name) else {
 		return Err(runtime_error(&format!("_sqlite3.{attr_name} registry is missing")));
 	};
 	if unsafe { !crate::types::dict::is_dict(dict) } {
@@ -386,7 +385,7 @@ fn sqlite_adapter_for_type(
 	type_object: *mut PyObject,
 	protocol: *mut PyObject,
 ) -> Result<Option<*mut PyObject>, *mut PyObject> {
-	let Some(dict) = (unsafe { module_attr_object("_sqlite3", "adapters") }) else {
+	let Some(dict) = module_attr_object("_sqlite3", "adapters") else {
 		return Ok(None);
 	};
 	if unsafe { !crate::types::dict::is_dict(dict) } {

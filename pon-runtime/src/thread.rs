@@ -198,6 +198,14 @@ fn os_thread_id_u64(id: os_thread::ThreadId) -> u64 {
 	hasher.finish()
 }
 
+/// Cheap key that no other live thread has. A later thread may reuse it.
+pub(crate) fn current_thread_key() -> usize {
+	thread_local! {
+		static ANCHOR: u8 = const { 0 };
+	}
+	ANCHOR.with(|anchor| ptr::from_ref(anchor).addr())
+}
+
 /// Opaque numeric identifier for the current OS thread.
 #[must_use]
 pub fn current_os_thread_id() -> u64 {

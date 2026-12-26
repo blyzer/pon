@@ -1954,8 +1954,43 @@ pub(crate) struct Runtime {
 	not_implemented:          *mut PyNone,
 	globals:                  HashMap<u32, *mut PyObject>,
 	ellipsis:                 *mut PyNone,
-	class_namespace_stack:    Vec<ClassBodyFrame>,
-	class_construction_stack: Vec<ClassBodyFrame>,
+	/// Class bodies being executed and classes being constructed, innermost
+	/// last, by all threads. [`ClassFrames`] shows a thread only its own.
+	class_namespace_stack:    ClassFrames,
+	class_construction_stack: ClassFrames,
+}
+
+/// A stack of class scopes per thread, kept together so that a collection finds
+/// them all.
+#[derive(Default)]
+struct ClassFrames(Vec<(usize, ClassBodyFrame)>);
+
+impl ClassFrames {
+	fn push(&mut self, frame: ClassBodyFrame) {
+		self.0.push((crate::thread::current_thread_key(), frame));
+	}
+
+	fn position(&self) -> Option<usize> {
+		if self.0.is_empty() {
+			return None;
+		}
+		let thread = crate::thread::current_thread_key();
+		self.0.iter().rposition(|(owner, _)| *owner == thread)
+	}
+
+	/// The current thread's innermost scope.
+	fn last(&self) -> Option<ClassBodyFrame> {
+		self.position().map(|index| self.0[index].1)
+	}
+
+	fn pop(&mut self) -> Option<ClassBodyFrame> {
+		self.position().map(|index| self.0.remove(index).1)
+	}
+
+	/// Scopes of every thread.
+	fn iter(&self) -> impl Iterator<Item = &ClassBodyFrame> {
+		self.0.iter().map(|(_, frame)| frame)
+	}
 }
 
 /// One active class-body scope.  `mapping` is the `__prepare__`-provided
@@ -2033,7 +2068,8 @@ pub(crate) fn exception_type_object(kind: crate::types::exc::ExceptionKind) -> *
 
 pub(crate) fn class_construction_active() -> bool {
 	with_runtime(|runtime| {
-		!runtime.class_namespace_stack.is_empty() || !runtime.class_construction_stack.is_empty()
+		runtime.class_namespace_stack.last().is_some()
+			|| runtime.class_construction_stack.last().is_some()
 	})
 	.unwrap_or(false)
 }
@@ -2249,8 +2285,8 @@ fn perform_runtime_init() -> Result<(), String> {
 				not_implemented,
 				ellipsis,
 				globals: HashMap::new(),
-				class_namespace_stack: Vec::new(),
-				class_construction_stack: Vec::new(),
+				class_namespace_stack: ClassFrames::default(),
+				class_construction_stack: ClassFrames::default(),
 			};
 
 			register_builtins(&mut runtime)?;
@@ -5042,7 +5078,11 @@ pub(crate) fn maybe_auto_collect() {
 	if AUTO_COLLECT_ACTIVE.swap(true, Ordering::AcqRel) {
 		return;
 	}
-	let _ = collect();
+	// Finalizers and weakref callbacks run Python code, which starts and ends
+	// without a pending exception. The interrupted code may have one.
+	crate::thread_state::with_error_set_aside(|| {
+		let _ = collect();
+	});
 	AUTO_COLLECT_ACTIVE.store(false, Ordering::Release);
 }
 
@@ -6208,8 +6248,7 @@ pub unsafe extern "C" fn pon_setup_annotations() -> *mut PyObject {
 			return return_null_with_error(message);
 		}
 		let name = crate::intern::intern("__annotations__");
-		let Some(frame) = with_runtime(|runtime| runtime.class_namespace_stack.last().copied())
-		else {
+		let Some(frame) = with_runtime(|runtime| runtime.class_namespace_stack.last()) else {
 			return return_null_with_error("runtime is not initialized");
 		};
 		if let Some(frame) = frame {
@@ -6249,9 +6288,10 @@ pub unsafe extern "C" fn pon_setup_annotations() -> *mut PyObject {
 		// semantics), never a flat-pool binding — the flat map is the
 		// builtins table, and a shared entry would merge every module's
 		// annotations into the first binder's dict.
-		let target_module = current_defining_module().or_else(crate::import::active_module_name_id);
+		let target_module = current_global_module_context();
 		if let Some(existing) = match target_module {
-			Some(module) => crate::import::module_attr(module, name),
+			Some((module, object)) if object.is_null() => crate::import::module_attr(module, name),
+			Some((_, object)) => crate::import::module_object_attr(object, name),
 			// No module context (embedding/unit tests): flat-pool last resort.
 			None => with_runtime(|runtime| runtime.globals.get(&name).copied()).flatten(),
 		} {
@@ -6264,7 +6304,11 @@ pub unsafe extern "C" fn pon_setup_annotations() -> *mut PyObject {
 		match target_module {
 			Some(module) => {
 				// Bumps the namespace version (J0.3 GlobalIC site).
-				crate::import::store_module_attr(module, name, annotations);
+				if module.1.is_null() {
+					crate::import::store_module_attr(module.0, name, annotations);
+				} else {
+					crate::import::store_module_object_attr(module.1, name, annotations);
+				}
 				crate::dynexec::sync_global_store_for_module(module, name, annotations);
 			},
 			None => {
@@ -6285,11 +6329,14 @@ pub unsafe extern "C" fn pon_setup_annotations() -> *mut PyObject {
 
 fn ensure_module_annotate_function(
 	runtime: &mut Runtime,
-	target_module: Option<u32>,
+	target_module: Option<(u32, *mut PyObject)>,
 ) -> Result<(), String> {
 	let name = crate::intern::intern("__annotate__");
 	let already_bound = match target_module {
-		Some(module) => crate::import::module_attr(module, name).is_some(),
+		Some((module, object)) if object.is_null() => {
+			crate::import::module_attr(module, name).is_some()
+		},
+		Some((_, object)) => crate::import::module_object_attr(object, name).is_some(),
 		None => runtime.globals.contains_key(&name),
 	};
 	if already_bound {
@@ -6297,9 +6344,12 @@ fn ensure_module_annotate_function(
 	}
 	let function = alloc_function(runtime, module_annotations_annotate as *const u8, 1, name)?;
 	match target_module {
-		Some(module) => {
-			// Bumps the namespace version (J0.3 GlobalIC site).
+		// Both bump the namespace version (J0.3 GlobalIC site).
+		Some((module, object)) if object.is_null() => {
 			crate::import::store_module_attr(module, name, function);
+		},
+		Some((_, object)) => {
+			crate::import::store_module_object_attr(object, name, function);
 		},
 		None => {
 			runtime.globals.insert(name, function);
@@ -6400,7 +6450,7 @@ pub unsafe extern "C" fn pon_delete_global(name_interned: u32) -> *mut PyObject 
 				};
 				if removed {
 					crate::dynexec::sync_global_delete_for_module(
-						module_context_registry_key(module_name, module_object),
+						(module_name, module_object),
 						name_interned,
 					);
 				}
@@ -6434,8 +6484,7 @@ pub unsafe extern "C" fn pon_delete_name(name_interned: u32) -> *mut PyObject {
 		if let Err(message) = ensure_runtime_initialized() {
 			return return_null_with_error(message);
 		}
-		let Some(frame) = with_runtime(|runtime| runtime.class_namespace_stack.last().copied())
-		else {
+		let Some(frame) = with_runtime(|runtime| runtime.class_namespace_stack.last()) else {
 			return return_null_with_error("runtime is not initialized");
 		};
 		match frame {
@@ -6530,7 +6579,7 @@ pub unsafe extern "C" fn pon_load_name(name_interned: u32) -> *mut PyObject {
 		if let Err(message) = ensure_runtime_initialized() {
 			return return_null_with_error(message);
 		}
-		let frame = with_runtime(|runtime| runtime.class_namespace_stack.last().copied()).flatten();
+		let frame = with_runtime(|runtime| runtime.class_namespace_stack.last()).flatten();
 		if let Some(frame) = frame {
 			if !frame.mapping.is_null() {
 				let key = unsafe { class_mapping_key(name_interned) };
@@ -6632,12 +6681,8 @@ pub unsafe extern "C" fn pon_store_global(
 			},
 			None => false,
 		};
-		if let Some((module_name, module_object)) = target_module {
-			crate::dynexec::sync_global_store_for_module(
-				module_context_registry_key(module_name, module_object),
-				name_interned,
-				value,
-			);
+		if let Some(module) = target_module {
+			crate::dynexec::sync_global_store_for_module(module, name_interned, value);
 		}
 		if !stored_in_module {
 			// No module context (embedding/unit tests) or the defining module
@@ -6668,8 +6713,7 @@ pub unsafe extern "C" fn pon_store_name(name_interned: u32, value: *mut PyObject
 		if let Err(message) = ensure_runtime_initialized() {
 			return return_null_with_error(message);
 		}
-		let Some(frame) = with_runtime(|runtime| runtime.class_namespace_stack.last().copied())
-		else {
+		let Some(frame) = with_runtime(|runtime| runtime.class_namespace_stack.last()) else {
 			return return_null_with_error("runtime is not initialized");
 		};
 		match frame {
@@ -7396,7 +7440,7 @@ pub(crate) fn current_defining_module_object() -> Option<*mut PyObject> {
 		.filter(|module_object| !module_object.is_null())
 }
 
-fn current_global_module_context() -> Option<(u32, *mut PyObject)> {
+pub(crate) fn current_global_module_context() -> Option<(u32, *mut PyObject)> {
 	current_defining_module_context().or_else(crate::import::active_module_context)
 }
 
@@ -7404,14 +7448,6 @@ pub(crate) fn current_module_filename() -> Option<String> {
 	let (_, module) = current_global_module_context()?;
 	let filename = crate::import::module_object_attr(module, crate::intern::intern("__file__"))?;
 	unsafe { crate::types::type_::unicode_text(filename) }.map(str::to_owned)
-}
-
-fn module_context_registry_key(module_name: u32, module_object: *mut PyObject) -> u32 {
-	if module_object.is_null() {
-		module_name
-	} else {
-		crate::import::module_object_registry_key(module_object).unwrap_or(module_name)
-	}
 }
 
 /// Resolves a module-global or builtin name per CPython `__globals__` scoping.
@@ -7458,9 +7494,9 @@ pub(crate) fn frame_chain_for_depth(
 	depth: usize,
 	native_entry: *const u8,
 ) -> Box<[crate::types::frame::FrameLink]> {
-	use crate::types::frame::FrameLink;
+	use crate::types::frame::{FrameLink, FrameModule};
 	let floor = crate::import::active_module_call_floor();
-	let toplevel_module = crate::import::active_module_name_id();
+	let toplevel_module = crate::import::active_module_context();
 	CURRENT_FUNCTION_STACK.with(|stack| {
 		let stack = stack.borrow();
 		let floor = floor.min(stack.len());
@@ -7491,13 +7527,16 @@ pub(crate) fn frame_chain_for_depth(
 			// SAFETY: Stack entries hold live function objects for the call's duration.
 			let name = unsafe { (*call.function).name_interned };
 			chain.push(FrameLink {
-				module: crate::types::function::function_module(call.function.cast::<PyObject>()),
+				module: crate::types::function::function_module_context(
+					call.function.cast::<PyObject>(),
+				)
+				.map(FrameModule::from),
 				name: Some(name),
 				line,
 			});
 		}
 		chain.push(FrameLink {
-			module: toplevel_module,
+			module: toplevel_module.map(FrameModule::from),
 			name:   None,
 			line:   if funcs.is_empty() {
 				innermost_line
@@ -7578,10 +7617,10 @@ mod tests {
 			let entry = getframe_probe as *const u8;
 			let chain = frame_chain_for_depth(0, entry);
 			assert_eq!(chain.len(), 3);
-			assert_eq!(chain[0].module, Some(intern("fg_mod_b")));
+			assert_eq!(chain[0].module.map(|module| module.name), Some(intern("fg_mod_b")));
 			assert_eq!(chain[0].name, Some(intern("fg_fn_b")));
 			assert_eq!(chain[0].line, 30);
-			assert_eq!(chain[1].module, Some(intern("fg_mod_a")));
+			assert_eq!(chain[1].module.map(|module| module.name), Some(intern("fg_mod_a")));
 			assert_eq!(chain[1].name, Some(intern("fg_fn_a")));
 			assert_eq!(chain[1].line, 20);
 			assert_eq!((chain[2].module, chain[2].name, chain[2].line), (None, None, 10));
@@ -7590,7 +7629,7 @@ mod tests {
 			// toplevel link remains (CPython's ValueError case, loosened).
 			let chain = frame_chain_for_depth(1, entry);
 			assert_eq!(chain.len(), 2);
-			assert_eq!(chain[0].module, Some(intern("fg_mod_a")));
+			assert_eq!(chain[0].module.map(|module| module.name), Some(intern("fg_mod_a")));
 			let chain = frame_chain_for_depth(2, entry);
 			assert_eq!(chain.len(), 1);
 			assert_eq!((chain[0].module, chain[0].name), (None, None));
@@ -7603,7 +7642,7 @@ mod tests {
 			assert_eq!(chain.len(), 4);
 			assert_eq!(chain[0].module, None);
 			assert_eq!(chain[0].name, Some(intern("fg_getframe")));
-			assert_eq!(chain[1].module, Some(intern("fg_mod_b")));
+			assert_eq!(chain[1].module.map(|module| module.name), Some(intern("fg_mod_b")));
 		}
 	}
 

@@ -1105,7 +1105,7 @@ fn function_attr_by_id(function: *mut PyObject, name_id: u32) -> Option<*mut PyO
 			return namespace.ok();
 		}
 		if let Some(module_name) = function_module(function) {
-			return crate::dynexec::module_namespace_dict(module_name).ok();
+			return crate::dynexec::module_namespace_dict(module_name, ptr::null_mut()).ok();
 		}
 		return Some(unsafe { crate::dynexec::builtin_globals(ptr::null_mut(), 0) });
 	}

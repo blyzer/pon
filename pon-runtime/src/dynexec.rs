@@ -270,13 +270,68 @@ enum GlobalsBindingKind {
 #[derive(Clone, Copy)]
 struct GlobalsBinding {
 	module_name: u32,
+	/// Address of the module object, or 0 if there was none. It identifies the
+	/// module: a re-import can put another object under the same name.
+	module:      usize,
 	kind:        GlobalsBindingKind,
+}
+
+impl GlobalsBinding {
+	fn store(self, name: u32, value: *mut PyObject) {
+		if self.module == 0 {
+			crate::import::store_module_attr(self.module_name, name, value);
+		} else {
+			// SAFETY: Bindings hold immortal module objects.
+			unsafe { crate::import::store_attr_in(self.module as *mut PyObject, name, value) };
+		}
+	}
+
+	fn delete(self, name: u32) {
+		if self.module == 0 {
+			crate::import::delete_module_attr(self.module_name, name);
+		} else {
+			// SAFETY: Bindings hold immortal module objects.
+			unsafe { crate::import::delete_attr_in(self.module as *mut PyObject, name) };
+		}
+	}
+
+	fn attrs(self) -> Option<Vec<(u32, *mut PyObject)>> {
+		if self.module == 0 {
+			crate::import::module_attrs_snapshot(self.module_name)
+		} else {
+			// SAFETY: Bindings hold immortal module objects.
+			Some(unsafe { crate::import::attrs_of(self.module as *mut PyObject) })
+		}
+	}
 }
 
 #[derive(Default)]
 struct GlobalsRegistry {
-	by_module: HashMap<u32, usize>,
+	/// Dicts of names without a module object.
+	by_name:   HashMap<u32, usize>,
+	by_module: HashMap<usize, usize>,
 	by_dict:   HashMap<usize, GlobalsBinding>,
+}
+
+impl GlobalsRegistry {
+	fn dict_of(&self, module_name: u32, module: usize) -> Option<usize> {
+		if module == 0 {
+			self.by_name.get(&module_name).copied()
+		} else {
+			self.by_module.get(&module).copied()
+		}
+	}
+
+	fn bind(&mut self, dict_object: *mut PyObject, binding: GlobalsBinding) {
+		if binding.module == 0 {
+			self
+				.by_name
+				.insert(binding.module_name, dict_object as usize);
+		} else {
+			self.by_module.insert(binding.module, dict_object as usize);
+		}
+		self.by_dict.insert(dict_object as usize, binding);
+	}
 }
 
 static GLOBALS_REGISTRY: LazyLock<Mutex<GlobalsRegistry>> =
@@ -357,86 +412,126 @@ unsafe fn require_dict(object: *mut PyObject, name: &str) -> Result<*mut PyObjec
 	}
 }
 
-fn module_name_for_globals() -> u32 {
-	crate::import::active_module_name_id().unwrap_or_else(|| intern("__main__"))
+/// Other threads use namespace dicts too, so every access takes the dict's
+/// lock. The key must exist already: waiting for the lock does not let a
+/// collection proceed.
+fn locked_dict_get(
+	dict_object: *mut PyObject,
+	key: *mut PyObject,
+) -> Result<Option<*mut PyObject>, String> {
+	let _guard = crate::sync::begin_critical_section(dict_object);
+	// SAFETY: Callers pass a live dict and key.
+	unsafe { dict::dict_get(dict_object, key) }
 }
 
-fn sync_module_attrs_into_dict(module_name: u32, dict_object: *mut PyObject) -> Result<(), String> {
-	let Some(attrs) = crate::import::module_attrs_snapshot(module_name) else {
-		return Ok(());
-	};
-	for (name, value) in attrs {
+fn locked_dict_insert(
+	dict_object: *mut PyObject,
+	key: *mut PyObject,
+	value: *mut PyObject,
+) -> Result<(), String> {
+	let _guard = crate::sync::begin_critical_section(dict_object);
+	// SAFETY: Callers pass a live dict, key and value.
+	unsafe { dict::dict_insert(dict_object, key, value) }.map(|_| ())
+}
+
+fn locked_dict_remove(dict_object: *mut PyObject, key: *mut PyObject) -> Result<(), String> {
+	let _guard = crate::sync::begin_critical_section(dict_object);
+	// SAFETY: Callers pass a live dict and key.
+	unsafe { dict::dict_remove(dict_object, key) }.map(|_| ())
+}
+
+fn locked_dict_entries(dict_object: *mut PyObject) -> Result<Vec<dict::DictEntry>, String> {
+	let _guard = crate::sync::begin_critical_section(dict_object);
+	// SAFETY: Callers pass a live dict.
+	unsafe { dict::dict_entries_snapshot(dict_object) }
+}
+
+fn sync_module_attrs_into_dict(
+	binding: GlobalsBinding,
+	dict_object: *mut PyObject,
+) -> Result<(), String> {
+	for (name, value) in binding.attrs().unwrap_or_default() {
+		if scratch_infra_key(name) {
+			continue;
+		}
 		let Some(name_text) = resolve(name) else {
 			continue;
 		};
 		let key = const_str_object(&name_text)?;
-		unsafe { dict::dict_insert(dict_object, key, value)? };
+		locked_dict_insert(dict_object, key, value)?;
 	}
 	Ok(())
 }
 
+/// Dict of the module whose namespace `globals()`, `eval` and `exec` use: the
+/// one that defines the calling function, or else the one whose body is
+/// running.
 fn module_globals_dict() -> Result<*mut PyObject, String> {
-	module_namespace_dict(module_name_for_globals())
+	let (name, module) =
+		abi::current_global_module_context().unwrap_or_else(|| (intern("__main__"), ptr::null_mut()));
+	module_namespace_dict(name, module)
 }
 
 /// Live namespace dict for one module, registered so mutations through it
 /// sync back into the module's attrs (`globals()` for the active module,
-/// `some_module.__dict__` for any module).
-pub(crate) fn module_namespace_dict(module_name: u32) -> Result<*mut PyObject, String> {
-	let existing = {
+/// `some_module.__dict__` for any module). `module` may be NULL if only the
+/// name is known.
+pub(crate) fn module_namespace_dict(
+	module_name: u32,
+	module: *mut PyObject,
+) -> Result<*mut PyObject, String> {
+	let module = if module.is_null() {
+		crate::import::module_object_named(module_name).unwrap_or(ptr::null_mut())
+	} else {
+		module
+	};
+	let registered = || {
 		let registry = GLOBALS_REGISTRY
 			.lock()
 			.unwrap_or_else(|poison| poison.into_inner());
-		registry
-			.by_module
-			.get(&module_name)
-			.copied()
-			.map(|dict_addr| {
-				let kind = registry
-					.by_dict
-					.get(&dict_addr)
-					.map(|binding| binding.kind)
-					.unwrap_or(GlobalsBindingKind::ModuleNamespace);
-				(dict_addr, kind)
-			})
+		let dict_addr = registry.dict_of(module_name, module as usize)?;
+		let binding = registry.by_dict.get(&dict_addr).copied()?;
+		Some((dict_addr as *mut PyObject, binding))
 	};
-	if let Some((dict_addr, kind)) = existing {
-		let dict_object = dict_addr as *mut PyObject;
-		if kind == GlobalsBindingKind::ModuleNamespace {
-			sync_module_attrs_into_dict(module_name, dict_object)?;
-		}
-		return Ok(dict_object);
-	}
-
-	let dict_object = empty_dict()?;
-	sync_module_attrs_into_dict(module_name, dict_object)?;
-	let mut registry = GLOBALS_REGISTRY
-		.lock()
-		.unwrap_or_else(|poison| poison.into_inner());
-	registry.by_module.insert(module_name, dict_object as usize);
-	registry
-		.by_dict
-		.insert(dict_object as usize, GlobalsBinding {
+	let (dict_object, binding) = if let Some(registered) = registered() {
+		registered
+	} else {
+		let dict_object = empty_dict()?;
+		let binding = GlobalsBinding {
 			module_name,
+			module: module as usize,
 			kind: GlobalsBindingKind::ModuleNamespace,
-		});
+		};
+		let mut registry = GLOBALS_REGISTRY
+			.lock()
+			.unwrap_or_else(|poison| poison.into_inner());
+		if registry.dict_of(module_name, module as usize).is_none() {
+			registry.bind(dict_object, binding);
+		}
+		drop(registry);
+		// It may be one that another thread has just registered.
+		registered().ok_or("namespace dict is not registered")?
+	};
+	// The dict is registered first, so that stores to the module reach it while
+	// it is filled in.
+	if binding.kind == GlobalsBindingKind::ModuleNamespace {
+		sync_module_attrs_into_dict(binding, dict_object)?;
+	}
 	Ok(dict_object)
 }
 
-/// Value bound in `module_name`'s registered namespace dict, or `None` when
+/// Value bound in `module`'s registered namespace dict, or `None` when
 /// no dict was ever materialized or it lacks `name`. Read-only peek that
 /// never creates the dict: module attr lookups fall back here so dict-only
 /// bindings (e.g. `vars(mod)["k"] = v`) resolve like CPython, where the
 /// module `__dict__` IS the attribute namespace.
-pub(crate) fn peek_module_namespace_value(module_name: u32, name: &str) -> Option<*mut PyObject> {
-	let dict_addr = GLOBALS_REGISTRY
-		.lock()
-		.unwrap_or_else(|poison| poison.into_inner())
-		.by_module
-		.get(&module_name)
-		.copied()?;
+pub(crate) fn peek_module_namespace_value(
+	module: *mut PyObject,
+	name: &str,
+) -> Option<*mut PyObject> {
+	let dict_addr = module_dict(0, module)?;
 	let key = const_str_object(name).ok()?;
-	unsafe { dict::dict_get(dict_addr as *mut PyObject, key) }
+	locked_dict_get(dict_addr as *mut PyObject, key)
 		.ok()
 		.flatten()
 }
@@ -455,21 +550,45 @@ fn key_name_id(key: *mut PyObject) -> Option<u32> {
 	Some(intern(&text))
 }
 
-fn module_dict_binding(module_name: u32) -> Option<(usize, GlobalsBindingKind)> {
-	let registry = GLOBALS_REGISTRY
+fn module_dict(module_name: u32, module: *mut PyObject) -> Option<usize> {
+	let module = if module.is_null() {
+		crate::import::module_object_named(module_name).unwrap_or(ptr::null_mut())
+	} else {
+		module
+	};
+	GLOBALS_REGISTRY
 		.lock()
-		.unwrap_or_else(|poison| poison.into_inner());
-	let dict_addr = registry.by_module.get(&module_name).copied()?;
-	let kind = registry
-		.by_dict
-		.get(&dict_addr)
-		.map(|binding| binding.kind)
-		.unwrap_or(GlobalsBindingKind::ModuleNamespace);
-	Some((dict_addr, kind))
+		.unwrap_or_else(|poison| poison.into_inner())
+		.dict_of(module_name, module as usize)
 }
 
 fn scratch_infra_key(name: u32) -> bool {
-	name == intern("__pon_dyn_eval_result")
+	resolve(name).is_some_and(|name| name.starts_with(EVAL_RESULT_PREFIX))
+}
+
+const EVAL_RESULT_PREFIX: &str = "__pon_dyn_eval_result_";
+
+/// Global that the host's `eval` code assigns its value to. Threads that
+/// evaluate in the same module must not get each other's.
+#[must_use]
+pub fn eval_result_name() -> String {
+	format!("{EVAL_RESULT_PREFIX}{:x}", crate::thread::current_thread_key())
+}
+
+/// Takes the value that the `eval` code just run by this thread has assigned.
+#[must_use]
+pub fn take_eval_result() -> Option<*mut PyObject> {
+	let name = intern(&eval_result_name());
+	let (module_name, module) = abi::current_global_module_context()?;
+	if module.is_null() {
+		let value = crate::import::module_attr(module_name, name)?;
+		crate::import::delete_module_attr(module_name, name);
+		Some(value)
+	} else {
+		let value = crate::import::module_object_attr(module, name)?;
+		crate::import::delete_module_object_attr(module, name);
+		Some(value)
+	}
 }
 
 fn global_mirror_suspended(module_name: u32) -> bool {
@@ -487,42 +606,49 @@ fn global_mirror_blocked(module_name: u32) -> bool {
 /// Mirror a compiled global store into `module_name`'s previously-returned
 /// globals dict (defining-module scoping: the store may target a module other
 /// than the active one when a cross-module function body rebinds a global).
-pub(crate) fn sync_global_store_for_module(module_name: u32, name: u32, value: *mut PyObject) {
+pub(crate) fn sync_global_store_for_module(
+	(module_name, module): (u32, *mut PyObject),
+	name: u32,
+	value: *mut PyObject,
+) {
 	if value.is_null() || global_mirror_blocked(module_name) {
 		return;
 	}
-	let Some((dict_addr, kind)) = module_dict_binding(module_name) else {
+	let Some(dict_addr) = module_dict(module_name, module) else {
 		return;
 	};
-	if kind == GlobalsBindingKind::DynExecGlobals && scratch_infra_key(name) {
+	if scratch_infra_key(name) {
 		return;
 	}
 	let Some(name_text) = resolve(name) else {
 		return;
 	};
 	if let Ok(key) = const_str_object(&name_text) {
-		let _ = unsafe { dict::dict_insert(dict_addr as *mut PyObject, key, value) };
+		let _ = locked_dict_insert(dict_addr as *mut PyObject, key, value);
 	}
 }
 
 /// Mirror a compiled global deletion into `module_name`'s previously-returned
 /// globals dict (defining-module scoping, matching
 /// `sync_global_store_for_module`).
-pub(crate) fn sync_global_delete_for_module(module_name: u32, name: u32) {
+pub(crate) fn sync_global_delete_for_module(
+	(module_name, module): (u32, *mut PyObject),
+	name: u32,
+) {
 	if global_mirror_blocked(module_name) {
 		return;
 	}
-	let Some((dict_addr, kind)) = module_dict_binding(module_name) else {
+	let Some(dict_addr) = module_dict(module_name, module) else {
 		return;
 	};
-	if kind == GlobalsBindingKind::DynExecGlobals && scratch_infra_key(name) {
+	if scratch_infra_key(name) {
 		return;
 	}
 	let Some(name_text) = resolve(name) else {
 		return;
 	};
 	if let Ok(key) = const_str_object(&name_text) {
-		let _ = unsafe { dict::dict_remove(dict_addr as *mut PyObject, key) };
+		let _ = locked_dict_remove(dict_addr as *mut PyObject, key);
 	}
 }
 
@@ -541,17 +667,8 @@ pub(crate) fn sync_globals_dict_set(
 	let Some(name) = key_name_id(key) else {
 		return;
 	};
-	match binding.kind {
-		GlobalsBindingKind::ModuleNamespace => {
-			if crate::import::active_module_name_id() == Some(binding.module_name) {
-				crate::import::store_active_module_attr(name, value);
-			}
-		},
-		GlobalsBindingKind::DynExecGlobals => {
-			if !scratch_infra_key(name) {
-				crate::import::store_module_attr(binding.module_name, name, value);
-			}
-		},
+	if binding.kind == GlobalsBindingKind::ModuleNamespace || !scratch_infra_key(name) {
+		binding.store(name, value);
 	}
 }
 
@@ -566,42 +683,22 @@ pub(crate) fn sync_globals_dict_delete(dict_object: *mut PyObject, key: *mut PyO
 	let Some(name) = key_name_id(key) else {
 		return;
 	};
-	match binding.kind {
-		GlobalsBindingKind::ModuleNamespace => {
-			if crate::import::active_module_name_id() == Some(binding.module_name) {
-				crate::import::delete_active_module_attr(name);
-			}
-		},
-		GlobalsBindingKind::DynExecGlobals => {
-			if !scratch_infra_key(name) {
-				crate::import::delete_module_attr(binding.module_name, name);
-			}
-		},
+	if binding.kind == GlobalsBindingKind::ModuleNamespace || !scratch_infra_key(name) {
+		binding.delete(name);
 	}
 }
 
-/// Called by `dict.update` after a successful bulk write.
-///
-/// `globals().update({...})` mutates the registered globals dict without
-/// going through the item-assignment helpers, so the new bindings must be
-/// copied back into the active module's attrs for compiled name lookups to
-/// see them (re._constants injects its opcode constants this way).
+/// Called by `dict.update` after a successful bulk write. The write itself has
+/// already mirrored each item (`sync_globals_dict_set`). Copying the whole dict
+/// into a module would bring back bindings that are out of date.
 pub(crate) fn sync_globals_dict_bulk(dict_object: *mut PyObject) {
 	if dict_object.is_null() {
 		return;
 	}
-	let Some(binding) = binding_for_dict(dict_object) else {
-		return;
-	};
-	match binding.kind {
-		GlobalsBindingKind::ModuleNamespace => {
-			if crate::import::active_module_name_id() == Some(binding.module_name) {
-				let _ = copy_dict_to_module(dict_object, binding.module_name);
-			}
-		},
-		GlobalsBindingKind::DynExecGlobals => {
-			let _ = restore_backing_module_to_globals(binding.module_name, dict_object);
-		},
+	if let Some(binding) = binding_for_dict(dict_object)
+		&& binding.kind == GlobalsBindingKind::DynExecGlobals
+	{
+		let _ = restore_backing_module_to_globals(binding, dict_object);
 	}
 }
 
@@ -850,8 +947,8 @@ fn execute_code(
 	let Some(hook) = hook else {
 		return Err("dynamic code execution is not available in this runtime".to_owned());
 	};
-	if let Some(module_name) = execution_context_module(globals, locals) {
-		execute_registered_code(code, hook, module_name, globals, locals)
+	if let Some(binding) = execution_context_module(globals, locals) {
+		execute_registered_code(code, hook, binding, globals, locals)
 	} else {
 		execute_plain_dict_code(code, hook, globals, locals)
 	}
@@ -860,18 +957,24 @@ fn execute_code(
 fn execute_registered_code(
 	code: &PyCodeObject,
 	hook: DynExecuteHook,
-	module_name: u32,
+	binding: GlobalsBinding,
 	globals: *mut PyObject,
 	locals: *mut PyObject,
 ) -> Result<*mut PyObject, String> {
 	if unsafe { dict::is_dict(globals) } {
-		copy_dict_to_module(globals, module_name)?;
+		copy_dict_to_module(globals, binding)?;
 	}
 	if locals != globals && unsafe { dict::is_dict(locals) } {
-		copy_dict_to_module(locals, module_name)?;
+		copy_dict_to_module(locals, binding)?;
 	}
-	let context_module_name =
-		resolve(module_name).filter(|name| crate::import::begin_module_execution(name).is_ok());
+	let context = if binding.module == 0 {
+		resolve(binding.module_name)
+			.filter(|name| crate::import::begin_module_execution(name).is_ok())
+			.map(|_| binding.module_name)
+	} else {
+		// SAFETY: Bindings hold immortal module objects.
+		Some(unsafe { crate::import::begin_module_object_execution(binding.module as *mut PyObject) })
+	};
 	let result = hook(DynExecuteRequest {
 		source: &code.source,
 		filename: &code.filename,
@@ -879,14 +982,14 @@ fn execute_registered_code(
 		globals,
 		locals,
 	});
-	if let Some(name) = context_module_name {
-		crate::import::end_module_execution(&name);
+	if let Some(name) = context {
+		crate::import::end_module_execution_id(name);
 	}
 	if unsafe { dict::is_dict(globals) } {
-		sync_module_attrs_into_dict(module_name, globals)?;
+		sync_module_attrs_into_dict(binding, globals)?;
 	}
 	if locals != globals && unsafe { dict::is_dict(locals) } {
-		sync_module_attrs_into_dict(module_name, locals)?;
+		sync_module_attrs_into_dict(binding, locals)?;
 	}
 	finish_execute_result(result)
 }
@@ -904,9 +1007,9 @@ fn execute_plain_dict_code(
 		.then(|| dict_key_ids(locals))
 		.transpose()?;
 
-	restore_backing_module_to_globals(module_name, globals)?;
+	restore_backing_module_to_globals(binding, globals)?;
 	if locals != globals {
-		copy_dict_to_module(locals, module_name)?;
+		copy_dict_to_module(locals, binding)?;
 	}
 	let seeded_name = seed_builtin_name_if_missing(module_name)?;
 
@@ -934,11 +1037,14 @@ fn execute_plain_dict_code(
 		locals_keys_before.as_ref(),
 		seeded_name,
 	)?;
-	restore_backing_module_to_globals(module_name, globals)?;
+	restore_backing_module_to_globals(binding, globals)?;
 	finish_execute_result(result)
 }
 
-fn execution_context_module(globals: *mut PyObject, locals: *mut PyObject) -> Option<u32> {
+fn execution_context_module(
+	globals: *mut PyObject,
+	locals: *mut PyObject,
+) -> Option<GlobalsBinding> {
 	binding_for_dict(globals)
 		.filter(|binding| binding.kind == GlobalsBindingKind::ModuleNamespace)
 		.or_else(|| {
@@ -947,7 +1053,6 @@ fn execution_context_module(globals: *mut PyObject, locals: *mut PyObject) -> Op
 					.filter(|binding| binding.kind == GlobalsBindingKind::ModuleNamespace)
 			})?
 		})
-		.map(|binding| binding.module_name)
 }
 
 fn ensure_dynexec_globals_binding(globals: *mut PyObject) -> Result<GlobalsBinding, String> {
@@ -957,20 +1062,23 @@ fn ensure_dynexec_globals_binding(globals: *mut PyObject) -> Result<GlobalsBindi
 	let sequence = DYNEXEC_GLOBALS_SEQ.fetch_add(1, Ordering::Relaxed);
 	let module_text = format!("\0pon_dyn_globals:{sequence}");
 	let module_name = crate::import::create_dynexec_backing_module(&module_text)?;
-	let binding = GlobalsBinding { module_name, kind: GlobalsBindingKind::DynExecGlobals };
+	let binding = GlobalsBinding {
+		module_name,
+		module: crate::import::module_object_named(module_name).map_or(0, |module| module as usize),
+		kind: GlobalsBindingKind::DynExecGlobals,
+	};
 	let mut registry = GLOBALS_REGISTRY
 		.lock()
 		.unwrap_or_else(|poison| poison.into_inner());
 	if let Some(binding) = registry.by_dict.get(&(globals as usize)).copied() {
 		return Ok(binding);
 	}
-	registry.by_module.insert(module_name, globals as usize);
-	registry.by_dict.insert(globals as usize, binding);
+	registry.bind(globals, binding);
 	Ok(binding)
 }
 
 fn dict_key_ids(dict_object: *mut PyObject) -> Result<HashSet<u32>, String> {
-	let entries = unsafe { dict::dict_entries_snapshot(dict_object)? };
+	let entries = locked_dict_entries(dict_object)?;
 	let mut keys = HashSet::with_capacity(entries.len());
 	for entry in entries {
 		if let Some(name) = key_name_id(entry.key) {
@@ -989,12 +1097,12 @@ fn insert_name_into_dict(
 		return Ok(());
 	};
 	let key = const_str_object(&name_text)?;
-	unsafe { dict::dict_insert(dict_object, key, value)? };
+	locked_dict_insert(dict_object, key, value)?;
 	if let Some(binding) = binding_for_dict(dict_object)
 		&& binding.kind == GlobalsBindingKind::DynExecGlobals
 		&& !scratch_infra_key(name)
 	{
-		crate::import::store_module_attr(binding.module_name, name, value);
+		binding.store(name, value);
 	}
 	Ok(())
 }
@@ -1004,30 +1112,29 @@ fn delete_name_from_dict(dict_object: *mut PyObject, name: u32) -> Result<(), St
 		return Ok(());
 	};
 	let key = const_str_object(&name_text)?;
-	unsafe { dict::dict_remove(dict_object, key)? };
+	locked_dict_remove(dict_object, key)?;
 	if let Some(binding) = binding_for_dict(dict_object)
 		&& binding.kind == GlobalsBindingKind::DynExecGlobals
 		&& !scratch_infra_key(name)
 	{
-		crate::import::delete_module_attr(binding.module_name, name);
+		binding.delete(name);
 	}
 	Ok(())
 }
 
 fn restore_backing_module_to_globals(
-	module_name: u32,
+	binding: GlobalsBinding,
 	globals: *mut PyObject,
 ) -> Result<(), String> {
 	let globals_keys = dict_key_ids(globals)?;
-	if let Some(attrs) = crate::import::module_attrs_snapshot(module_name) {
+	if let Some(attrs) = binding.attrs() {
 		for (name, _) in attrs {
 			if scratch_infra_key(name) || !globals_keys.contains(&name) {
-				crate::import::delete_module_attr(module_name, name);
+				binding.delete(name);
 			}
 		}
 	}
-	copy_dict_to_module(globals, module_name)?;
-	crate::import::delete_module_attr(module_name, intern("__pon_dyn_eval_result"));
+	copy_dict_to_module(globals, binding)?;
 	Ok(())
 }
 
@@ -1112,13 +1219,13 @@ fn finish_execute_result(result: Result<*mut PyObject, String>) -> Result<*mut P
 	}
 }
 
-fn copy_dict_to_module(dict_object: *mut PyObject, module_name: u32) -> Result<(), String> {
-	let entries = unsafe { dict::dict_entries_snapshot(dict_object)? };
+fn copy_dict_to_module(dict_object: *mut PyObject, binding: GlobalsBinding) -> Result<(), String> {
+	let entries = locked_dict_entries(dict_object)?;
 	for entry in entries {
 		let Some(name) = key_name_id(entry.key) else {
 			continue;
 		};
-		crate::import::store_module_attr(module_name, name, entry.value);
+		binding.store(name, entry.value);
 	}
 	Ok(())
 }

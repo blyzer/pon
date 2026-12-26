@@ -417,7 +417,9 @@ unsafe extern "C" fn native_shutdown(_argv: *mut *mut PyObject, _argc: usize) ->
 		.unwrap_or_else(|poison| poison.into_inner())
 		.clone();
 	for handle in handles {
-		handle.join(None);
+		if handle.join(None).is_err() {
+			return ptr::null_mut();
+		}
 	}
 	unsafe { pon_none() }
 }
@@ -668,36 +670,26 @@ impl HandleState {
 	}
 
 	/// Blocks until done; a timeout returns without error like CPython
-	/// (`Thread.join` re-checks `is_alive` afterwards).
-	fn join(&self, timeout: Option<f64>) {
-		let mut inner = self.lock();
-		match timeout {
-			None => {
-				while !inner.done {
-					let _region = BlockingRegionGuard::enter();
-					inner = self
-						.done
-						.wait(inner)
-						.unwrap_or_else(|poison| poison.into_inner());
-				}
-			},
-			Some(seconds) => {
-				let deadline = Instant::now() + Duration::from_secs_f64(seconds.max(0.0));
-				while !inner.done {
-					let now = Instant::now();
-					if now >= deadline {
-						break;
-					}
-					let _region = BlockingRegionGuard::enter();
-					let (guard, _timed_out) = self
-						.done
-						.wait_timeout(inner, deadline - now)
-						.unwrap_or_else(|poison| poison.into_inner());
-					inner = guard;
-				}
-			},
+	/// (`Thread.join` re-checks `is_alive` afterwards). Fails if a signal
+	/// handler raised.
+	fn join(&self, timeout: Option<f64>) -> Result<(), ()> {
+		let deadline = timeout.map(deadline_after);
+		loop {
+			let inner = self.lock();
+			if inner.done {
+				return Ok(());
+			}
+			let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+			if left.is_some_and(|left| left.is_zero()) {
+				return Ok(());
+			}
+			crate::sync::wait_interruptibly(&self.done, inner, left, |_| ())?;
 		}
 	}
+}
+
+fn deadline_after(seconds: f64) -> Instant {
+	Instant::now() + Duration::from_secs_f64(seconds.max(0.0))
 }
 
 static THREAD_HANDLE_TYPE: LazyLock<usize> = LazyLock::new(|| {
@@ -812,6 +804,9 @@ unsafe extern "C" fn handle_join_entry(argv: *mut *mut PyObject, argc: usize) ->
 				pon_err_set("join() timeout must be a number or None");
 				return ptr::null_mut();
 			};
+			let Some(seconds) = checked_timeout(seconds) else {
+				return ptr::null_mut();
+			};
 			timeout = Some(seconds);
 		}
 	}
@@ -819,7 +814,9 @@ unsafe extern "C" fn handle_join_entry(argv: *mut *mut PyObject, argc: usize) ->
 		pon_err_set("Cannot join current thread");
 		return ptr::null_mut();
 	}
-	state.join(timeout);
+	if state.join(timeout).is_err() {
+		return ptr::null_mut();
+	}
 	none
 }
 
@@ -958,6 +955,22 @@ fn object_seconds(value: *mut PyObject) -> Option<f64> {
 	unsafe { crate::types::int::to_bigint_including_bool(value) }.and_then(|value| value.to_f64())
 }
 
+/// Raises an exception for a timeout that no wait can have.
+pub(super) fn checked_timeout(seconds: f64) -> Option<f64> {
+	if seconds.is_nan() {
+		abi::exc::raise_kind_error_text(
+			ExceptionKind::ValueError,
+			"Invalid value NaN (not a number)",
+		);
+		return None;
+	}
+	if seconds > TIMEOUT_MAX {
+		abi::exc::raise_kind_error_text(ExceptionKind::OverflowError, "timeout value is too large");
+		return None;
+	}
+	Some(seconds)
+}
+
 // ---------------------------------------------------------------------------
 // Lock
 
@@ -984,16 +997,27 @@ impl LockState {
 			.unwrap_or_else(|poison| poison.into_inner())
 	}
 
-	fn acquire(&self) {
-		let mut locked = self.lock();
-		while *locked {
-			let _region = BlockingRegionGuard::enter();
-			locked = self
-				.available
-				.wait(locked)
-				.unwrap_or_else(|poison| poison.into_inner());
+	/// Waits for the lock, until `deadline` if there is one. Signal handlers run
+	/// while the lock is still free or another thread's, so they can use it too.
+	/// Fails if one raised.
+	fn acquire(&self, deadline: Option<Instant>) -> Result<bool, ()> {
+		loop {
+			let mut locked = self.lock();
+			if !*locked {
+				*locked = true;
+				return Ok(true);
+			}
+			let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+			if left.is_some_and(|left| left.is_zero()) {
+				return Ok(false);
+			}
+			crate::sync::wait_interruptibly(&self.available, locked, left, |locked| {
+				// A handler may keep this thread from taking the lock for long.
+				if !*locked {
+					self.available.notify_one();
+				}
+			})?;
 		}
-		*locked = true;
 	}
 
 	fn try_acquire(&self) -> bool {
@@ -1004,25 +1028,6 @@ impl LockState {
 			*locked = true;
 			true
 		}
-	}
-
-	fn acquire_timeout(&self, timeout: f64) -> bool {
-		let deadline = Instant::now() + Duration::from_secs_f64(timeout.max(0.0));
-		let mut locked = self.lock();
-		while *locked {
-			let now = Instant::now();
-			if now >= deadline {
-				return false;
-			}
-			let _region = BlockingRegionGuard::enter();
-			let (guard, _timed_out) = self
-				.available
-				.wait_timeout(locked, deadline - now)
-				.unwrap_or_else(|poison| poison.into_inner());
-			locked = guard;
-		}
-		*locked = true;
-		true
 	}
 
 	fn is_locked(&self) -> bool {
@@ -1151,6 +1156,7 @@ fn parse_acquire_mode(argv: *mut *mut PyObject, argc: usize) -> Result<AcquireMo
 				pon_err_set("acquire() timeout must be a number or None");
 				return Err(());
 			};
+			let seconds = checked_timeout(seconds).ok_or(())?;
 			if seconds >= 0.0 {
 				timeout = Some(seconds);
 			}
@@ -1179,12 +1185,14 @@ unsafe extern "C" fn lock_acquire_entry(argv: *mut *mut PyObject, argc: usize) -
 	};
 	let state = &unsafe { &*lock }.state;
 	let acquired = match mode {
-		AcquireMode::NonBlocking => state.try_acquire(),
-		AcquireMode::Blocking => {
-			state.acquire();
-			true
+		AcquireMode::NonBlocking => {
+			return unsafe { pon_const_bool(i32::from(state.try_acquire())) };
 		},
-		AcquireMode::Timed(seconds) => state.acquire_timeout(seconds),
+		AcquireMode::Blocking => state.acquire(None),
+		AcquireMode::Timed(seconds) => state.acquire(Some(deadline_after(seconds))),
+	};
+	let Ok(acquired) = acquired else {
+		return ptr::null_mut();
 	};
 	unsafe { pon_const_bool(i32::from(acquired)) }
 }
@@ -1195,10 +1203,7 @@ unsafe extern "C" fn lock_release_entry(argv: *mut *mut PyObject, argc: usize) -
 	};
 	match unsafe { &*lock }.state.release() {
 		Ok(()) => unsafe { pon_none() },
-		Err(message) => {
-			pon_err_set(message);
-			ptr::null_mut()
-		},
+		Err(message) => abi::exc::raise_kind_error_text(ExceptionKind::RuntimeError, message),
 	}
 }
 
@@ -1276,25 +1281,55 @@ impl RLockState {
 		Self { inner: Mutex::new(RLockInner { owner: 0, count: 0 }), available: Condvar::new() }
 	}
 
-	fn acquire(&self) {
+	/// Waits for the lock and adds one level of ownership. Fails if a signal
+	/// handler raised.
+	fn acquire(&self) -> Result<(), ()> {
 		let me = current_ident();
-		let mut inner = self
+		loop {
+			let mut inner = self.lock();
+			if inner.count == 0 || inner.owner == me {
+				inner.owner = me;
+				inner.count += 1;
+				return Ok(());
+			}
+			crate::sync::wait_interruptibly(&self.available, inner, None, |inner| {
+				if inner.count == 0 {
+					self.available.notify_one();
+				}
+			})?;
+		}
+	}
+
+	/// Gives up all levels of ownership and returns their number.
+	fn release_save(&self) -> Result<usize, &'static str> {
+		let mut inner = self.lock();
+		if inner.count == 0 || inner.owner != current_ident() {
+			return Err("cannot release un-acquired lock");
+		}
+		inner.owner = 0;
+		self.available.notify_one();
+		Ok(core::mem::take(&mut inner.count))
+	}
+
+	/// Takes back what `release_save` gave up. Signal handlers have to wait:
+	/// callers rely on having the lock afterwards.
+	fn acquire_restore(&self, count: usize) {
+		let mut inner = self.lock();
+		while inner.count != 0 {
+			let region = BlockingRegionGuard::enter();
+			drop(self.available.wait(inner));
+			drop(region);
+			inner = self.lock();
+		}
+		inner.owner = current_ident();
+		inner.count = count;
+	}
+
+	fn lock(&self) -> std::sync::MutexGuard<'_, RLockInner> {
+		self
 			.inner
 			.lock()
-			.unwrap_or_else(|poison| poison.into_inner());
-		if inner.owner == me {
-			inner.count += 1;
-			return;
-		}
-		while inner.count != 0 {
-			let _region = BlockingRegionGuard::enter();
-			inner = self
-				.available
-				.wait(inner)
-				.unwrap_or_else(|poison| poison.into_inner());
-		}
-		inner.owner = me;
-		inner.count = 1;
+			.unwrap_or_else(|poison| poison.into_inner())
 	}
 
 	fn release(&self) -> Result<(), &'static str> {
@@ -1369,8 +1404,9 @@ unsafe extern "C" fn rlock_getattro(object: *mut PyObject, name: *mut PyObject) 
 		"_at_fork_reinit" => rlock_at_fork_reinit_entry,
 		"_is_owned" => rlock_is_owned_entry,
 		"locked" => rlock_locked_entry,
-		// SAFETY: Raise helper with the interned attribute name (Condition's
-		// `_release_save`/`_acquire_restore` probes fall back on miss).
+		"_release_save" => rlock_release_save_entry,
+		"_acquire_restore" => rlock_acquire_restore_entry,
+		// SAFETY: Raise helper with the interned attribute name.
 		_ => return unsafe { pon_raise_attribute_error(object, intern(name)) },
 	};
 	bound_method(object, name, entry)
@@ -1383,7 +1419,9 @@ unsafe extern "C" fn rlock_acquire_entry(argv: *mut *mut PyObject, argc: usize) 
 	let Some(rlock) = rlock_receiver(argv, argc) else {
 		return ptr::null_mut();
 	};
-	unsafe { &*rlock }.state.acquire();
+	if unsafe { &*rlock }.state.acquire().is_err() {
+		return ptr::null_mut();
+	}
 	unsafe { pon_const_bool(1) }
 }
 
@@ -1393,11 +1431,46 @@ unsafe extern "C" fn rlock_release_entry(argv: *mut *mut PyObject, argc: usize) 
 	};
 	match unsafe { &*rlock }.state.release() {
 		Ok(()) => unsafe { pon_none() },
-		Err(message) => {
-			pon_err_set(message);
-			ptr::null_mut()
-		},
+		Err(message) => abi::exc::raise_kind_error_text(ExceptionKind::RuntimeError, message),
 	}
+}
+
+/// `RLock._release_save()`: releases the lock for `Condition.wait()` and
+/// returns what `_acquire_restore` needs.
+unsafe extern "C" fn rlock_release_save_entry(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	let Some(rlock) = rlock_receiver(argv, argc) else {
+		return ptr::null_mut();
+	};
+	match unsafe { &*rlock }.state.release_save() {
+		Ok(count) => unsafe { abi::pon_const_int(count as i64) },
+		Err(message) => abi::exc::raise_kind_error_text(ExceptionKind::RuntimeError, message),
+	}
+}
+
+unsafe extern "C" fn rlock_acquire_restore_entry(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	let Some(rlock) = rlock_receiver(argv, argc) else {
+		return ptr::null_mut();
+	};
+	let count = if argc == 2 {
+		// SAFETY: The call helper supplies `argv` with `argc` entries.
+		object_seconds(crate::tag::untag_arg(unsafe { *argv.add(1) })).filter(|&count| count >= 1.0)
+	} else {
+		None
+	};
+	let Some(count) = count else {
+		return abi::exc::raise_kind_error_text(
+			ExceptionKind::TypeError,
+			"_acquire_restore() takes the result of _release_save()",
+		);
+	};
+	unsafe { &*rlock }.state.acquire_restore(count as usize);
+	unsafe { pon_none() }
 }
 
 /// `RLock.__exit__(exc_type, exc_value, traceback)`: releases and returns

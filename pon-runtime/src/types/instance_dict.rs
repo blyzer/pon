@@ -490,7 +490,7 @@ unsafe extern "C" fn view_getattro(object: *mut PyObject, name: *mut PyObject) -
 	}
 }
 
-fn bound_method(receiver: *mut PyObject, name: &str, entry: BuiltinFn) -> *mut PyObject {
+pub(crate) fn bound_method(receiver: *mut PyObject, name: &str, entry: BuiltinFn) -> *mut PyObject {
 	// SAFETY: `entry` is a live builtin entry point with the runtime calling
 	// convention.
 	let function = unsafe {
