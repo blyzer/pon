@@ -1167,7 +1167,7 @@ fn range_len(start: i64, stop: i64, step: i64) -> Result<usize, String> {
 		0
 	} else {
 		let diff = i128::from(start) - i128::from(stop) - 1;
-		diff / i128::from(-step) + 1
+		diff / -i128::from(step) + 1
 	};
 	usize::try_from(len).map_err(|_| "range is too large".to_owned())
 }
@@ -1222,7 +1222,7 @@ pub(crate) fn normalize_slice(slice: &PySlice, len: usize) -> Result<SliceIndice
 	} else if stop >= start {
 		0
 	} else {
-		((start - stop - 1) / (-step) + 1) as usize
+		(start - stop - 1) as usize / step.unsigned_abs() + 1
 	};
 
 	Ok(SliceIndices { start, stop, step, len: slice_len })

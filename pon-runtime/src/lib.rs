@@ -19,6 +19,8 @@ pub mod intern;
 pub mod mro;
 pub mod native;
 pub mod object;
+#[cfg(test)]
+mod properties;
 pub mod pyhash;
 pub mod rooted;
 pub(crate) mod stack_guard;

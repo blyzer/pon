@@ -3251,6 +3251,29 @@ gc.collect()
 
 /// A signal handler could make a socket call go on with a descriptor that is
 /// another file's by then, or did not run before the call ended.
+#[test]
+fn ranges_and_slices_have_no_limits() {
+	assert_script_passes(
+		"pon-extreme-ranges",
+		r#"
+import sys
+low, high = -sys.maxsize - 1, sys.maxsize
+for sequence in 'abc', b'abc', bytearray(b'abc'), [1, 2, 3], (1, 2, 3):
+    assert sequence[::low] == sequence[2:], sequence
+assert list(range(5, 0, low)) == [5] and len(range(5, 0, low)) == 1
+assert list(range(high, low, low)) == [high, -1]
+assert list(range(high - 2, high)) == [high - 2, high - 1]
+assert list(range(low, high, high)) == [low, -1, high - 1]
+assert len(range(high)) == high and range(high)[-1] == high - 1
+everything = range(low, high)
+assert everything[-1] == high - 1 and high - 1 in everything and everything
+try: len(everything)
+except OverflowError: pass
+else: raise AssertionError('no OverflowError')
+"#,
+	);
+}
+
 #[cfg(unix)]
 #[test]
 fn interrupted_calls_behave_as_in_cpython() {
