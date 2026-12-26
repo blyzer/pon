@@ -9,7 +9,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use pon_ir::lower_source;
 use pon_jit::JitEngine;
 use pon_runtime::{
 	PyObject,
@@ -23,6 +22,11 @@ use pon_runtime::{
 	},
 	intern, pon_const_str, pon_none, pon_runtime_init, pon_sys_set_argv,
 };
+
+fn lower_source(source: &str) -> std::result::Result<pon_ir::Module, pon_ir::LowerError> {
+	let _compiling = pon_runtime::sync::compiling();
+	pon_ir::lower_source(source)
+}
 
 unsafe extern "C" {
 	fn close(fd: std::ffi::c_int) -> std::ffi::c_int;

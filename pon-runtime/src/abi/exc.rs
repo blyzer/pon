@@ -928,7 +928,7 @@ fn system_exit_status(code: *mut PyObject) -> i32 {
 	let text = unsafe { crate::types::type_::unicode_text(raw) }
 		.map(str::to_owned)
 		.unwrap_or_else(|| crate::native::builtins_mod::repr_text(raw));
-	eprintln!("{text}");
+	crate::sys::report(&text);
 	1
 }
 

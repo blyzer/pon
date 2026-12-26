@@ -20,6 +20,7 @@ pub mod mro;
 pub mod native;
 pub mod object;
 pub mod pyhash;
+pub mod rooted;
 pub(crate) mod stack_guard;
 pub mod stackmap;
 pub mod sync;

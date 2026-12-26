@@ -438,6 +438,42 @@ enum RichNumericValue {
 	Complex(f64, f64),
 }
 
+/// Whether two numbers, exact strings or exact `bytes` are equal. `None` for
+/// any other pair, which only [`rich_compare`] can decide. Runs no Python code.
+pub(crate) unsafe fn plain_values_equal(a: *mut PyObject, b: *mut PyObject) -> Option<bool> {
+	if crate::tag::is_heap(a) && !a.is_null() {
+		// Checked first, because looking for numbers takes a while.
+		let left_type = unsafe { (*a).ob_type };
+		if left_type == abi::seq::list_type().cast_const()
+			|| left_type == abi::seq::tuple_type().cast_const()
+		{
+			return None;
+		}
+		let bytes_type = crate::types::bytes_::bytes_type().cast_const();
+		if left_type == bytes_type {
+			if !crate::tag::is_heap(b) || b.is_null() || unsafe { (*b).ob_type } != bytes_type {
+				return None;
+			}
+			return Some(unsafe {
+				(*a.cast::<crate::types::bytes_::PyBytes>()).as_slice()
+					== (*b.cast::<crate::types::bytes_::PyBytes>()).as_slice()
+			});
+		}
+	}
+	if let Some(result) = unsafe { rich_compare_numeric(RICH_EQ, a, b) } {
+		return Some(result == const_bool_object(true));
+	}
+	if !crate::tag::is_heap(a) || !crate::tag::is_heap(b) || a.is_null() || b.is_null() {
+		return None;
+	}
+	let unicode_type = abi::runtime_unicode_type();
+	(!unicode_type.is_null()
+		&& unsafe { is_exact_type(a, unicode_type) && is_exact_type(b, unicode_type) })
+	.then(|| unsafe {
+		unicode_bytes(&*a.cast::<PyUnicode>()) == unicode_bytes(&*b.cast::<PyUnicode>())
+	})
+}
+
 unsafe fn rich_compare_numeric(
 	op: u8,
 	a: *mut PyObject,

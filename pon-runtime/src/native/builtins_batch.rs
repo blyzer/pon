@@ -14,6 +14,7 @@ use crate::{
 	abi, abstract_op,
 	intern::{intern, resolve},
 	object::{PyObject, PyType, is_exact_type},
+	rooted::Rooted,
 	thread_state::{pon_err_clear, pon_err_occurred},
 	types::{
 		bool_, dict, float, int, lazy_iter, type_,
@@ -533,7 +534,7 @@ pub unsafe extern "C" fn builtin_sorted(argv: *mut *mut PyObject, argc: usize) -
 		Err(message) => return raise_unless_pending(&message),
 	};
 	match stable_sort(&mut items, key, reverse) {
-		Ok(()) => build_list(items),
+		Ok(()) => build_list(items.into_vec()),
 		Err(()) => ptr::null_mut(),
 	}
 }
@@ -666,7 +667,7 @@ unsafe fn min_max(argv: *mut *mut PyObject, argc: usize, max_mode: bool) -> *mut
 			Err(message) => return raise_unless_pending(&message),
 		}
 	} else {
-		positional.to_vec()
+		positional.to_vec().into()
 	};
 	if items.is_empty() {
 		return if options.has_default {
@@ -682,11 +683,10 @@ unsafe fn min_max(argv: *mut *mut PyObject, argc: usize, max_mode: bool) -> *mut
 }
 
 fn select_min_max(
-	items: Vec<*mut PyObject>,
+	items: Rooted<*mut PyObject>,
 	key: *mut PyObject,
 	max_mode: bool,
 ) -> Result<*mut PyObject, ()> {
-	let items_guard = abi::scoped_roots(&items as *const _);
 	let mut iter = items.iter().copied();
 	let mut best = iter.next().expect("non-empty min/max items");
 	let best_key = key_value(best, key)?;
@@ -707,7 +707,6 @@ fn select_min_max(
 		key_slots[1] = ptr::null_mut();
 	}
 	drop(key_slots_guard);
-	drop(items_guard);
 	Ok(best)
 }
 
@@ -1062,7 +1061,7 @@ pub(super) unsafe fn try_get_attr(object: *mut PyObject, name: &str) -> Option<*
 	}
 }
 
-pub(super) fn collect_iterable(object: *mut PyObject) -> Result<Vec<*mut PyObject>, String> {
+pub(super) fn collect_iterable(object: *mut PyObject) -> Result<Rooted<*mut PyObject>, String> {
 	if let Some(entries) = super::collections::deque_entries(object) {
 		return Ok(entries);
 	}
@@ -1070,8 +1069,7 @@ pub(super) fn collect_iterable(object: *mut PyObject) -> Result<Vec<*mut PyObjec
 	if iter.is_null() {
 		return Err(format!("'{}' object is not iterable", type_name(object)));
 	}
-	let mut items = Vec::new();
-	let guard = abi::scoped_roots(&items as *const _);
+	let mut items = Rooted::new();
 	let _stop_guard = abi::exc::suppress_stop_iteration_traceback();
 	loop {
 		let value = unsafe { abi::pon_iter_next(iter, ptr::null_mut()) };
@@ -1086,7 +1084,6 @@ pub(super) fn collect_iterable(object: *mut PyObject) -> Result<Vec<*mut PyObjec
 		}
 		items.push(value);
 	}
-	drop(guard);
 	Ok(items)
 }
 

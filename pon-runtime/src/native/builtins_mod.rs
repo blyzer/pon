@@ -9,7 +9,6 @@
 use core::ffi::c_int;
 use std::{
 	cmp::Ordering,
-	io::{self, Write},
 	ptr,
 	sync::{LazyLock, OnceLock},
 };
@@ -24,6 +23,7 @@ use crate::{
 	object::{
 		PyFunction, PyMappingMethods, PyObject, PyObjectHeader, PySequenceMethods, PyType, UnaryFunc,
 	},
+	rooted::Rooted,
 	thread_state::{pon_err_clear, pon_err_occurred, pon_err_set},
 	types::{bool_, exc::PyBaseException, property},
 };
@@ -1146,11 +1146,7 @@ pub unsafe extern "C" fn builtin_print(argv: *mut *mut PyObject, argc: usize) ->
 			i += 1;
 		}
 	}
-	let mut stdout = io::stdout().lock();
-	if stdout.write_all(&bytes).is_err() {
-		return fail("failed to write stdout");
-	}
-	if stdout.flush().is_err() {
+	if crate::sys::write_stdio(crate::sys::Stdio::Out, &bytes).is_err() {
 		return fail("failed to write stdout");
 	}
 	unsafe { abi::pon_none() }
@@ -1529,7 +1525,7 @@ pub unsafe extern "C" fn builtin_sorted(argv: *mut *mut PyObject, argc: usize) -
 		Err(message) => return fail(message),
 	};
 	match super::builtins_batch::stable_sort(&mut items, key_func, reverse) {
-		Ok(()) => alloc_sequence(SequenceKind::List, items),
+		Ok(()) => alloc_sequence(SequenceKind::List, items.into_vec()),
 		Err(()) => ptr::null_mut(),
 	}
 }
@@ -1879,7 +1875,7 @@ pub unsafe extern "C" fn builtin_dict(argv: *mut *mut PyObject, argc: usize) -> 
 	if args.len() > 1 {
 		return fail(format!("dict expected at most 1 argument, got {}", args.len()));
 	}
-	let mut pairs = Vec::new();
+	let mut pairs = Rooted::new();
 	if let Some(&source) = args.first() {
 		if unsafe { collect_dict_update_pairs(source, &mut pairs) }.is_err() {
 			return ptr::null_mut();
@@ -1994,7 +1990,6 @@ pub(crate) unsafe fn collect_mapping_pairs(
 					return Err(());
 				},
 			};
-			let keys_guard = abi::scoped_roots(&keys as *const _);
 			pairs.reserve(keys.len() * 2);
 			for key in keys.iter().copied() {
 				// SAFETY: Subscript dispatch follows the NULL-sentinel error contract.
@@ -2005,7 +2000,6 @@ pub(crate) unsafe fn collect_mapping_pairs(
 				pairs.push(key);
 				pairs.push(value);
 			}
-			drop(keys_guard);
 			Ok(true)
 		},
 		Ok(None) => Ok(false),
@@ -2106,7 +2100,7 @@ unsafe fn set_flavor_constructor(
 		return fail(format!("{name}() expected at most 1 argument, got {}", args.len()));
 	}
 	let mut items = if args.is_empty() {
-		Vec::new()
+		Rooted::new()
 	} else {
 		match collect_iterable(args[0]) {
 			Ok(items) => items,
@@ -2841,7 +2835,8 @@ unsafe fn os_error_str(args: *mut PyObject) -> Option<Result<String, ()>> {
 	let items = unsafe { exact_tuple_entries(args) }?;
 	(2..=5)
 		.contains(&items.len())
-		.then(|| errno_error_text(items))
+		// A copy: `__str__` can replace `args`.
+		.then(|| errno_error_text(&Rooted::from(items.to_vec())))
 }
 
 fn errno_error_text(items: &[*mut PyObject]) -> Result<String, ()> {
@@ -3250,7 +3245,7 @@ unsafe fn truth(object: *mut PyObject) -> Result<bool, String> {
 	}
 }
 
-fn collect_iterable(object: *mut PyObject) -> Result<Vec<*mut PyObject>, String> {
+fn collect_iterable(object: *mut PyObject) -> Result<Rooted<*mut PyObject>, String> {
 	// `list(d)` must work while other threads change `d`.
 	if let Some(entries) = super::collections::deque_entries(object) {
 		return Ok(entries);
@@ -3259,8 +3254,7 @@ fn collect_iterable(object: *mut PyObject) -> Result<Vec<*mut PyObject>, String>
 	if iter.is_null() {
 		return Err("object is not iterable".to_owned());
 	}
-	let mut items = Vec::new();
-	let guard = abi::scoped_roots(&items as *const _);
+	let mut items = Rooted::new();
 	let _stop_guard = abi::exc::suppress_stop_iteration_traceback();
 	loop {
 		let value = unsafe { pon_iter_next(iter, ptr::null_mut()) };
@@ -3279,7 +3273,6 @@ fn collect_iterable(object: *mut PyObject) -> Result<Vec<*mut PyObject>, String>
 		}
 		items.push(value);
 	}
-	drop(guard);
 	Ok(items)
 }
 
@@ -3359,7 +3352,7 @@ unsafe fn min_max(argv: *mut *mut PyObject, argc: usize, max_mode: bool) -> *mut
 			Err(message) => return fail(message),
 		}
 	} else {
-		args.to_vec()
+		args.to_vec().into()
 	};
 	let Some(mut best) = items.first().copied() else {
 		return fail("min/max arg is an empty sequence");
@@ -3427,14 +3420,14 @@ unsafe fn sequence_constructor(
 		return fail(format!("{name}() expected at most 1 argument, got {}", args.len()));
 	}
 	let items = if args.is_empty() {
-		Vec::new()
+		Rooted::new()
 	} else {
 		match collect_iterable(args[0]) {
 			Ok(items) => items,
 			Err(message) => return fail(message),
 		}
 	};
-	alloc_sequence(kind, items)
+	alloc_sequence(kind, items.into_vec())
 }
 
 fn is_builtin_class_name(name: &str) -> bool {

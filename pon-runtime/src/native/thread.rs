@@ -15,8 +15,8 @@ use std::{
 	ffi::{CStr, CString},
 	ptr,
 	sync::{
-		Arc, Condvar, LazyLock, Mutex,
-		atomic::{AtomicI64, Ordering},
+		Arc, LazyLock, Mutex,
+		atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
 	},
 	time::{Duration, Instant},
 };
@@ -35,7 +35,8 @@ use crate::{
 	intern::intern,
 	native::builtins_mod::VARIADIC_ARITY,
 	object::{PyObject, PyObjectHeader, PySequenceMethods, PyType},
-	sync::BlockingRegionGuard,
+	rooted::Rooted,
+	sync::{Reservation, WaitQueue},
 	thread_state::pon_err_set,
 	types::{exc::ExceptionKind, method, type_},
 };
@@ -51,7 +52,8 @@ static ACTIVE_THREAD_COUNT: AtomicI64 = AtomicI64::new(1);
 pub(super) fn make_module() -> Result<*mut PyObject, String> {
 	// Pin the main-thread ident while make_module still runs on it (the
 	// `_thread` seed is in `EAGER_MODULES`, installed during runtime init).
-	let _ = *MAIN_THREAD_IDENT;
+	let _ =
+		MAIN_THREAD_IDENT.compare_exchange(0, current_ident(), Ordering::AcqRel, Ordering::Acquire);
 	let error_type = {
 		let value = unsafe { pon_load_global(intern("RuntimeError"), ptr::null_mut()) };
 		if value.is_null() {
@@ -218,7 +220,7 @@ unsafe extern "C" fn except_hook_args_new(
 		Err(message) => return thread_type_error(&message),
 	};
 	let values = match positional.as_slice() {
-		[] => Vec::new(),
+		[] => Rooted::new(),
 		[iterable] => match crate::abi::seq::sequence_to_vec(*iterable) {
 			Ok(values) => values,
 			Err(message) => return thread_type_error(&message),
@@ -301,8 +303,6 @@ unsafe extern "C" fn except_hook_args_repr(object: *mut PyObject) -> *mut PyObje
 }
 
 unsafe extern "C" fn native_excepthook(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
-	use std::io::Write;
-
 	if argc != 1 || argv.is_null() {
 		return thread_type_error(&format!(
 			"_thread._excepthook() takes exactly one argument ({argc} given)"
@@ -329,15 +329,9 @@ unsafe extern "C" fn native_excepthook(argv: *mut *mut PyObject, argc: usize) ->
 	let value = args.fields[1];
 	let type_name = exception_type_name(args.fields[0], value);
 	let message = super::builtins_mod::str_text(value);
-	let mut stderr = std::io::stderr().lock();
-	let outcome = writeln!(stderr, "Exception in thread {name}:").and_then(|()| {
-		if message.is_empty() {
-			writeln!(stderr, "{type_name}")
-		} else {
-			writeln!(stderr, "{type_name}: {message}")
-		}
-	});
-	if let Err(error) = outcome.and_then(|()| stderr.flush()) {
+	let separator = if message.is_empty() { "" } else { ": " };
+	let text = format!("Exception in thread {name}:\n{type_name}{separator}{message}\n");
+	if let Err(error) = crate::sys::write_stdio(crate::sys::Stdio::Err, text.as_bytes()) {
 		pon_err_set(format!("_thread._excepthook() failed to write stderr: {error}"));
 		return ptr::null_mut();
 	}
@@ -386,13 +380,13 @@ fn current_ident() -> i64 {
 
 /// The ident of the thread that installed the native modules, pinned by
 /// `make_module` before any Python code runs.
-static MAIN_THREAD_IDENT: LazyLock<i64> = LazyLock::new(current_ident);
+static MAIN_THREAD_IDENT: AtomicI64 = AtomicI64::new(0);
 
 unsafe extern "C" fn native_get_main_thread_ident(
 	_argv: *mut *mut PyObject,
 	_argc: usize,
 ) -> *mut PyObject {
-	unsafe { pon_const_int(*MAIN_THREAD_IDENT) }
+	unsafe { pon_const_int(MAIN_THREAD_IDENT.load(Ordering::Acquire)) }
 }
 
 unsafe extern "C" fn native_is_main_interpreter(
@@ -584,7 +578,8 @@ unsafe extern "C" fn native_start_new_thread(
 			return ptr::null_mut();
 		},
 	};
-	let call = Box::new(ThreadCall { callable, args });
+	let pending = PendingCall::new(callable, &args);
+	let call = Box::new(ThreadCall { callable, args: args.into_vec(), pending });
 	let call_arg = Box::into_raw(call).cast::<PyObject>();
 	ACTIVE_THREAD_COUNT.fetch_add(1, Ordering::Relaxed);
 	let status = unsafe { pon_thread_start_new(start_new_trampoline as *const u8, call_arg) };
@@ -599,6 +594,39 @@ unsafe extern "C" fn native_start_new_thread(
 struct ThreadCall {
 	callable: *mut PyObject,
 	args:     Vec<*mut PyObject>,
+	pending:  PendingCall,
+}
+
+/// Values handed to a thread that is starting, by key. Neither thread's stack
+/// need hold them until the new thread makes its first call.
+static PENDING_CALLS: Mutex<Vec<(usize, Vec<usize>)>> = Mutex::new(Vec::new());
+
+/// Keeps the values of one [`PENDING_CALLS`] entry alive until dropped.
+struct PendingCall {
+	key: usize,
+}
+
+impl PendingCall {
+	fn new(callable: *mut PyObject, args: &[*mut PyObject]) -> Self {
+		static NEXT_KEY: AtomicUsize = AtomicUsize::new(0);
+		let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
+		let mut values = vec![callable as usize];
+		values.extend(args.iter().map(|&arg| arg as usize));
+		PENDING_CALLS
+			.lock()
+			.unwrap_or_else(|poison| poison.into_inner())
+			.push((key, values));
+		Self { key }
+	}
+}
+
+impl Drop for PendingCall {
+	fn drop(&mut self) {
+		PENDING_CALLS
+			.lock()
+			.unwrap_or_else(|poison| poison.into_inner())
+			.retain(|(key, _)| *key != self.key);
+	}
 }
 
 unsafe extern "C" fn start_new_trampoline(call: *mut PyObject) -> *mut PyObject {
@@ -606,14 +634,17 @@ unsafe extern "C" fn start_new_trampoline(call: *mut PyObject) -> *mut PyObject 
 		pon_err_set("_thread.start_new_thread call record is null");
 		return ptr::null_mut();
 	}
-	let mut call = unsafe { Box::from_raw(call.cast::<ThreadCall>()) };
-	let argc = call.args.len();
+	let ThreadCall { callable, args, pending } =
+		*unsafe { Box::from_raw(call.cast::<ThreadCall>()) };
+	let mut args = Rooted::from(args);
+	let argc = args.len();
 	let argv = if argc == 0 {
 		ptr::null_mut()
 	} else {
-		call.args.as_mut_ptr()
+		args.as_mut_ptr()
 	};
-	let result = unsafe { pon_call(call.callable, argv, argc) };
+	let result = unsafe { pon_call(callable, argv, argc) };
+	drop(pending);
 	ACTIVE_THREAD_COUNT.fetch_sub(1, Ordering::Relaxed);
 	result
 }
@@ -629,44 +660,80 @@ struct PyThreadHandle {
 }
 
 struct HandleState {
-	inner: Mutex<HandleInner>,
-	done:  Condvar,
+	ident:    AtomicI64,
+	done:     AtomicBool,
+	/// Guards changes of `done`, for the waiting threads.
+	lock:     Mutex<()>,
+	finished: WaitQueue,
 }
 
-struct HandleInner {
-	ident: i64,
-	done:  bool,
-}
-
+/// Handles of the running threads.
+static RUNNING_HANDLES: Mutex<Vec<Arc<HandleState>>> = Mutex::new(Vec::new());
 static NON_DAEMON_HANDLES: Mutex<Vec<Arc<HandleState>>> = Mutex::new(Vec::new());
+
+fn lock_handles(
+	handles: &'static Mutex<Vec<Arc<HandleState>>>,
+) -> std::sync::MutexGuard<'static, Vec<Arc<HandleState>>> {
+	handles.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Counts the threads that a forked child does not have as finished, and the
+/// one it has as its main thread.
+///
+/// They may hold the lock of their handle, so this must not take it.
+pub(crate) fn after_fork_in_child() {
+	let me = current_ident();
+	lock_handles(&RUNNING_HANDLES).retain(|handle| {
+		let running = handle.ident() == me;
+		if !running {
+			handle.done.store(true, Ordering::Release);
+		}
+		running
+	});
+	lock_handles(&NON_DAEMON_HANDLES).clear();
+	ACTIVE_THREAD_COUNT.store(1, Ordering::Relaxed);
+	MAIN_THREAD_IDENT.store(me, Ordering::Release);
+	super::signal::after_fork_in_child();
+}
 
 impl HandleState {
 	fn new(ident: i64) -> Self {
-		Self { inner: Mutex::new(HandleInner { ident, done: false }), done: Condvar::new() }
+		Self {
+			ident:    AtomicI64::new(ident),
+			done:     AtomicBool::new(false),
+			lock:     Mutex::new(()),
+			finished: WaitQueue::new(),
+		}
 	}
 
-	fn lock(&self) -> std::sync::MutexGuard<'_, HandleInner> {
+	fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
 		self
-			.inner
+			.lock
 			.lock()
 			.unwrap_or_else(|poison| poison.into_inner())
 	}
 
 	fn ident(&self) -> i64 {
-		self.lock().ident
+		self.ident.load(Ordering::Acquire)
 	}
 
 	fn set_ident(&self, ident: i64) {
-		self.lock().ident = ident;
+		self.ident.store(ident, Ordering::Release);
 	}
 
 	fn is_done(&self) -> bool {
-		self.lock().done
+		self.done.load(Ordering::Acquire)
 	}
 
 	fn set_done(&self) {
-		self.lock().done = true;
-		self.done.notify_all();
+		if self.is_done() {
+			return;
+		}
+		{
+			let _guard = self.lock();
+			self.done.store(true, Ordering::Release);
+		}
+		self.finished.notify_all();
 	}
 
 	/// Blocks until done; a timeout returns without error like CPython
@@ -675,15 +742,18 @@ impl HandleState {
 	fn join(&self, timeout: Option<f64>) -> Result<(), ()> {
 		let deadline = timeout.map(deadline_after);
 		loop {
-			let inner = self.lock();
-			if inner.done {
+			if self.is_done() {
+				return Ok(());
+			}
+			let guard = self.lock();
+			if self.is_done() {
 				return Ok(());
 			}
 			let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
 			if left.is_some_and(|left| left.is_zero()) {
 				return Ok(());
 			}
-			crate::sync::wait_interruptibly(&self.done, inner, left, |_| ())?;
+			crate::sync::wait_interruptibly(&self.finished, &self.lock, guard, left, None, |()| ())?;
 		}
 	}
 }
@@ -863,6 +933,7 @@ unsafe extern "C" fn native_make_thread_handle(
 struct JoinableCall {
 	callable: *mut PyObject,
 	state:    Arc<HandleState>,
+	_pending: PendingCall,
 }
 
 unsafe extern "C" fn joinable_trampoline(call: *mut PyObject) -> *mut PyObject {
@@ -875,6 +946,7 @@ unsafe extern "C" fn joinable_trampoline(call: *mut PyObject) -> *mut PyObject {
 	let result = unsafe { pon_call(call.callable, ptr::null_mut(), 0) };
 	// Done is flagged even when the body raised: `Thread._bootstrap` already
 	// reported the exception and joiners must not hang.
+	lock_handles(&RUNNING_HANDLES).retain(|handle| !Arc::ptr_eq(handle, &call.state));
 	call.state.set_done();
 	ACTIVE_THREAD_COUNT.fetch_sub(1, Ordering::Relaxed);
 	result
@@ -929,11 +1001,17 @@ unsafe extern "C" fn native_start_joinable_thread(
 	// The trampoline and joiners must share the one Arc stored in the
 	// handle object.
 	let state = unsafe { &(*handle_object.cast::<PyThreadHandle>()).state }.clone();
-	let call = Box::new(JoinableCall { callable, state: Arc::clone(&state) });
+	let call = Box::new(JoinableCall {
+		callable,
+		state: Arc::clone(&state),
+		_pending: PendingCall::new(callable, &[]),
+	});
 	let call_arg = Box::into_raw(call).cast::<PyObject>();
 	ACTIVE_THREAD_COUNT.fetch_add(1, Ordering::Relaxed);
+	lock_handles(&RUNNING_HANDLES).push(Arc::clone(&state));
 	let status = unsafe { pon_thread_start_new(joinable_trampoline as *const u8, call_arg) };
 	if status != 0 {
+		lock_handles(&RUNNING_HANDLES).retain(|handle| !Arc::ptr_eq(handle, &state));
 		ACTIVE_THREAD_COUNT.fetch_sub(1, Ordering::Relaxed);
 		unsafe { drop(Box::from_raw(call_arg.cast::<JoinableCall>())) };
 		return ptr::null_mut();
@@ -981,18 +1059,34 @@ struct PyLock {
 }
 
 struct LockState {
-	locked:    Mutex<bool>,
-	available: Condvar,
+	inner:     Mutex<LockInner>,
+	available: WaitQueue,
+}
+
+#[derive(Default)]
+struct LockInner {
+	locked:   bool,
+	reserved: Reservation,
+}
+
+impl LockInner {
+	fn try_acquire(&mut self) -> bool {
+		if self.locked || self.reserved.excludes_this_thread() {
+			return false;
+		}
+		self.locked = true;
+		true
+	}
 }
 
 impl LockState {
 	fn new() -> Self {
-		Self { locked: Mutex::new(false), available: Condvar::new() }
+		Self { inner: Mutex::default(), available: WaitQueue::new() }
 	}
 
-	fn lock(&self) -> std::sync::MutexGuard<'_, bool> {
+	fn lock(&self) -> std::sync::MutexGuard<'_, LockInner> {
 		self
-			.locked
+			.inner
 			.lock()
 			.unwrap_or_else(|poison| poison.into_inner())
 	}
@@ -1001,56 +1095,49 @@ impl LockState {
 	/// while the lock is still free or another thread's, so they can use it too.
 	/// Fails if one raised.
 	fn acquire(&self, deadline: Option<Instant>) -> Result<bool, ()> {
+		let mut since = None;
+		let mut chosen = false;
 		loop {
-			let mut locked = self.lock();
-			if !*locked {
-				*locked = true;
+			let mut inner = self.lock();
+			if chosen {
+				inner.reserved.end();
+			}
+			if inner.try_acquire() {
 				return Ok(true);
 			}
 			let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
 			if left.is_some_and(|left| left.is_zero()) {
 				return Ok(false);
 			}
-			crate::sync::wait_interruptibly(&self.available, locked, left, |locked| {
+			let (queue, mutex) = (&self.available, &self.inner);
+			let earlier = since;
+			since.get_or_insert_with(Instant::now);
+			chosen = crate::sync::wait_interruptibly(queue, mutex, inner, left, earlier, |inner| {
 				// A handler may keep this thread from taking the lock for long.
-				if !*locked {
-					self.available.notify_one();
+				if !inner.locked {
+					inner.reserved.offer(queue);
 				}
 			})?;
 		}
 	}
 
 	fn try_acquire(&self) -> bool {
-		let mut locked = self.lock();
-		if *locked {
-			false
-		} else {
-			*locked = true;
-			true
-		}
+		self.lock().try_acquire()
 	}
 
 	fn is_locked(&self) -> bool {
-		*self.lock()
+		let inner = self.lock();
+		inner.locked || inner.reserved.is_active()
 	}
 
 	fn release(&self) -> Result<(), &'static str> {
-		let mut locked = self.lock();
-		if !*locked {
+		let mut inner = self.lock();
+		if !inner.locked {
 			return Err("release unlocked lock");
 		}
-		*locked = false;
-		self.available.notify_one();
+		inner.locked = false;
+		inner.reserved.offer(&self.available);
 		Ok(())
-	}
-
-	/// CPython `lock._at_fork_reinit()`: reset to a fresh unlocked lock in
-	/// the child after `fork` (post-fork the parent's holder is gone, so
-	/// waiters must not inherit a locked state).
-	fn at_fork_reinit(&self) {
-		let mut locked = self.lock();
-		*locked = false;
-		self.available.notify_all();
 	}
 }
 
@@ -1238,7 +1325,9 @@ unsafe extern "C" fn lock_at_fork_reinit_entry(
 		pon_err_set(format!("_at_fork_reinit() takes no arguments ({} given)", argc - 1));
 		return ptr::null_mut();
 	}
-	unsafe { (*lock).state.at_fork_reinit() };
+	// A thread that the child does not have may hold the old state's mutex. The
+	// old state is leaked in case threads of this process still wait on it.
+	Box::leak(std::mem::replace(unsafe { &mut (*lock).state }, Box::new(LockState::new())));
 	unsafe { pon_none() }
 }
 
@@ -1266,35 +1355,56 @@ struct PyRLock {
 
 struct RLockState {
 	inner:     Mutex<RLockInner>,
-	available: Condvar,
+	available: WaitQueue,
 }
 
 /// `owner` is a `current_ident()` value (never 0 for a live thread); 0 marks
 /// the unowned state.
+#[derive(Default)]
 struct RLockInner {
-	owner: i64,
-	count: usize,
+	owner:    i64,
+	count:    usize,
+	reserved: Reservation,
+}
+
+impl RLockInner {
+	/// Whether the thread `me` may take the lock, or already has it.
+	fn is_available_to(&self, me: i64) -> bool {
+		if self.count == 0 {
+			!self.reserved.excludes_this_thread()
+		} else {
+			self.owner == me
+		}
+	}
 }
 
 impl RLockState {
 	fn new() -> Self {
-		Self { inner: Mutex::new(RLockInner { owner: 0, count: 0 }), available: Condvar::new() }
+		Self { inner: Mutex::default(), available: WaitQueue::new() }
 	}
 
 	/// Waits for the lock and adds one level of ownership. Fails if a signal
 	/// handler raised.
 	fn acquire(&self) -> Result<(), ()> {
 		let me = current_ident();
+		let mut since = None;
+		let mut chosen = false;
 		loop {
 			let mut inner = self.lock();
-			if inner.count == 0 || inner.owner == me {
+			if chosen {
+				inner.reserved.end();
+			}
+			if inner.is_available_to(me) {
 				inner.owner = me;
 				inner.count += 1;
 				return Ok(());
 			}
-			crate::sync::wait_interruptibly(&self.available, inner, None, |inner| {
+			let (queue, mutex) = (&self.available, &self.inner);
+			let earlier = since;
+			since.get_or_insert_with(Instant::now);
+			chosen = crate::sync::wait_interruptibly(queue, mutex, inner, None, earlier, |inner| {
 				if inner.count == 0 {
-					self.available.notify_one();
+					inner.reserved.offer(queue);
 				}
 			})?;
 		}
@@ -1307,21 +1417,26 @@ impl RLockState {
 			return Err("cannot release un-acquired lock");
 		}
 		inner.owner = 0;
-		self.available.notify_one();
+		inner.reserved.offer(&self.available);
 		Ok(core::mem::take(&mut inner.count))
 	}
 
 	/// Takes back what `release_save` gave up. Signal handlers have to wait:
 	/// callers rely on having the lock afterwards.
 	fn acquire_restore(&self, count: usize) {
+		let me = current_ident();
+		let mut since = None;
 		let mut inner = self.lock();
-		while inner.count != 0 {
-			let region = BlockingRegionGuard::enter();
-			drop(self.available.wait(inner));
-			drop(region);
+		while !inner.is_available_to(me) {
+			let earlier = since;
+			since.get_or_insert_with(Instant::now);
+			let chosen = self.available.wait(inner, None, earlier, None);
 			inner = self.lock();
+			if chosen {
+				inner.reserved.end();
+			}
 		}
-		inner.owner = current_ident();
+		inner.owner = me;
 		inner.count = count;
 	}
 
@@ -1344,7 +1459,7 @@ impl RLockState {
 		inner.count -= 1;
 		if inner.count == 0 {
 			inner.owner = 0;
-			self.available.notify_one();
+			inner.reserved.offer(&self.available);
 		}
 		Ok(())
 	}
@@ -1363,7 +1478,7 @@ impl RLockState {
 			.inner
 			.lock()
 			.unwrap_or_else(|poison| poison.into_inner());
-		inner.count != 0
+		inner.count != 0 || inner.reserved.is_active()
 	}
 }
 
@@ -1495,7 +1610,8 @@ unsafe extern "C" fn rlock_at_fork_reinit_entry(
 	if argc != 1 {
 		return crate::abi::return_null_with_type_error("_at_fork_reinit() takes no arguments");
 	}
-	unsafe { (*rlock).state = Box::new(RLockState::new()) };
+	// As for `Lock`.
+	Box::leak(std::mem::replace(unsafe { &mut (*rlock).state }, Box::new(RLockState::new())));
 	unsafe { pon_none() }
 }
 
@@ -1556,14 +1672,20 @@ fn local_type() -> *mut PyType {
 /// leaked boxes, so the registry only grows.
 static LOCAL_REGISTRY: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
-/// GC roots held by `_local` instances (the values stored per thread).
+/// GC roots held by `_local` instances (the values stored per thread) and by
+/// threads that are starting.
 /// Consumed by `crate::abi::collect` while the runtime lock is held, so this
 /// must not re-enter the runtime.
 pub(crate) fn gc_held_roots() -> Vec<*mut PyObject> {
 	let registry = LOCAL_REGISTRY
 		.lock()
 		.unwrap_or_else(|poison| poison.into_inner());
-	let mut roots = Vec::new();
+	let mut roots: Vec<*mut PyObject> = PENDING_CALLS
+		.lock()
+		.unwrap_or_else(|poison| poison.into_inner())
+		.iter()
+		.flat_map(|(_, values)| values.iter().map(|&value| value as *mut PyObject))
+		.collect();
 	for &addr in registry.iter() {
 		// SAFETY: Registry members are live leaked `PyLocal` allocations.
 		let cells = unsafe { &(*(addr as *mut PyLocal)).cells };

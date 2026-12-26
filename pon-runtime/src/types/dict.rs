@@ -17,6 +17,7 @@ use crate::{
 		PyMappingMethods, PyNumberMethods, PyObject, PyObjectHeader, PySequenceMethods, PyType,
 		PyUnicode,
 	},
+	rooted::Rooted,
 	thread_state::pon_err_set,
 };
 
@@ -31,6 +32,9 @@ pub struct PyDict {
 	pub entries: Vec<DictEntry>,
 	/// Open-addressed key index table. Buckets store indexes into `entries`.
 	pub buckets: Vec<Option<usize>>,
+	/// Counts changes to the set of keys, so a lookup that ran Python code can
+	/// tell whether its indexes are still valid.
+	pub version: u64,
 }
 
 /// One insertion-ordered dictionary entry.
@@ -46,9 +50,9 @@ pub struct DictEntry {
 
 /// Concrete dict payload shared by exact dicts and dict-subclass instances.
 ///
-/// Layout contract: `PyDict`'s `entries`/`buckets` tail is exactly this pair
-/// (const-asserted at the bottom of this module), so both layouts resolve to
-/// the same storage view through [`dict_mut`]/[`dict_ref`].
+/// Layout contract: `PyDict`'s `entries`/`buckets`/`version` tail is exactly
+/// this triple (const-asserted at the bottom of this module), so both layouts
+/// resolve to the same storage view through [`dict_mut`]/[`dict_ref`].
 #[repr(C)]
 #[derive(Debug)]
 pub struct PyDictStorage {
@@ -57,6 +61,9 @@ pub struct PyDictStorage {
 	pub entries: Vec<DictEntry>,
 	/// Open-addressed key index table. Buckets store indexes into `entries`.
 	pub buckets: Vec<Option<usize>>,
+	/// Counts changes to the set of keys, so a lookup that ran Python code can
+	/// tell whether its indexes are still valid.
+	pub version: u64,
 }
 
 /// Heap-class instance layout for classes deriving from `dict`.
@@ -302,6 +309,7 @@ pub unsafe fn init_dict(ptr: *mut PyDict, ob_type: *const PyType, capacity: usiz
 			ob_base: PyObjectHeader::new(ob_type),
 			entries: Vec::with_capacity(capacity),
 			buckets: Vec::with_capacity(bucket_capacity(capacity)),
+			version: 0,
 		});
 	}
 }
@@ -471,6 +479,31 @@ pub unsafe fn dict_insert(
 	key: *mut PyObject,
 	value: *mut PyObject,
 ) -> Result<(), String> {
+	if let Some(index) = unsafe { find_or_insert(dict, key, value)? } {
+		unsafe { dict_mut(dict)? }.entries[index].value = value;
+	}
+	Ok(())
+}
+
+/// Returns the value for `key` after inserting `value` if there was none, and
+/// whether it was inserted. `key` is hashed once.
+pub unsafe fn dict_setdefault(
+	dict: *mut PyObject,
+	key: *mut PyObject,
+	value: *mut PyObject,
+) -> Result<(*mut PyObject, bool), String> {
+	match unsafe { find_or_insert(dict, key, value)? } {
+		Some(index) => Ok((unsafe { dict_ref(dict)? }.entries[index].value, false)),
+		None => Ok((value, true)),
+	}
+}
+
+/// Returns the index of `key`'s entry, or inserts one and returns `None`.
+unsafe fn find_or_insert(
+	dict: *mut PyObject,
+	key: *mut PyObject,
+	value: *mut PyObject,
+) -> Result<Option<usize>, String> {
 	if key.is_null() {
 		return Err("dict key is NULL".to_owned());
 	}
@@ -479,20 +512,16 @@ pub unsafe fn dict_insert(
 	}
 	let hash = unsafe { hash_dict_key(key)? };
 	ensure_dict_buckets(unsafe { dict_mut(dict)? })?;
-	match unsafe { find_entry_index(dict, key, hash)? } {
-		Some(index) => {
-			let storage = unsafe { dict_mut(dict)? };
-			storage.entries[index].value = value;
-		},
-		None => {
-			let storage = unsafe { dict_mut(dict)? };
-			ensure_dict_insert_capacity(storage)?;
-			let index = storage.entries.len();
-			storage.entries.push(DictEntry { key, value, hash });
-			insert_bucket(&mut storage.buckets, &storage.entries, index)?;
-		},
+	let found = unsafe { find_entry_index(dict, key, hash)? };
+	if found.is_none() {
+		let storage = unsafe { dict_mut(dict)? };
+		ensure_dict_insert_capacity(storage)?;
+		let index = storage.entries.len();
+		storage.entries.push(DictEntry { key, value, hash });
+		storage.version += 1;
+		insert_bucket(&mut storage.buckets, &storage.entries, index)?;
 	}
-	Ok(())
+	Ok(found)
 }
 
 /// Hashes a prospective dict key, wrapping hash failures the way CPython 3.14
@@ -524,10 +553,29 @@ pub unsafe fn dict_get(
 	})
 }
 
+/// [`dict_get`] in the dict's critical section.
+pub unsafe fn dict_get_locked(
+	dict: *mut PyObject,
+	key: *mut PyObject,
+) -> Result<Option<*mut PyObject>, String> {
+	let _guard = crate::sync::begin_critical_section(dict);
+	unsafe { dict_get(dict, key) }
+}
+
 /// Removes and returns a dictionary value without raising on a miss.
 pub unsafe fn dict_remove(
 	dict: *mut PyObject,
 	key: *mut PyObject,
+) -> Result<Option<*mut PyObject>, String> {
+	unsafe { dict_remove_if(dict, key, |_| true) }
+}
+
+/// Like [`dict_remove`], but only if `condition` holds for the value. No Python
+/// code runs between that check and the removal.
+pub(crate) unsafe fn dict_remove_if(
+	dict: *mut PyObject,
+	key: *mut PyObject,
+	condition: impl FnOnce(*mut PyObject) -> bool,
 ) -> Result<Option<*mut PyObject>, String> {
 	if key.is_null() {
 		return Err("dict key is NULL".to_owned());
@@ -537,7 +585,11 @@ pub unsafe fn dict_remove(
 	Ok(match unsafe { find_entry_index(dict, key, hash)? } {
 		Some(index) => {
 			let storage = unsafe { dict_mut(dict)? };
+			if !condition(storage.entries[index].value) {
+				return Ok(None);
+			}
 			let value = storage.entries.remove(index).value;
+			storage.version += 1;
 			rebuild_dict_buckets(storage)?;
 			Some(value)
 		},
@@ -553,6 +605,7 @@ pub unsafe fn dict_pop_last(
 	let Some(entry) = storage.entries.pop() else {
 		return Ok(None);
 	};
+	storage.version += 1;
 	rebuild_dict_buckets(storage)?;
 	Ok(Some((entry.key, entry.value)))
 }
@@ -564,6 +617,7 @@ pub unsafe fn dict_clear(dict: *mut PyObject) -> Result<Vec<*mut PyObject>, Stri
 	let keys = storage.entries.iter().map(|entry| entry.key).collect();
 	storage.entries.clear();
 	storage.buckets.clear();
+	storage.version += 1;
 	Ok(keys)
 }
 
@@ -574,7 +628,7 @@ pub unsafe fn dict_contains(dict: *mut PyObject, key: *mut PyObject) -> Result<b
 
 /// Merges exact-dict entries from `other` into `dict`.
 pub unsafe fn dict_merge_exact(dict: *mut PyObject, other: *mut PyObject) -> Result<(), String> {
-	let other_entries = unsafe { dict_ref(other)? }.entries.clone();
+	let other_entries = unsafe { dict_entries_snapshot(other)? };
 	for entry in other_entries {
 		unsafe { dict_insert(dict, entry.key, entry.value)? };
 	}
@@ -617,12 +671,15 @@ pub unsafe fn dict_fill_prehashed(
 ) -> Result<(), String> {
 	let storage = unsafe { dict_mut(dict)? };
 	storage.entries.extend_from_slice(entries);
+	storage.version += 1;
 	rebuild_dict_buckets(storage)
 }
 
 /// Returns a stable insertion-order snapshot of dictionary entries.
-pub unsafe fn dict_entries_snapshot(dict: *mut PyObject) -> Result<Vec<DictEntry>, String> {
-	Ok(unsafe { dict_ref(dict)? }.entries.clone())
+pub unsafe fn dict_entries_snapshot(dict: *mut PyObject) -> Result<Rooted<DictEntry>, String> {
+	let storage = unsafe { dict_ref(dict)? };
+	let _guard = crate::sync::begin_critical_section(dict);
+	Ok(storage.entries.clone().into())
 }
 
 /// Returns true when two boxed objects compare equal for the Phase-B mapping
@@ -655,7 +712,7 @@ unsafe fn bytes_payload_slice<'a>(object: *mut PyObject) -> Option<&'a [u8]> {
 /// Structural-only equality: `None` means the pair needs Python-level
 /// `__eq__` dispatch, which the caller must run WITHOUT holding a storage
 /// borrow or the runtime lock.
-unsafe fn object_equal_structural(
+pub(crate) unsafe fn object_equal_structural(
 	left: *mut PyObject,
 	right: *mut PyObject,
 ) -> Option<Result<bool, String>> {
@@ -749,15 +806,14 @@ unsafe fn object_equal_structural(
 			let r = unsafe { &*right.cast::<crate::types::bytes_::PyBytes>() };
 			Some(Ok(unsafe { l.as_slice() == r.as_slice() }))
 		},
-		(Some("frozenset"), Some("frozenset")) => {
-			Some(crate::types::frozenset::frozenset_equal(left, right))
-		},
 		// `set` pairs (and set/frozenset mixes) compare by contents exactly
 		// like `==` (CPython set_richcompare): container membership (`x in
-		// (a, b)`) must agree with direct equality.
-		(Some("set"), Some("set"))
+		// (a, b)`) must agree with direct equality. Hashing and comparing
+		// the elements can run Python code.
+		(Some("frozenset"), Some("frozenset"))
+		| (Some("set"), Some("set"))
 		| (Some("set"), Some("frozenset"))
-		| (Some("frozenset"), Some("set")) => Some(unsafe { crate::types::set_::set_equal(left, right) }),
+		| (Some("frozenset"), Some("set")) => None,
 		(Some("tuple"), Some("tuple")) => {
 			let (Some(l), Some(r)) = (unsafe { crate::abi::seq::exact_tuple_slice(left) }, unsafe {
 				crate::abi::seq::exact_tuple_slice(right)
@@ -804,7 +860,16 @@ unsafe fn slices_equal_structural(
 /// Error convention: a boxed exception raised by user `__eq__` stays
 /// authoritative on the thread state (`pon_err_set` preserves it); the
 /// returned message only feeds diagnostics.
-unsafe fn dispatch_user_eq(left: *mut PyObject, right: *mut PyObject) -> Result<bool, String> {
+///
+/// Gives up the critical sections of a surrounding lookup meanwhile.
+pub(crate) unsafe fn dispatch_user_eq(
+	left: *mut PyObject,
+	right: *mut PyObject,
+) -> Result<bool, String> {
+	crate::sync::without_critical_sections(|| unsafe { compare_user_eq(left, right) })
+}
+
+unsafe fn compare_user_eq(left: *mut PyObject, right: *mut PyObject) -> Result<bool, String> {
 	let result =
 		unsafe { crate::abstract_op::rich_compare(crate::abstract_op::RICH_EQ, left, right) };
 	if result.is_null() {
@@ -862,7 +927,9 @@ unsafe fn dispatch_user_hash(object: *mut PyObject, hook: *mut PyObject) -> Resu
 	if bound.is_null() {
 		return Err("__hash__ descriptor binding raised an exception".to_owned());
 	}
-	let result = unsafe { crate::abi::pon_call(bound, core::ptr::null_mut(), 0) };
+	let result = crate::sync::without_critical_sections(|| unsafe {
+		crate::abi::pon_call(bound, core::ptr::null_mut(), 0)
+	});
 	if result.is_null() {
 		return Err("__hash__ raised an exception".to_owned());
 	}
@@ -1098,20 +1165,6 @@ pub(crate) unsafe fn native_type_name_if_plausible(ty: *const PyType) -> Option<
 	Some(unsafe { static_type_name(ty) })
 }
 
-/// Storage-shape witness for the deferred-equality probe: any key-structure
-/// mutation (insert grows `entries`; removal shrinks it AND swaps in a fresh
-/// bucket allocation via `rebuild_dict_buckets_with_capacity`) changes at
-/// least one component.  Value overwrites keep every component — they never
-/// invalidate probe indices.
-fn storage_witness(storage: &PyDictStorage) -> (usize, usize, usize, usize) {
-	(
-		storage.entries.len(),
-		storage.entries.as_ptr() as usize,
-		storage.buckets.len(),
-		storage.buckets.as_ptr() as usize,
-	)
-}
-
 /// Locates `key`'s entry index for `hash`.
 ///
 /// Structural candidates resolve inside the collection pass; a candidate
@@ -1125,6 +1178,9 @@ unsafe fn find_entry_index(
 	key: *mut PyObject,
 	hash: isize,
 ) -> Result<Option<usize>, String> {
+	// Keys found unequal before a restart. Skipping them bounds a lookup while
+	// other threads keep changing the dict.
+	let mut unequal: Option<Rooted<*mut PyObject>> = None;
 	'restart: loop {
 		let mut deferred: Vec<(usize, *mut PyObject)> = Vec::new();
 		let witness;
@@ -1133,7 +1189,7 @@ unsafe fn find_entry_index(
 			if storage.buckets.is_empty() {
 				return Ok(None);
 			}
-			witness = storage_witness(storage);
+			witness = storage.version;
 			let mut bucket = bucket_index(hash, storage.buckets.len());
 			let mut matched = None;
 			for _ in 0..storage.buckets.len() {
@@ -1149,6 +1205,10 @@ unsafe fn find_entry_index(
 						},
 						Some(Ok(false)) => {},
 						Some(Err(message)) => return Err(message),
+						None
+							if unequal
+								.as_ref()
+								.is_some_and(|keys| keys.contains(&entry.key)) => {},
 						None => deferred.push((index, entry.key)),
 					}
 				}
@@ -1163,21 +1223,50 @@ unsafe fn find_entry_index(
 		}
 		// Deferred pass: Python-level `__eq__` runs with the borrow released.
 		let _deferred_guard = crate::abi::scoped_roots(&deferred as *const _);
-		for &(index, entry_key) in deferred.iter() {
+		for (position, &(index, entry_key)) in deferred.iter().enumerate() {
 			let equal = unsafe { dispatch_user_eq(entry_key, key)? };
 			let storage = unsafe { dict_ref(dict)? };
 			if equal {
-				if storage.entries.len() > index && storage.entries[index].key == entry_key {
-					return Ok(Some(index));
+				let index = if storage.version == witness {
+					Some(index)
+				} else {
+					position_of_key(storage, entry_key, hash)
+				};
+				if index.is_some() {
+					return Ok(index);
 				}
-				continue 'restart;
 			}
-			if storage_witness(storage) != witness {
+			if storage.version != witness {
+				let compared = position + usize::from(!equal);
+				unequal
+					.get_or_insert_with(Rooted::new)
+					.extend(deferred[..compared].iter().map(|&(_, key)| key));
 				continue 'restart;
 			}
 		}
 		return Ok(None);
 	}
+}
+
+/// The index of the entry that holds exactly the object `key`. Runs no Python
+/// code.
+pub(crate) fn position_of_key(
+	storage: &PyDictStorage,
+	key: *mut PyObject,
+	hash: isize,
+) -> Option<usize> {
+	if storage.buckets.is_empty() {
+		return storage.entries.iter().position(|entry| entry.key == key);
+	}
+	let mut bucket = bucket_index(hash, storage.buckets.len());
+	for _ in 0..storage.buckets.len() {
+		let index = storage.buckets[bucket]?;
+		if storage.entries[index].key == key {
+			return Some(index);
+		}
+		bucket = (bucket + 1) & (storage.buckets.len() - 1);
+	}
+	None
 }
 
 fn ensure_dict_buckets(dict: &mut PyDictStorage) -> Result<(), String> {
@@ -1348,7 +1437,7 @@ unsafe fn dict_entries_equal(
 ) -> Result<bool, DictEqualError> {
 	for entry in left_entries {
 		let Some(right_value) =
-			unsafe { dict_get(right, entry.key) }.map_err(DictEqualError::Message)?
+			unsafe { dict_get_locked(right, entry.key) }.map_err(DictEqualError::Message)?
 		else {
 			return Ok(false);
 		};
@@ -1637,7 +1726,7 @@ unsafe extern "C" fn dict_dunder_init(argv: *mut *mut PyObject, argc: usize) -> 
 	}
 	if let Some(&source) = args.get(1) {
 		let source = crate::tag::untag_arg(source);
-		let mut pairs = Vec::new();
+		let mut pairs = Rooted::new();
 		if unsafe { crate::native::builtins_mod::collect_dict_update_pairs(source, &mut pairs) }
 			.is_err()
 		{
@@ -1828,7 +1917,7 @@ pub(crate) unsafe fn dict_inplace_union(
 	receiver: *mut PyObject,
 	other: *mut PyObject,
 ) -> *mut PyObject {
-	let mut pairs = Vec::new();
+	let mut pairs = Rooted::new();
 	if unsafe { crate::native::builtins_mod::collect_dict_update_pairs(other, &mut pairs) }.is_err()
 	{
 		return ptr::null_mut();
@@ -2021,6 +2110,10 @@ const _: () = {
 	assert!(
 		offset_of!(PyDict, buckets) - offset_of!(PyDict, entries)
 			== offset_of!(PyDictStorage, buckets)
+	);
+	assert!(
+		offset_of!(PyDict, version) - offset_of!(PyDict, entries)
+			== offset_of!(PyDictStorage, version)
 	);
 	assert!(size_of::<PyDict>() == offset_of!(PyDict, entries) + size_of::<PyDictStorage>());
 	// The heap-instance prefix cast contract for dict-subclass instances.

@@ -294,7 +294,7 @@ unsafe extern "C" fn frame_locals_proxy_subscript(
 	// SAFETY: The runtime dispatches this slot only for PyFrameLocalsProxy
 	// instances.
 	let proxy = unsafe { &*object.cast::<PyFrameLocalsProxy>() };
-	match unsafe { crate::types::dict::dict_get(proxy.mapping, key) } {
+	match unsafe { crate::types::dict::dict_get_locked(proxy.mapping, key) } {
 		Ok(Some(value)) => value,
 		Ok(None) => unsafe { crate::abi::pon_raise_key_error(key) },
 		Err(message) => {
@@ -337,7 +337,7 @@ unsafe extern "C" fn frame_locals_proxy_get_method(
 		pon_err_set("FrameLocalsProxy receiver is NULL");
 		return ptr::null_mut();
 	};
-	match unsafe { crate::types::dict::dict_get(mapping, args[1]) } {
+	match unsafe { crate::types::dict::dict_get_locked(mapping, args[1]) } {
 		Ok(Some(value)) => value,
 		Ok(None) => args
 			.get(2)
@@ -367,7 +367,7 @@ unsafe extern "C" fn frame_locals_proxy_contains_method(
 		pon_err_set("FrameLocalsProxy receiver is NULL");
 		return ptr::null_mut();
 	};
-	match unsafe { crate::types::dict::dict_get(mapping, args[1]) } {
+	match unsafe { crate::types::dict::dict_get_locked(mapping, args[1]) } {
 		Ok(found) => unsafe { crate::abi::number::pon_const_bool(i32::from(found.is_some())) },
 		Err(message) => {
 			pon_err_set(message);

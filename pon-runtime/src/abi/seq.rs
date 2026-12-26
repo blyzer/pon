@@ -25,6 +25,7 @@ use crate::{
 		PyMappingMethods, PyObject, PyObjectHeader, PySequenceMethods, PyType, PyUnicode,
 		as_object_ptr, is_exact_type,
 	},
+	rooted::Rooted,
 	thread_state::{pon_err_clear, pon_err_occurred, pon_err_set},
 	types::{
 		dict,
@@ -137,15 +138,16 @@ pub(crate) unsafe fn exact_tuple_slice<'a>(object: *mut PyObject) -> Option<&'a 
 
 /// Returns the elements of an exact seq-family `PyList`, or `None` when
 /// `object` is not one.  Fast consumers use this only when bypassing iteration
-/// cannot skip user-defined subclass hooks.
-pub(crate) unsafe fn exact_list_slice<'a>(object: *mut PyObject) -> Option<&'a [*mut PyObject]> {
+/// cannot skip user-defined subclass hooks.  This is a copy, because other code
+/// can change the list at any time.
+pub(crate) unsafe fn exact_list_items(object: *mut PyObject) -> Option<Rooted<*mut PyObject>> {
 	if object.is_null()
 		|| !crate::tag::is_heap(object)
 		|| unsafe { (*object).ob_type } != list_type().cast_const()
 	{
 		return None;
 	}
-	Some(unsafe { (*object.cast::<PyList>()).as_slice() })
+	list_snapshot(object)
 }
 
 fn range_type() -> *mut PyType {
@@ -739,6 +741,16 @@ unsafe extern "C" fn tuple_richcmp_slot(
 	unsafe { sequence_richcmp(left, right, op, true) }
 }
 
+/// The storage of a tuple- or list-layout object. A list's may only be used in
+/// its critical section.
+unsafe fn ordered_items<'a>(object: *mut PyObject, tuple: bool) -> Option<&'a [*mut PyObject]> {
+	if tuple {
+		unsafe { tuple_storage_slice(object) }
+	} else {
+		unsafe { list_cells_ptr(object).map(|cells| (*cells).as_slice()) }
+	}
+}
+
 unsafe fn sequence_richcmp(
 	left: *mut PyObject,
 	right: *mut PyObject,
@@ -761,68 +773,99 @@ unsafe fn sequence_richcmp(
 		return return_null_with_error("unknown rich comparison operation");
 	}
 
-	let left_items = if tuple_kind {
-		let Some(items) = (unsafe { tuple_storage_slice(left) }) else {
-			return unsafe { super::pon_not_implemented() };
-		};
-		items
-	} else {
-		let Some(cells) = (unsafe { list_cells_ptr(left) }) else {
-			return unsafe { super::pon_not_implemented() };
-		};
-		unsafe { (&*cells).as_slice() }
-	};
-	let right_items = if tuple_kind {
-		let Some(items) = (unsafe { tuple_storage_slice(right) }) else {
-			return unsafe { super::pon_not_implemented() };
-		};
-		items
-	} else {
-		let Some(cells) = (unsafe { list_cells_ptr(right) }) else {
-			return unsafe { super::pon_not_implemented() };
-		};
-		unsafe { (&*cells).as_slice() }
-	};
-
-	for index in 0..left_items.len().min(right_items.len()) {
-		// CPython `PyObject_RichCompareBool` identity fast path, scoped to
-		// the EQ probe only: an element identical to its counterpart counts
-		// as equal without calling `__eq__` (NaN parity — `[x] == [x]` is
-		// True even though `x == x` is False; side-effecting `__eq__` is
-		// skipped for identical objects). Small-int immediates compare
-		// bitwise, matching CPython's small-int singletons. The ordering
-		// fallback below still runs a real compare.
-		if left_items[index] == right_items[index] {
-			continue;
-		}
-		let equal =
-			unsafe { abstract_op::rich_compare(RICH_EQ, left_items[index], right_items[index]) };
-		if equal.is_null() {
-			return ptr::null_mut();
-		}
-		let truth = unsafe { abstract_op::is_true(equal) };
-		if truth < 0 {
-			return ptr::null_mut();
-		}
-		if truth == 0 {
-			return match op {
-				RICH_EQ => unsafe { super::number::pon_const_bool(0) },
-				RICH_NE => unsafe { super::number::pon_const_bool(1) },
-				RICH_LT | RICH_LE | RICH_GT | RICH_GE => unsafe {
-					abstract_op::rich_compare(op, left_items[index], right_items[index])
-				},
-				_ => unreachable!(),
+	let mut index = 0;
+	loop {
+		let (left_item, right_item, equal) = {
+			let _guard = (!tuple_kind).then(|| crate::sync::begin_critical_section2(left, right));
+			let (Some(left_items), Some(right_items)) =
+				(unsafe { ordered_items(left, tuple_kind) }, unsafe {
+					ordered_items(right, tuple_kind)
+				})
+			else {
+				return unsafe { super::pon_not_implemented() };
 			};
+			// As in CPython, lists of different lengths are unequal without
+			// looking at the elements.
+			if index == 0
+				&& !tuple_kind
+				&& matches!(op, RICH_EQ | RICH_NE)
+				&& left_items.len() != right_items.len()
+			{
+				return compare_lengths(op, left_items.len(), right_items.len());
+			}
+			loop {
+				let (Some(&left_item), Some(&right_item)) =
+					(left_items.get(index), right_items.get(index))
+				else {
+					return compare_lengths(op, left_items.len(), right_items.len());
+				};
+				// CPython `PyObject_RichCompareBool` identity fast path, scoped to
+				// the EQ probe only: an element identical to its counterpart counts
+				// as equal without calling `__eq__` (NaN parity — `[x] == [x]` is
+				// True even though `x == x` is False; side-effecting `__eq__` is
+				// skipped for identical objects). The ordering fallback below still
+				// runs a real compare.
+				if left_item != right_item {
+					match unsafe { abstract_op::plain_values_equal(left_item, right_item) } {
+						Some(true) => {},
+						equal => break (left_item, right_item, equal),
+					}
+				}
+				index += 1;
+			}
+		};
+		// Python code can run from here on and change either list.
+		let plain = equal.is_some();
+		if !plain {
+			let equal = unsafe { abstract_op::rich_compare(RICH_EQ, left_item, right_item) };
+			if equal.is_null() {
+				return ptr::null_mut();
+			}
+			let truth = unsafe { abstract_op::is_true(equal) };
+			if truth < 0 {
+				return ptr::null_mut();
+			}
+			if truth != 0 {
+				index += 1;
+				continue;
+			}
 		}
+		if matches!(op, RICH_EQ | RICH_NE) {
+			return unsafe { super::number::pon_const_bool(i32::from(op == RICH_NE)) };
+		}
+		if plain || tuple_kind {
+			return unsafe { abstract_op::rich_compare(op, left_item, right_item) };
+		}
+		// As in CPython, order what the lists hold now.
+		let pair = {
+			let _guard = crate::sync::begin_critical_section2(left, right);
+			let (Some(left_items), Some(right_items)) =
+				(unsafe { ordered_items(left, false) }, unsafe { ordered_items(right, false) })
+			else {
+				return unsafe { super::pon_not_implemented() };
+			};
+			match (left_items.get(index), right_items.get(index)) {
+				(Some(&left_item), Some(&right_item)) => Ok((left_item, right_item)),
+				_ => Err((left_items.len(), right_items.len())),
+			}
+		};
+		return match pair {
+			Ok((left_item, right_item)) => unsafe {
+				abstract_op::rich_compare(op, left_item, right_item)
+			},
+			Err((left_len, right_len)) => compare_lengths(op, left_len, right_len),
+		};
 	}
+}
 
+fn compare_lengths(op: u8, left_len: usize, right_len: usize) -> *mut PyObject {
 	let result = match op {
-		RICH_EQ => left_items.len() == right_items.len(),
-		RICH_NE => left_items.len() != right_items.len(),
-		RICH_LT => left_items.len() < right_items.len(),
-		RICH_LE => left_items.len() <= right_items.len(),
-		RICH_GT => left_items.len() > right_items.len(),
-		RICH_GE => left_items.len() >= right_items.len(),
+		RICH_EQ => left_len == right_len,
+		RICH_NE => left_len != right_len,
+		RICH_LT => left_len < right_len,
+		RICH_LE => left_len <= right_len,
+		RICH_GT => left_len > right_len,
+		RICH_GE => left_len >= right_len,
 		_ => unreachable!(),
 	};
 	unsafe { super::number::pon_const_bool(i32::from(result)) }
@@ -924,11 +967,64 @@ fn object_len_raw(object: *mut PyObject, allow_mapping: bool) -> Result<usize, S
 	}
 }
 
+/// Copies the elements of a list-layout object, or returns `None` for others.
+fn list_snapshot(object: *mut PyObject) -> Option<Rooted<*mut PyObject>> {
+	let cells = unsafe { list_cells_ptr(object) }?;
+	let _guard = crate::sync::begin_critical_section(object);
+	// SAFETY: The layout was just proved, and the section keeps it unchanged.
+	Some(unsafe { (*cells).as_slice() }.to_vec().into())
+}
+
+/// Reads one element of a list-layout object; `None` past the end.
+pub(crate) fn list_get(object: *mut PyObject, index: usize) -> Option<*mut PyObject> {
+	let cells = unsafe { list_cells_ptr(object) }?;
+	let _guard = crate::sync::begin_critical_section(object);
+	// SAFETY: As in `list_snapshot`.
+	unsafe { (*cells).as_slice() }.get(index).copied()
+}
+
+/// Finds the first element at or after `start` that equals `needle`.
+///
+/// Python-level `__eq__` runs outside the critical section and can change the
+/// list, so elements are read one at a time.
+fn list_find(
+	object: *mut PyObject,
+	start: usize,
+	needle: *mut PyObject,
+) -> Result<Option<(usize, *mut PyObject)>, String> {
+	let Some(cells) = (unsafe { list_cells_ptr(object) }) else {
+		return Err(format!("expected list, got {}", object_type_name(object)));
+	};
+	let mut index = start;
+	loop {
+		let item = {
+			let _guard = crate::sync::begin_critical_section(object);
+			loop {
+				// SAFETY: As in `list_snapshot`.
+				let Some(&item) = (unsafe { (*cells).as_slice() }).get(index) else {
+					return Ok(None);
+				};
+				match unsafe { dict::object_equal_structural(item, needle) } {
+					Some(Ok(true)) => return Ok(Some((index, item))),
+					Some(Ok(false)) => index += 1,
+					Some(Err(message)) => return Err(message),
+					None => break item,
+				}
+			}
+		};
+		if unsafe { dict::dispatch_user_eq(item, needle)? } {
+			return Ok(Some((index, item)));
+		}
+		index += 1;
+	}
+}
+
 fn list_item_object(object: *mut PyObject, index: isize) -> Result<*mut PyObject, String> {
 	unsafe {
 		let Some(cells) = list_cells_ptr(object) else {
 			return Err(format!("list indexing expected list, got {}", object_type_name(object)));
 		};
+		let _guard = crate::sync::begin_critical_section(object);
 		let list = &*cells;
 		let index = normalize_index(index, list.len)
 			.map_err(|m| retype_index_error(m, "list index out of range"))?;
@@ -1005,14 +1101,13 @@ fn sequence_item_raw(object: *mut PyObject, index: isize) -> Result<*mut PyObjec
 	Err(format!("object of type {} does not support sequence indexing", object_type_name(object)))
 }
 
-pub(crate) fn sequence_to_vec(object: *mut PyObject) -> Result<Vec<*mut PyObject>, String> {
+pub(crate) fn sequence_to_vec(object: *mut PyObject) -> Result<Rooted<*mut PyObject>, String> {
 	if let Some(entries) = crate::native::collections::deque_entries(object) {
 		return Ok(entries);
 	}
 	let iter = unsafe { super::iter::pon_get_iter(object, ptr::null_mut()) };
 	if !iter.is_null() {
-		let mut out = Vec::new();
-		let guard = super::scoped_roots(&out as *const _);
+		let mut out = Rooted::new();
 		let _stop_guard = super::exc::suppress_stop_iteration_traceback();
 		loop {
 			let value = unsafe { super::iter::pon_iter_next(iter, ptr::null_mut()) };
@@ -1031,7 +1126,6 @@ pub(crate) fn sequence_to_vec(object: *mut PyObject) -> Result<Vec<*mut PyObject
 			}
 			out.push(value);
 		}
-		drop(guard);
 		return Ok(out);
 	}
 	let not_iterable = super::exc::pending_exception_object();
@@ -1049,14 +1143,12 @@ pub(crate) fn sequence_to_vec(object: *mut PyObject) -> Result<Vec<*mut PyObject
 			return Err(message);
 		},
 	};
-	let mut out = Vec::new();
+	let mut out = Rooted::new();
 	out.try_reserve_exact(len)
 		.map_err(|_| "sequence unpack allocation failed".to_owned())?;
-	let guard = super::scoped_roots(&out as *const _);
 	for index in 0..len {
 		out.push(sequence_item_raw(object, index as isize)?);
 	}
-	drop(guard);
 	Ok(out)
 }
 
@@ -1158,6 +1250,8 @@ fn sequence_slice_raw(object: *mut PyObject, key: *mut PyObject) -> Result<*mut 
 	if !is_slice(key) {
 		return Err("slice key is not a slice".to_owned());
 	}
+	// Nothing below runs Python code for a list, so its length stays valid.
+	let _guard = has_list_storage(object).then(|| crate::sync::begin_critical_section(object));
 	let len = sequence_len_raw(object)?;
 	let indices = unsafe { normalize_slice(&*key.cast::<PySlice>(), len)? };
 	let values = sliced_values(object, indices)?;
@@ -1340,6 +1434,14 @@ fn list_assign_slice_raw(
 	let Some(list) = (unsafe { list_cells(list_object) }) else {
 		return Err(format!("slice assignment expected list, got {}", object_type_name(list_object)));
 	};
+	// Report a bad slice first. Then read the values, which can run Python code
+	// that changes the list.
+	unsafe { normalize_slice(&*key.cast::<PySlice>(), list.len)? };
+	let replacement = if value.is_null() {
+		Rooted::new()
+	} else {
+		sequence_to_vec(value)?
+	};
 	let _guard = crate::sync::begin_critical_section(list_object);
 	let indices = unsafe { normalize_slice(&*key.cast::<PySlice>(), list.len)? };
 	let mut current = unsafe { list.as_slice() }.to_vec();
@@ -1358,9 +1460,6 @@ fn list_assign_slice_raw(
 		return replace_list_contents(list, &current);
 	}
 
-	let current_guard = super::scoped_roots(&current as *const _);
-	let replacement = sequence_to_vec(value)?;
-	drop(current_guard);
 	if indices.step == 1 {
 		let start = indices.start as usize;
 		let stop = indices.stop.max(indices.start) as usize;
@@ -1442,28 +1541,32 @@ fn list_pop_raw(list_object: *mut PyObject, index: isize) -> Result<*mut PyObjec
 }
 
 fn list_index_raw(list_object: *mut PyObject, needle: *mut PyObject) -> Result<usize, String> {
-	let Some(list) = (unsafe { list_cells_ptr(list_object) }) else {
-		return Err(format!("list.index expected list, got {}", object_type_name(list_object)));
-	};
-	let list = unsafe { &*list };
-	for (index, item) in unsafe { list.as_slice() }.iter().copied().enumerate() {
-		if unsafe { crate::types::dict::object_equal(item, needle)? } {
-			return Ok(index);
-		}
+	match list_find(list_object, 0, needle)? {
+		Some((index, _)) => Ok(index),
+		None => Err("list.index(x): x not in list".to_owned()),
 	}
-	Err("list.index(x): x not in list".to_owned())
+}
+
+/// Removes the first element equal to `needle`.
+///
+/// Like CPython, removes whatever is at the position of the match by then, in
+/// case the comparison changed the list. The section is given up only while
+/// such a comparison runs.
+fn list_remove_raw(list_object: *mut PyObject, needle: *mut PyObject) -> Result<(), String> {
+	let _guard = crate::sync::begin_critical_section(list_object);
+	let index = list_index_raw(list_object, needle)?;
+	if list_get(list_object, index).is_some() {
+		list_delete_index_raw(list_object, index as isize)?;
+	}
+	Ok(())
 }
 
 fn list_count_raw(list_object: *mut PyObject, needle: *mut PyObject) -> Result<usize, String> {
-	let Some(list) = (unsafe { list_cells_ptr(list_object) }) else {
-		return Err(format!("list.count expected list, got {}", object_type_name(list_object)));
-	};
-	let list = unsafe { &*list };
 	let mut count = 0usize;
-	for item in unsafe { list.as_slice() }.iter().copied() {
-		if unsafe { crate::types::dict::object_equal(item, needle)? } {
-			count += 1;
-		}
+	let mut start = 0usize;
+	while let Some((index, _)) = list_find(list_object, start, needle)? {
+		count += 1;
+		start = index + 1;
 	}
 	Ok(count)
 }
@@ -1650,8 +1753,8 @@ unsafe extern "C" fn list_inplace_repeat_slot(
 	let Some(list) = (unsafe { list_cells(receiver) }) else {
 		return unsafe { super::pon_not_implemented() };
 	};
+	let _guard = crate::sync::begin_critical_section(receiver);
 	if count <= 0 {
-		let _guard = crate::sync::begin_critical_section(receiver);
 		list.len = 0;
 		return receiver;
 	}
@@ -1721,7 +1824,6 @@ unsafe fn list_sort_with_options(
 	if crate::native::builtins_batch::stable_sort(&mut items, key, reverse).is_err() {
 		return ptr::null_mut();
 	}
-	drop(guard);
 	let _guard = crate::sync::begin_critical_section(list);
 	// SAFETY: As above; the critical section serializes the write-back.
 	let values =
@@ -1732,6 +1834,7 @@ unsafe fn list_sort_with_options(
 		return unsafe { super::exc::pon_raise_value_error(message.as_ptr(), message.len()) };
 	}
 	values.copy_from_slice(&items);
+	drop(guard);
 	seq_none()
 }
 
@@ -1917,6 +2020,11 @@ unsafe extern "C" fn list_insert_method(argv: *mut *mut PyObject, argc: usize) -
 			Ok(len) => len,
 			Err(_) => return return_null_with_error("list length is too large"),
 		};
+		let index = if index < 0 {
+			index.saturating_add(len)
+		} else {
+			index
+		};
 		let pos = index.clamp(0, len) as usize;
 		let mut values = unsafe { list.as_slice() }.to_vec();
 		values.insert(pos, args[2]);
@@ -1939,11 +2047,7 @@ unsafe extern "C" fn list_remove_method(argv: *mut *mut PyObject, argc: usize) -
 				args.len().saturating_sub(1)
 			));
 		}
-		let index = match list_index_raw(args[0], args[1]) {
-			Ok(index) => index,
-			Err(message) => return raise_seq_stream_error(message),
-		};
-		match list_delete_index_raw(args[0], index as isize) {
+		match list_remove_raw(args[0], args[1]) {
 			Ok(()) => seq_none(),
 			Err(message) => raise_seq_stream_error(message),
 		}
@@ -2044,8 +2148,13 @@ unsafe extern "C" fn list_contains_slot(object: *mut PyObject, item: *mut PyObje
 		pon_err_set("list contains slot received a non-list");
 		return -1;
 	}
-	let list = unsafe { &*object.cast::<PyList>() };
-	contains_slice(unsafe { list.as_slice() }, item)
+	match list_find(object, 0, item) {
+		Ok(found) => c_int::from(found.is_some()),
+		Err(message) => {
+			pon_err_set(message);
+			-1
+		},
+	}
 }
 
 unsafe extern "C" fn tuple_contains_slot(object: *mut PyObject, item: *mut PyObject) -> c_int {
@@ -2106,29 +2215,15 @@ unsafe extern "C" fn tuple_concat_slot(left: *mut PyObject, right: *mut PyObject
 unsafe extern "C" fn list_concat_slot(left: *mut PyObject, right: *mut PyObject) -> *mut PyObject {
 	// CPython `list_concat` accepts any list-layout operand (subclass
 	// instances included, via `PyList_Check`); the result is an exact list.
-	let Some(left_cells) = (unsafe { list_cells_ptr(left) }) else {
+	let Some(mut values) = list_snapshot(left) else {
 		let name = unsafe { crate::types::dict::type_name(left) }.unwrap_or("object");
 		return raise_seq_type_error(format!("can only concatenate list (not \"{name}\") to list"));
 	};
-	let Some(right_cells) = (unsafe { list_cells_ptr(right) }) else {
+	let Some(right_items) = list_snapshot(right) else {
 		let name = unsafe { crate::types::dict::type_name(right) }.unwrap_or("object");
 		return raise_seq_type_error(format!("can only concatenate list (not \"{name}\") to list"));
 	};
-	// Sequential shared reads: `left is right` (`a + a`) must not alias two
-	// mutable borrows of the same storage.
-	let mut values;
-	{
-		// SAFETY: `list_cells_ptr` proved the storage layout.
-		let left_items = unsafe { (*left_cells).as_slice() };
-		values = Vec::with_capacity(
-			left_items
-				.len()
-				.saturating_add(unsafe { (*right_cells).as_slice() }.len()),
-		);
-		values.extend_from_slice(left_items);
-	}
-	// SAFETY: `list_cells_ptr` proved the storage layout.
-	values.extend_from_slice(unsafe { (*right_cells).as_slice() });
+	values.extend_from_slice(&right_items);
 	match with_runtime(|runtime| alloc_list_from_slice(runtime, &values)) {
 		Some(Ok(object)) => object,
 		Some(Err(message)) => return_null_with_error(message),
@@ -2147,8 +2242,10 @@ unsafe extern "C" fn list_repeat_slot(
 		Ok(count) => count,
 		Err(message) => return raise_seq_repeat_error(message),
 	};
-	let items = unsafe { (&*object.cast::<PyList>()).as_slice() };
-	let values = match repeated_values(items, count) {
+	let Some(items) = list_snapshot(object) else {
+		return raise_seq_type_error("can only repeat list");
+	};
+	let values = match repeated_values(&items, count) {
 		Ok(values) => values,
 		Err(message) => return raise_typed(ExceptionKind::MemoryError, &message),
 	};
@@ -2391,13 +2488,15 @@ fn ensure_tuple_method_receiver(
 
 /// `tuple.__new__(cls, iterable=())` argument shape: zero or one positional
 /// argument.  Returns the materialized item vector.
-pub(crate) fn tuple_ctor_values(ctor_args: &[*mut PyObject]) -> Result<Vec<*mut PyObject>, String> {
+pub(crate) fn tuple_ctor_values(
+	ctor_args: &[*mut PyObject],
+) -> Result<Rooted<*mut PyObject>, String> {
 	if ctor_args.len() > 1 {
 		return Err(format!("tuple expected at most 1 argument, got {}", ctor_args.len()));
 	}
 	match ctor_args.first() {
 		Some(&iterable) => sequence_to_vec(iterable),
-		None => Ok(Vec::new()),
+		None => Ok(Rooted::new()),
 	}
 }
 
@@ -2834,7 +2933,7 @@ unsafe extern "C" fn list_dunder_init(argv: *mut *mut PyObject, argc: usize) -> 
 				Err(message) => return raise_seq_type_error(message),
 			}
 		} else {
-			Vec::new()
+			Rooted::new()
 		};
 		let Some(cells) = (unsafe { list_cells(receiver) }) else {
 			return raise_seq_type_error(format!(
@@ -3105,29 +3204,15 @@ unsafe extern "C" fn list_dunder_repr(argv: *mut *mut PyObject, argc: usize) -> 
 			Ok(receiver) => receiver,
 			Err(raised) => return raised,
 		};
-		let items = {
-			let _guard = crate::sync::begin_critical_section(receiver);
-			match unsafe { list_cells_ptr(receiver) } {
-				Some(cells) => unsafe { (&*cells).as_slice() }.to_vec(),
-				None => {
-					return raise_seq_type_error(format!(
-						"list.__repr__ expected list, got {}",
-						object_type_name(receiver)
-					));
-				},
-			}
-		};
-		let mut out = String::from("[");
-		for (index, item) in items.iter().copied().enumerate() {
-			if index != 0 {
-				out.push_str(", ");
-			}
-			match crate::native::builtins_mod::try_repr_text(item) {
-				Ok(text) => out.push_str(&text),
-				Err(()) => return ptr::null_mut(),
-			}
+		if !has_list_storage(receiver) {
+			return raise_seq_type_error(format!(
+				"list.__repr__ expected list, got {}",
+				object_type_name(receiver)
+			));
 		}
-		out.push(']');
+		let Ok(out) = list::list_items_repr(receiver) else {
+			return ptr::null_mut();
+		};
 		unsafe { crate::abi::pon_const_str(out.as_ptr(), out.len()) }
 	})
 }

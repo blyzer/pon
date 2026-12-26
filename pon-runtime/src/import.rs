@@ -16,7 +16,7 @@ use std::{
 	path::{Path, PathBuf},
 	ptr,
 	sync::{
-		Condvar, LazyLock, Mutex, MutexGuard,
+		LazyLock, Mutex, MutexGuard,
 		atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 	},
 };
@@ -29,6 +29,8 @@ use crate::{
 	},
 	intern::{intern, resolve},
 	object::{PyObject, PyObjectHeader, PyType, PyUnicode, as_object_ptr, is_exact_type},
+	rooted::Rooted,
+	sync::WaitQueue,
 	thread_state::{pon_err_clear, pon_err_occurred},
 };
 
@@ -111,7 +113,7 @@ struct ModuleLoads {
 	waiting: HashMap<usize, u32>,
 }
 
-static MODULE_LOADS: LazyLock<(Mutex<ModuleLoads>, Condvar)> = LazyLock::new(Default::default);
+static MODULE_LOADS: LazyLock<(Mutex<ModuleLoads>, WaitQueue)> = LazyLock::new(Default::default);
 /// Number of `ModuleLoads::owners`, to keep imports of loaded modules cheap.
 static ACTIVE_LOADS: AtomicUsize = AtomicUsize::new(0);
 
@@ -150,9 +152,10 @@ fn wait_for_a_load(
 	name: u32,
 ) -> Result<(), String> {
 	loads.waiting.insert(me, name);
-	crate::sync::wait_interruptibly(&MODULE_LOADS.1, loads, None, |loads| {
+	crate::sync::wait_interruptibly(&MODULE_LOADS.1, &MODULE_LOADS.0, loads, None, None, |loads| {
 		loads.waiting.remove(&me);
 	})
+	.map(|_| ())
 	.map_err(|()| INTERRUPTED.to_owned())
 }
 
@@ -616,16 +619,16 @@ pub unsafe extern "C" fn pon_import_star(module: *mut PyObject) -> *mut PyObject
 /// for any other layout (subclasses included — stdlib `__all__` is always
 /// exact).  A copy, not a borrow: the star-import caller re-enters runtime
 /// code between elements, which may reallocate a list's storage.
-fn sequence_items(object: *mut PyObject) -> Option<Vec<*mut PyObject>> {
+fn sequence_items(object: *mut PyObject) -> Option<Rooted<*mut PyObject>> {
 	// SAFETY: `exact_*_slice` guards the concrete storage layout before the
 	// slices are copied; the star-import caller re-enters runtime code between
 	// elements, which may reallocate a list's storage.
 	unsafe {
 		if let Some(items) = crate::abi::seq::exact_tuple_slice(object) {
-			return Some(items.to_vec());
+			return Some(items.to_vec().into());
 		}
-		if let Some(items) = crate::abi::seq::exact_list_slice(object) {
-			return Some(items.to_vec());
+		if let Some(items) = crate::abi::seq::exact_list_items(object) {
+			return Some(items);
 		}
 	}
 	None

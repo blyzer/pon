@@ -13,6 +13,7 @@ use crate::{
 	abi::{self, pon_const_int, pon_const_str, pon_make_function},
 	intern::intern,
 	object::{PyObject, PyType},
+	rooted::Rooted,
 	types::{
 		bytearray_ as bytearray_type, bytes_ as bytes_type,
 		exc::{ExceptionKind, PyBaseException},
@@ -476,7 +477,7 @@ fn unary_fd_call(
 		Ok(fd) => fd,
 		Err(error) => return error,
 	};
-	if unsafe { call(fd) } != 0 {
+	if crate::sync::blocking(|| unsafe { call(fd) }) != 0 {
 		return raise_errno();
 	}
 	unsafe { abi::pon_none() }
@@ -550,7 +551,10 @@ fn cc_byte(object: *mut PyObject) -> Result<libc::cc_t, *mut PyObject> {
 		.map_err(|_| raise_value_error("byte must be in range(0, 256)"))
 }
 
-fn sequence_items(object: *mut PyObject, what: &str) -> Result<Vec<*mut PyObject>, *mut PyObject> {
+fn sequence_items(
+	object: *mut PyObject,
+	what: &str,
+) -> Result<Rooted<*mut PyObject>, *mut PyObject> {
 	let object = crate::tag::untag_arg(object);
 	if object.is_null() {
 		return Err(ptr::null_mut());
@@ -558,11 +562,11 @@ fn sequence_items(object: *mut PyObject, what: &str) -> Result<Vec<*mut PyObject
 	match unsafe { crate::types::dict::type_name(object) } {
 		Some("list") => {
 			let list = unsafe { &*object.cast::<crate::types::list::PyList>() };
-			Ok(unsafe { list.as_slice() }.to_vec())
+			Ok(unsafe { list.as_slice() }.to_vec().into())
 		},
 		Some("tuple") => {
 			let tuple = unsafe { &*object.cast::<crate::types::tuple::PyTuple>() };
-			Ok(unsafe { tuple.as_slice() }.to_vec())
+			Ok(unsafe { tuple.as_slice() }.to_vec().into())
 		},
 		_ => Err(raise_type_error(&format!("{what} must be a sequence"))),
 	}

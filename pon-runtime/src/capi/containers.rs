@@ -5,9 +5,8 @@ use core::{
 	mem, ptr,
 };
 use std::{
-	collections::HashMap,
 	panic::{AssertUnwindSafe, catch_unwind},
-	sync::{LazyLock, Mutex},
+	sync::LazyLock,
 };
 
 use num_bigint::Sign;
@@ -19,6 +18,7 @@ use crate::{
 	abi,
 	intern::intern,
 	object::{PyMappingMethods, PyObject, PyObjectHeader, PyType},
+	rooted::Rooted,
 	thread_state::{pon_err_clear, pon_err_occurred},
 	types::{dict, dict::DictEntry, exc::ExceptionKind, frozenset, list, set_, tuple, type_},
 };
@@ -179,12 +179,6 @@ pub(crate) fn build() -> PyPonCapiContainers {
 		dict_set_default:         capi_dict_set_default,
 	}
 }
-
-type DictNextKey = (usize, usize);
-type DictNextSnapshot = Vec<(usize, usize)>;
-
-static DICT_NEXT_SNAPSHOTS: LazyLock<Mutex<HashMap<DictNextKey, DictNextSnapshot>>> =
-	LazyLock::new(|| Mutex::new(HashMap::new()));
 
 const TYPE_ID_DICT_PROXY: TypeId = TypeId(112);
 
@@ -562,6 +556,7 @@ unsafe extern "C" fn capi_list_set_item(
 			super::unpin_object(original_item);
 			return status_type_error("expected list object");
 		};
+		let _guard = crate::sync::begin_critical_section(list);
 		let index = match checked_index(index, storage.len, "list") {
 			Ok(index) => index,
 			Err(_) => {
@@ -569,7 +564,6 @@ unsafe extern "C" fn capi_list_set_item(
 				return -1;
 			},
 		};
-		let _guard = crate::sync::begin_critical_section(list);
 		unsafe { crate::sync::store_heap_pointer(storage.items.add(index), item) };
 		super::unpin_object(original_item);
 		0
@@ -794,6 +788,7 @@ fn dict_get_result(
 	if unsafe { type_::is_class_dict_view(dict) } {
 		unsafe { type_::class_dict_view_get_item(dict, key) }
 	} else {
+		let _guard = crate::sync::begin_critical_section(dict);
 		unsafe { dict::dict_get(dict, key) }
 	}
 }
@@ -815,6 +810,7 @@ fn dict_remove_capi(dict: *mut PyObject, key: *mut PyObject) -> Result<bool, Str
 	if unsafe { type_::is_class_dict_view(dict) } {
 		unsafe { type_::class_dict_view_del_item(dict, key) }
 	} else {
+		let _guard = crate::sync::begin_critical_section(dict);
 		unsafe { dict::dict_remove(dict, key).map(|removed| removed.is_some()) }
 	}
 }
@@ -823,11 +819,12 @@ fn dict_contains_capi(dict: *mut PyObject, key: *mut PyObject) -> Result<bool, S
 	if unsafe { type_::is_class_dict_view(dict) } {
 		unsafe { type_::class_dict_view_contains(dict, key) }
 	} else {
+		let _guard = crate::sync::begin_critical_section(dict);
 		unsafe { dict::dict_contains(dict, key) }
 	}
 }
 
-fn dict_entries_snapshot_capi(dict: *mut PyObject) -> Result<Vec<DictEntry>, String> {
+fn dict_entries_snapshot_capi(dict: *mut PyObject) -> Result<Rooted<DictEntry>, String> {
 	if unsafe { type_::is_class_dict_view(dict) } {
 		unsafe { type_::class_dict_view_entries_snapshot(dict) }
 	} else {
@@ -927,6 +924,98 @@ fn dict_projection_list(dict: *mut PyObject, projection: DictProjection) -> *mut
 	unsafe { abi::seq::pon_build_list(values.as_mut_ptr(), values.len()) }
 }
 
+/// One `PyDict_Next` loop over the keys the dict had at its start.
+///
+/// The addresses only identify keys. They are never read through, so an
+/// abandoned loop keeps nothing alive.
+struct DictIteration {
+	/// Stored in the upper half of `*pos`.
+	token:   usize,
+	/// Address of the cursor. Starting over with it on the same dict ends the
+	/// loop.
+	pos:     usize,
+	dict:    usize,
+	/// Key address and hash, or interned name and 0 for a class dict view.
+	keys:    Vec<(usize, isize)>,
+	/// The dict's version when `keys` was copied. Unused for a class dict view.
+	version: u64,
+}
+
+/// Loops that have not reached the end. An extension can abandon one, so only
+/// the newest are kept.
+static DICT_ITERATIONS: std::sync::Mutex<Vec<DictIteration>> = std::sync::Mutex::new(Vec::new());
+const MAX_DICT_ITERATIONS: usize = 4096;
+/// Bounds what code that only looks at the first entry of many dicts leaves.
+const MAX_DICT_ITERATIONS_PER_CURSOR: usize = 64;
+
+fn dict_iterations() -> std::sync::MutexGuard<'static, Vec<DictIteration>> {
+	DICT_ITERATIONS
+		.lock()
+		.unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Starts a loop and returns its token.
+fn begin_dict_iteration(dict: *mut PyObject, pos: *mut isize) -> Option<usize> {
+	static NEXT_TOKEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+	let (keys, version) = if unsafe { type_::is_class_dict_view(dict) } {
+		let names = unsafe { type_::class_dict_view_names(dict) }.ok()?;
+		(names.into_iter().map(|name| (name as usize, 0)).collect(), 0)
+	} else {
+		let _guard = crate::sync::begin_critical_section(dict);
+		let storage = unsafe { dict::dict_ref(dict) }.ok()?;
+		let keys = storage
+			.entries
+			.iter()
+			.map(|entry| (entry.key as usize, entry.hash))
+			.collect();
+		(keys, storage.version)
+	};
+	let token = NEXT_TOKEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 0x7fff_ffff + 1;
+	let mut iterations = dict_iterations();
+	let (pos, dict) = (pos as usize, dict as usize);
+	iterations.retain(|iteration| (iteration.pos, iteration.dict) != (pos, dict));
+	let mut same_cursor = iterations
+		.iter()
+		.enumerate()
+		.filter(|(_, iteration)| iteration.pos == pos)
+		.map(|(index, _)| index);
+	let oldest = same_cursor.next();
+	if same_cursor.count() + 1 >= MAX_DICT_ITERATIONS_PER_CURSOR {
+		iterations.remove(oldest.unwrap_or(0));
+	} else if iterations.len() == MAX_DICT_ITERATIONS {
+		iterations.remove(0);
+	}
+	iterations.push(DictIteration { token, pos, dict, keys, version });
+	Some(token)
+}
+
+enum IteratedKey {
+	/// Key address, hash and dict version.
+	Key(usize, isize, u64),
+	End,
+	/// Newer loops pushed this one out.
+	Unknown,
+}
+
+/// The key at `index` of the loop `token`, which ends if there is none.
+fn iterated_key(token: usize, index: usize) -> IteratedKey {
+	let mut iterations = dict_iterations();
+	let Some(position) = iterations
+		.iter()
+		.rposition(|iteration| iteration.token == token)
+	else {
+		return IteratedKey::Unknown;
+	};
+	let iteration = &iterations[position];
+	if let Some(&(key, hash)) = iteration.keys.get(index) {
+		return IteratedKey::Key(key, hash, iteration.version);
+	}
+	iterations.remove(position);
+	IteratedKey::End
+}
+
+/// Visits the entries the dict had at the start, except those removed since,
+/// with their current values. An extension may change the dict meanwhile.
 unsafe extern "C" fn capi_dict_next(
 	dict: *mut PyObject,
 	pos: *mut isize,
@@ -942,43 +1031,68 @@ unsafe extern "C" fn capi_dict_next(
 		if cursor < 0 {
 			return 0;
 		}
-		let snapshot_key = (dict as usize, pos as usize);
-		let mut snapshots = DICT_NEXT_SNAPSHOTS
-			.lock()
-			.expect("dict next snapshot lock poisoned");
-		if cursor == 0 {
-			let entries = match dict_entries_snapshot_capi(dict) {
-				Ok(entries) => entries,
-				Err(_) => return 0,
+		let class_view = unsafe { type_::is_class_dict_view(dict) };
+		let (token, mut index) = if cursor != 0 {
+			(cursor as usize >> 32, cursor as usize & u32::MAX as usize)
+		} else {
+			let Some(token) = begin_dict_iteration(dict, pos) else {
+				return 0;
 			};
-			snapshots.insert(
-				snapshot_key,
-				entries
-					.into_iter()
-					.map(|entry| (entry.key as usize, entry.value as usize))
-					.collect(),
-			);
-		}
-		let Some(snapshot) = snapshots.get(&snapshot_key) else {
+			(token, 0)
+		};
+		let entry = if class_view {
+			loop {
+				let iterated = iterated_key(token, index);
+				index += 1;
+				let entry = match iterated {
+					IteratedKey::End => return 0,
+					IteratedKey::Unknown => {
+						let Ok(entries) = dict_entries_snapshot_capi(dict) else {
+							return 0;
+						};
+						break entries.get(index - 1).copied();
+					},
+					IteratedKey::Key(name, ..) => unsafe {
+						type_::class_dict_view_entry(dict, name as u32)
+					},
+				};
+				match entry {
+					Ok(Some(entry)) => break Some(entry),
+					Ok(None) => {},
+					Err(_) => return 0,
+				}
+			}
+		} else {
+			loop {
+				let iterated = iterated_key(token, index);
+				let _guard = crate::sync::begin_critical_section(dict);
+				let Ok(storage) = (unsafe { dict::dict_ref(dict) }) else {
+					return 0;
+				};
+				index += 1;
+				let position = match iterated {
+					IteratedKey::End => return 0,
+					IteratedKey::Unknown => break storage.entries.get(index - 1).copied(),
+					IteratedKey::Key(_, _, version) if storage.version == version => Some(index - 1),
+					IteratedKey::Key(key, hash, _) => {
+						dict::position_of_key(storage, key as *mut PyObject, hash)
+					},
+				};
+				if let Some(position) = position {
+					break Some(storage.entries[position]);
+				}
+			}
+		};
+		let Some(entry) = entry else {
 			return 0;
 		};
-		let index = cursor as usize;
-		if index >= snapshot.len() {
-			snapshots.remove(&snapshot_key);
-			return 0;
-		}
-		let (key, value) = snapshot[index];
-		let should_clear = index + 1 >= snapshot.len();
 		if !key_out.is_null() {
-			unsafe { *key_out = key as *mut PyObject };
+			unsafe { *key_out = entry.key };
 		}
 		if !value_out.is_null() {
-			unsafe { *value_out = value as *mut PyObject };
+			unsafe { *value_out = entry.value };
 		}
-		unsafe { *pos = cursor + 1 };
-		if should_clear {
-			snapshots.remove(&snapshot_key);
-		}
+		unsafe { *pos = (token << 32 | index) as isize };
 		1
 	})
 }
@@ -1022,7 +1136,7 @@ unsafe extern "C" fn capi_dict_merge(
 
 fn merge_entries(
 	dict: *mut PyObject,
-	entries: Result<Vec<DictEntry>, String>,
+	entries: Result<Rooted<DictEntry>, String>,
 	override_existing: bool,
 ) -> c_int {
 	let entries = match entries {
@@ -1079,6 +1193,7 @@ unsafe extern "C" fn capi_dict_clear(dict: *mut PyObject) {
 			}
 			return;
 		}
+		let _guard = crate::sync::begin_critical_section(dict);
 		if let Err(message) = unsafe { dict::dict_clear(dict) } {
 			let _ = type_error(&message);
 		}
@@ -1298,7 +1413,7 @@ unsafe extern "C" fn capi_set_new(iterable: *mut PyObject) -> *mut PyObject {
 			Ok(values) => values,
 			Err(message) => return abi::return_null_with_error(message),
 		};
-		for value in &mut values {
+		for value in values.iter_mut() {
 			*value = crate::tag::untag_arg(normalize_object_arg(*value));
 		}
 		unsafe { abi::map::pon_build_set(values.as_mut_ptr(), values.len()) }

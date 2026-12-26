@@ -7,7 +7,6 @@ use core::{
 	ffi::{c_char, c_int},
 	ptr,
 };
-use std::io::Write;
 
 use super::{
 	c_string,
@@ -525,10 +524,10 @@ pub(crate) unsafe extern "C" fn write_unraisable(object: *mut PyObject) {
 	};
 	let pending_text = pending.and_then(|exception| abi::format_object_for_print(exception).ok());
 	match (subject, pending_text) {
-		(Some(subject), Some(pending)) => eprintln!("Exception ignored in: {subject}: {pending}"),
-		(Some(subject), None) => eprintln!("Exception ignored in: {subject}: {diagnostic}"),
-		(None, Some(pending)) => eprintln!("Exception ignored: {pending}"),
-		(None, None) => eprintln!("Exception ignored: {diagnostic}"),
+		(Some(subject), Some(pending)) => crate::sys::report(&format!("Exception ignored in: {subject}: {pending}")),
+		(Some(subject), None) => crate::sys::report(&format!("Exception ignored in: {subject}: {diagnostic}")),
+		(None, Some(pending)) => crate::sys::report(&format!("Exception ignored: {pending}")),
+		(None, None) => crate::sys::report(&format!("Exception ignored: {diagnostic}")),
 	}
 	pon_err_clear();
 }
@@ -617,10 +616,7 @@ unsafe extern "C" fn capi_err_print_ex(set_sys_last_vars: c_int) {
 				.and_then(|exception| abi::format_object_for_print(exception).ok())
 		})
 		.unwrap_or_else(|| "uncaught exception without diagnostic".to_owned());
-	let mut stderr = std::io::stderr().lock();
-	let _ = writeln!(stderr, "Traceback (most recent call last):");
-	let _ = writeln!(stderr, "{message}");
-	let _ = stderr.flush();
+	crate::sys::report(&format!("Traceback (most recent call last):\n{message}"));
 	pon_err_clear();
 }
 

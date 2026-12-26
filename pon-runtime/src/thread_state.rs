@@ -72,17 +72,17 @@ impl DiagnosticMessage {
 #[derive(Debug)]
 pub struct PonThreadState {
 	/// Current exception object.  Non-null means an error is pending.
-	pub current_exc:           *mut PyObject,
+	pub current_exc:            *mut PyObject,
 	/// Python frame stack roots for later traceback, generators, and GC
 	/// integration.
-	pub frame_stack:           Vec<*mut PyFrame>,
+	pub frame_stack:            Vec<*mut PyFrame>,
 	/// Active exception-handler chain, innermost handler last.
-	pub handler_chain:         Vec<HandlerInfo>,
+	pub handler_chain:          Vec<HandlerInfo>,
 	/// Saved exception states for `finally`, generators, and exception-group
 	/// flows.
-	pub exception_state_stack: Vec<*mut PyObject>,
+	pub exception_state_stack:  Vec<*mut PyObject>,
 	/// Active `except*` dispatcher frames, innermost handler last.
-	pub exc_star_stack:        Vec<ExcStarFrame>,
+	pub exc_star_stack:         Vec<ExcStarFrame>,
 	/// Exception most recently caught by a live handler in the current frame
 	/// context (CPython's `exc_info->exc_value`, the `sys.exception()`
 	/// source).  Parked by the handler-entry helpers (`pon_match_exc`,
@@ -93,26 +93,28 @@ pub struct PonThreadState {
 	/// the `except` BLOCK exits; pon resets when the catching FRAME returns,
 	/// so same-frame reads after the block still see the last caught
 	/// exception.
-	pub handled_exc:           *mut PyObject,
+	pub handled_exc:            *mut PyObject,
 	/// Call-boundary save stack for [`Self::handled_exc`] (innermost last).
 	/// Lives here rather than in guard locals so saved exceptions stay
 	/// visible to the precise GC root scan.
-	pub handled_exc_saves:     Vec<*mut PyObject>,
+	pub handled_exc_saves:      Vec<*mut PyObject>,
 	/// Conservative stack-base capture for stop-the-world collection.
-	pub stack_base:            *mut u8,
+	pub stack_base:             *mut u8,
 	/// Approximate top frame/stack pointer recorded when entering a GC-safe
 	/// region.
-	pub stack_top_fp:          *mut u8,
+	pub stack_top_fp:           *mut u8,
 	/// In-flight Python call roots mirrored out of TLS for cross-thread GC.
-	pub current_call_roots:    Vec<GcCallRoots>,
+	pub current_call_roots:     Vec<GcCallRoots>,
 	/// In-flight helper-frame call operands mirrored out of TLS for cross-thread
 	/// GC.
-	pub helper_call_roots:     Vec<GcCallRoots>,
+	pub helper_call_roots:      Vec<GcCallRoots>,
 	/// Helper-owned heap buffers that must stay rooted across re-entry.
-	pub scoped_root_sources:   Vec<ScopedRootSourceEntry>,
+	pub scoped_root_sources:    Vec<ScopedRootSourceEntry>,
 	/// Nested GC-safe-region depth for the current thread.
-	gc_safe_region_depth:      usize,
-	diagnostic_message:        Option<DiagnosticMessage>,
+	gc_safe_region_depth:       usize,
+	/// Callee-saved registers at the outermost region entry: more roots.
+	pub(crate) saved_registers: crate::sync::SavedRegisters,
+	diagnostic_message:         Option<DiagnosticMessage>,
 }
 
 unsafe impl Send for PonThreadState {}
@@ -133,6 +135,7 @@ impl Default for PonThreadState {
 			helper_call_roots:     Vec::new(),
 			scoped_root_sources:   Vec::new(),
 			gc_safe_region_depth:  0,
+			saved_registers:       Default::default(),
 			diagnostic_message:    None,
 		}
 	}
@@ -200,9 +203,14 @@ impl PonThreadState {
 	}
 
 	/// Marks this thread as being in a GC-safe region.
-	pub fn enter_gc_safe_region(&mut self, stack_top_fp: *mut u8) {
+	pub(crate) fn enter_gc_safe_region(
+		&mut self,
+		stack_top_fp: *mut u8,
+		registers: crate::sync::SavedRegisters,
+	) {
 		if self.gc_safe_region_depth == 0 {
 			self.stack_top_fp = stack_top_fp;
+			self.saved_registers = registers;
 		}
 		self.gc_safe_region_depth = self.gc_safe_region_depth.saturating_add(1);
 	}
@@ -426,12 +434,12 @@ mod tests {
 		assert_eq!(state.gc_safe_region_depth(), 0);
 		assert!(state.stack_top_fp.is_null());
 
-		state.enter_gc_safe_region(first_stack_top);
+		state.enter_gc_safe_region(first_stack_top, Default::default());
 		assert!(state.in_gc_safe_region());
 		assert_eq!(state.gc_safe_region_depth(), 1);
 		assert_eq!(state.stack_top_fp, first_stack_top);
 
-		state.enter_gc_safe_region(second_stack_top);
+		state.enter_gc_safe_region(second_stack_top, Default::default());
 		assert!(state.in_gc_safe_region());
 		assert_eq!(state.gc_safe_region_depth(), 2);
 		assert_eq!(state.stack_top_fp, first_stack_top);

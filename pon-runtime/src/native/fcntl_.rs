@@ -117,7 +117,7 @@ unsafe extern "C" fn fcntl_flock(argv: *mut *mut PyObject, argc: usize) -> *mut 
 	};
 	loop {
 		// SAFETY: Plain syscall; the kernel validates the descriptor.
-		if unsafe { libc::flock(fd, operation) } == 0 {
+		if crate::sync::blocking(|| unsafe { libc::flock(fd, operation) }) == 0 {
 			return unsafe { crate::abi::pon_none() };
 		}
 		let errno = std::io::Error::last_os_error()
@@ -148,7 +148,7 @@ unsafe extern "C" fn fcntl_fcntl(argv: *mut *mut PyObject, argc: usize) -> *mut 
 	};
 	if let Some(bytes) = bytes_like(arg) {
 		let mut buffer = bytes.to_vec();
-		let result = unsafe { libc::fcntl(fd, cmd, buffer.as_mut_ptr()) };
+		let result = crate::sync::blocking(|| unsafe { libc::fcntl(fd, cmd, buffer.as_mut_ptr()) });
 		if result < 0 {
 			return super::os::raise_errno(last_errno(), None);
 		}
@@ -180,7 +180,7 @@ unsafe extern "C" fn fcntl_ioctl(argv: *mut *mut PyObject, argc: usize) -> *mut 
 		Err(_) => return raise_value_error("request is out of range"),
 	};
 	let Some(&arg) = args.get(2) else {
-		let result = unsafe { libc::ioctl(fd, request) };
+		let result = crate::sync::blocking(|| unsafe { libc::ioctl(fd, request) });
 		return fcntl_result(result);
 	};
 	let mutate = match args.get(3).copied() {
@@ -195,26 +195,27 @@ unsafe extern "C" fn fcntl_ioctl(argv: *mut *mut PyObject, argc: usize) -> *mut 
 	if !raw.is_null() && !crate::tag::is_small_int(raw) {
 		let ty = unsafe { (*raw).ob_type };
 		if bytearray_type::is_bytearray_type(ty) {
-			let bytearray = unsafe { &mut *raw.cast::<bytearray_type::PyByteArray>() };
-			let result = unsafe { libc::ioctl(fd, request, bytearray.as_mut_slice().as_mut_ptr()) };
+			// Not in place: other threads can change it meanwhile.
+			let bytearray = raw.cast::<bytearray_type::PyByteArray>();
+			let mut buffer = unsafe { (*bytearray).as_slice() }.to_vec();
+			let result =
+				crate::sync::blocking(|| unsafe { libc::ioctl(fd, request, buffer.as_mut_ptr()) });
 			if result < 0 {
 				return super::os::raise_errno(last_errno(), None);
 			}
-			return if mutate {
-				unsafe { pon_const_int(i64::from(result)) }
-			} else {
-				unsafe {
-					crate::abi::str_::pon_const_bytes(
-						bytearray.as_slice().as_ptr(),
-						bytearray.as_slice().len(),
-					)
-				}
-			};
+			if !mutate {
+				return unsafe { crate::abi::str_::pon_const_bytes(buffer.as_ptr(), buffer.len()) };
+			}
+			let target = unsafe { (*bytearray).as_mut_slice() };
+			let len = target.len().min(buffer.len());
+			target[..len].copy_from_slice(&buffer[..len]);
+			return unsafe { pon_const_int(i64::from(result)) };
 		}
 	}
 	if let Some(bytes) = bytes_like(arg) {
 		let mut buffer = bytes.to_vec();
-		let result = unsafe { libc::ioctl(fd, request, buffer.as_mut_ptr()) };
+		let result =
+			crate::sync::blocking(|| unsafe { libc::ioctl(fd, request, buffer.as_mut_ptr()) });
 		if result < 0 {
 			return super::os::raise_errno(last_errno(), None);
 		}
@@ -224,7 +225,7 @@ unsafe extern "C" fn fcntl_ioctl(argv: *mut *mut PyObject, argc: usize) -> *mut 
 		Ok(value) => value,
 		Err(raised) => return raised,
 	};
-	let result = unsafe { libc::ioctl(fd, request, value) };
+	let result = crate::sync::blocking(|| unsafe { libc::ioctl(fd, request, value) });
 	fcntl_result(result)
 }
 
@@ -282,7 +283,7 @@ unsafe extern "C" fn fcntl_lockf(argv: *mut *mut PyObject, argc: usize) -> *mut 
 		l_whence: whence as libc::c_short,
 	};
 	loop {
-		let result = unsafe { libc::fcntl(fd, cmd, &mut lock) };
+		let result = crate::sync::blocking(|| unsafe { libc::fcntl(fd, cmd, &mut lock) });
 		if result == 0 {
 			return unsafe { crate::abi::pon_none() };
 		}

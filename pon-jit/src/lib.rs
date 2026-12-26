@@ -135,6 +135,7 @@ impl JitEngine {
 	/// Runtime name ids are created with [`NameMap::from_ir_module`], never by
 	/// passing source-local IR name ids directly to runtime helpers.
 	pub fn compile(&mut self, ir_module: &IrModule) -> Result<MainFn, JitError> {
+		let _compiling = pon_runtime::sync::compiling();
 		let helpers = declare_helpers(&mut self.module)?;
 		let func_ids = self.declare_ir_functions(ir_module)?;
 		let names = NameMap::from_ir_module(ir_module);
@@ -287,7 +288,10 @@ pub fn compile_source_to_module(
 		return Err(JitError::RuntimeInit(runtime_message()));
 	}
 
-	let ir_module = lower_source(source).map_err(|error| JitError::Lower(error.to_string()))?;
+	let ir_module = {
+		let _compiling = pon_runtime::sync::compiling();
+		lower_source(source).map_err(|error| JitError::Lower(error.to_string()))?
+	};
 	let mut engine = JitEngine::new();
 	let main = engine.compile(&ir_module)?;
 	Ok(DynExecHandle { engine, main, filename: filename.to_owned(), mode: mode.to_owned() })

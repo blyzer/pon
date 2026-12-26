@@ -364,7 +364,9 @@ unsafe extern "C" fn poll_poll_method(argv: *mut *mut PyObject, argc: usize) -> 
 		.map(|entry| libc::pollfd { fd: entry.fd, events: entry.events, revents: 0 })
 		.collect::<Vec<_>>();
 	// SAFETY: `pfds` is either empty or a writable pollfd array.
-	let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
+	let rc = crate::sync::blocking(|| unsafe {
+		libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout)
+	});
 	if rc < 0 {
 		return raise_errno(last_errno());
 	}
@@ -457,9 +459,9 @@ unsafe extern "C" fn select_select(argv: *mut *mut PyObject, argc: usize) -> *mu
 		.as_mut()
 		.map_or(ptr::null_mut(), |timeout| timeout as *mut libc::timeval);
 	// SAFETY: fd_sets are initialized and timeout points to live storage or NULL.
-	let rc = unsafe {
+	let rc = crate::sync::blocking(|| unsafe {
 		libc::select(max_fd + 1, &mut read_set, &mut write_set, &mut except_set, timeout_ptr)
-	};
+	});
 	if rc < 0 {
 		return raise_errno(last_errno());
 	}

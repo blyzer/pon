@@ -17,6 +17,7 @@ use crate::{
 	gcroot::HeldRoots,
 	intern::intern,
 	object::{PyObject, PyObjectHeader, PyType},
+	rooted::Rooted,
 	thread_state::{pon_err_clear, pon_err_message, pon_err_occurred, pon_err_set},
 	types::{bytearray_, bytes_, exc::ExceptionKind, memoryview, method, type_},
 };
@@ -2444,7 +2445,7 @@ unsafe extern "C" fn io_base_readlines_method(
 	if iterator.is_null() {
 		return ptr::null_mut();
 	}
-	let mut lines: Vec<*mut PyObject> = Vec::new();
+	let mut lines: Rooted<*mut PyObject> = Rooted::new();
 	let mut collected = 0i64;
 	loop {
 		// SAFETY: `iterator` is live; NULL return distinguishes exhaustion via
@@ -2759,6 +2760,7 @@ fn pending_not_implemented_cleared() -> bool {
 	}
 }
 
+/// Lets a raw object read once. The result can be longer than `len`.
 fn raw_readinto_once(raw: *mut PyObject, len: usize) -> Result<Option<Vec<u8>>, FileOpError> {
 	if len == 0 {
 		return Ok(Some(Vec::new()));
@@ -2769,40 +2771,30 @@ fn raw_readinto_once(raw: *mut PyObject, len: usize) -> Result<Option<Vec<u8>>, 
 		out.truncate(count);
 		return Ok(Some(out));
 	}
+	// Python code can keep a reference to it, so it is the collector's to free.
 	let temp = temp_bytearray(len);
-	let temp_obj = temp.cast::<PyObject>();
-	let mut argv = [temp_obj];
+	let mut argv = [temp.cast::<PyObject>()];
 	let result = match call_object_method(raw, "readinto", &mut argv) {
 		Ok(result) => result,
-		Err(_) if pending_not_implemented_cleared() => {
-			unsafe {
-				let _ = Box::from_raw(temp);
-			}
-			return Ok(None);
-		},
-		Err(_) => {
-			unsafe {
-				let _ = Box::from_raw(temp);
-			}
-			return Err(FileOpError::Pending);
-		},
+		Err(_) if pending_not_implemented_cleared() => return Ok(None),
+		Err(_) => return Err(FileOpError::Pending),
 	};
 	if is_none(result) {
-		unsafe {
-			let _ = Box::from_raw(temp);
-		}
 		return Ok(Some(Vec::new()));
 	}
 	let count = object_to_usize_count(result, "readinto")?;
-	let out = {
-		let bytearray = unsafe { &*temp };
-		let count = count.min(bytearray.bytes.len());
-		bytearray.bytes[..count].to_vec()
-	};
-	unsafe {
-		let _ = Box::from_raw(temp);
+	// SAFETY: `argv` kept it alive.
+	let bytes = unsafe { &(*argv[0].cast::<bytearray_::PyByteArray>()).bytes };
+	// CPython passes its whole buffer, 128 KiB by default. `buffer[:n] = data`,
+	// which fits there, makes this one longer.
+	let limit = len.max(bytes.len());
+	if count > limit {
+		return Err(FileOpError::Io(format!(
+			"OSError: raw readinto() returned invalid length {count} (should have been between 0 and \
+			 {limit})"
+		)));
 	}
-	Ok(Some(out))
+	Ok(Some(bytes[..count.min(bytes.len())].to_vec()))
 }
 
 fn raw_read_bytes(raw: *mut PyObject, size: Option<usize>) -> Result<Vec<u8>, FileOpError> {
@@ -3070,6 +3062,18 @@ fn set_buffered_peek(receiver: *mut PyObject, bytes: &[u8]) -> Result<(), FileOp
 	set_object_attr(receiver, "_pon_peek", object).map_err(|_| FileOpError::Pending)
 }
 
+/// Moves the raw object back to where the Python code is: it can be ahead by
+/// what `_pon_peek` holds.
+fn drop_buffered_peek(receiver: *mut PyObject, raw: *mut PyObject) -> Result<(), FileOpError> {
+	let ahead = buffered_peek_bytes(receiver).len();
+	if ahead != 0 {
+		call_object_method(raw, "seek", &mut [py_int(-(ahead as i64)), py_int(1)])
+			.map_err(|_| FileOpError::Pending)?;
+		set_buffered_peek(receiver, &[])?;
+	}
+	Ok(())
+}
+
 fn buffered_read_bytes(
 	receiver: *mut PyObject,
 	size: Option<usize>,
@@ -3095,6 +3099,10 @@ fn buffered_read_bytes(
 			}
 			let mut rest = raw_read_bytes(raw, Some(size - out.len()))?;
 			out.append(&mut rest);
+			if out.len() > size {
+				set_buffered_peek(receiver, &out[size..])?;
+				out.truncate(size);
+			}
 			Ok(out)
 		},
 		None => {
@@ -3217,6 +3225,8 @@ fn writable_buffer_parts(
 	}
 	let ty = unsafe { (*target).ob_type };
 	if bytearray_::is_bytearray_type(ty) {
+		// Another thread can resize it while this one waits for data.
+		crate::types::memoryview::mark_viewed(target);
 		let bytearray = unsafe { &mut *target.cast::<bytearray_::PyByteArray>() };
 		return Ok((bytearray.bytes.as_mut_ptr(), bytearray.bytes.len()));
 	}
@@ -3287,6 +3297,12 @@ unsafe extern "C" fn buffered_write_method(argv: *mut *mut PyObject, argc: usize
 		Ok(raw) => raw,
 		Err(error) => return error,
 	};
+	// The two objects of a `BufferedRWPair` have no common position.
+	if optional_object_attr(args[0], "_pon_writer").is_none()
+		&& let Err(error) = drop_buffered_peek(args[0], raw)
+	{
+		return raise_file_op_error(error);
+	}
 	match raw_write_bytes(raw, &bytes) {
 		Ok(_) => unsafe { abi::pon_const_int(bytes.len() as i64) },
 		Err(error) => raise_file_op_error(error),
@@ -3379,13 +3395,21 @@ unsafe extern "C" fn buffered_seek_method(argv: *mut *mut PyObject, argc: usize)
 			args.len() - 1
 		));
 	}
-	if let Err(error) = set_buffered_peek(args[0], &[]) {
-		return raise_file_op_error(error);
-	}
 	let raw = match buffered_raw(args[0], false).or_else(|_| buffered_raw(args[0], true)) {
 		Ok(raw) => raw,
 		Err(error) => return error,
 	};
+	let relative = args
+		.get(2)
+		.is_some_and(|&whence| expect_int(whence, "whence").is_ok_and(|whence| whence == 1));
+	let dropped = if relative {
+		drop_buffered_peek(args[0], raw)
+	} else {
+		set_buffered_peek(args[0], &[])
+	};
+	if let Err(error) = dropped {
+		return raise_file_op_error(error);
+	}
 	let mut forwarded: Vec<*mut PyObject> = args[1..].to_vec();
 	call_object_method(raw, "seek", &mut forwarded).unwrap_or_else(|error| error)
 }
@@ -3402,7 +3426,17 @@ unsafe extern "C" fn buffered_tell_method(argv: *mut *mut PyObject, argc: usize)
 		Ok(raw) => raw,
 		Err(error) => return error,
 	};
-	call_object_method(raw, "tell", &mut []).unwrap_or_else(|error| error)
+	let position = match call_object_method(raw, "tell", &mut []) {
+		Ok(position) => position,
+		Err(error) => return error,
+	};
+	match buffered_peek_bytes(args[0]).len() {
+		0 => position,
+		ahead => match expect_int(position, "raw tell() returned non-integer position") {
+			Ok(position) => py_int(position - ahead as i64),
+			Err(message) => raise_type_error(&message),
+		},
+	}
 }
 
 unsafe extern "C" fn buffered_flag_method(
@@ -4607,17 +4641,14 @@ pub(super) unsafe extern "C" fn builtin_input(
 		let Some(text) = (unsafe { type_::unicode_text(prompt) }) else {
 			return raise_type_error("input() prompt must be str");
 		};
-		let mut stdout = std::io::stdout().lock();
-		if write!(stdout, "{text}")
-			.and_then(|()| stdout.flush())
-			.is_err()
-		{
+		if crate::sys::write_stdio(crate::sys::Stdio::Out, text.as_bytes()).is_err() {
 			return raise_io_error("failed to write stdout");
 		}
 	}
 
 	let mut line = String::new();
-	finish_input_read(std::io::stdin().read_line(&mut line), &mut line)
+	let read = crate::sync::blocking(|| std::io::stdin().read_line(&mut line));
+	finish_input_read(read, &mut line)
 }
 
 /// `open()`'s first argument: a filesystem path or an existing file descriptor
@@ -4935,7 +4966,8 @@ fn open_host_file(path: &std::path::Path, mode: &OpenMode) -> Result<File, OpenE
 	options.truncate(mode.truncate);
 	options.create_new(mode.create_new);
 	let mut guard = crate::sync::BlockingRegionGuard::enter();
-	let opened = options.open(path);
+	// Opening a FIFO waits for its other end.
+	let opened = crate::sync::blocking(|| options.open(path));
 	if let Err(message) = guard.leave() {
 		return Err(OpenError::Io(format!("OSError: {message}")));
 	}
@@ -5374,7 +5406,7 @@ unsafe extern "C" fn file_readlines_method(argv: *mut *mut PyObject, argc: usize
 	let Some(file) = (unsafe { as_file(args[0]) }) else {
 		return raise_type_error("readlines() receiver is not a native file");
 	};
-	let mut lines = Vec::new();
+	let mut lines = Rooted::new();
 	let mut total = 0_usize;
 	loop {
 		match read_line_raw(file, None) {
@@ -5393,7 +5425,7 @@ unsafe extern "C" fn file_readlines_method(argv: *mut *mut PyObject, argc: usize
 			Err(error) => return raise_file_op_error(error),
 		}
 	}
-	super::builtins_mod::alloc_list(lines)
+	super::builtins_mod::alloc_list(lines.into_vec())
 }
 
 unsafe extern "C" fn file_write_method(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {

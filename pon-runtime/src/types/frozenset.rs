@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 
 use crate::{
 	object::{PyNumberMethods, PyObject, PyObjectHeader, PySequenceMethods, PyType},
+	rooted::Rooted,
 	types::{
 		dict::type_name,
 		set_::{hash_set_element, insert_unique_entries, set_equal},
@@ -122,7 +123,12 @@ unsafe fn ensure_frozenset_buckets(object: *mut PyObject) -> Result<(), String> 
 		set.entries.clone()
 	};
 	let buckets = build_buckets(&entries)?;
-	unsafe { frozenset_mut(object)? }.buckets = buckets;
+	// Another thread may have built the table, and may be reading it.
+	let _guard = crate::sync::begin_critical_section(object);
+	let set = unsafe { frozenset_mut(object)? };
+	if set.buckets.is_empty() {
+		set.buckets = buckets;
+	}
 	Ok(())
 }
 
@@ -149,8 +155,8 @@ pub unsafe fn frozenset_mut(object: *mut PyObject) -> Result<&'static mut PyFroz
 }
 
 /// Returns a frozenset insertion-order snapshot.
-pub unsafe fn entries_snapshot(object: *mut PyObject) -> Result<Vec<*mut PyObject>, String> {
-	Ok(unsafe { frozenset_ref(object)? }.entries.clone())
+pub unsafe fn entries_snapshot(object: *mut PyObject) -> Result<Rooted<*mut PyObject>, String> {
+	Ok(unsafe { frozenset_ref(object)? }.entries.clone().into())
 }
 
 /// Builds a unique insertion-order element vector from arbitrary values.

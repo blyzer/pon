@@ -648,7 +648,8 @@ pub(super) fn make_module() -> Result<*mut PyObject, String> {
 	if name_obj.is_null() {
 		return Err("failed to allocate _colorize.__name__".to_owned());
 	}
-	let mut attrs = vec![(intern("__name__"), name_obj)];
+	// Rooted, because the imports below run Python code.
+	let mut attrs = crate::rooted::Rooted::from(vec![(intern("__name__"), name_obj)]);
 	for (fn_name, entry) in [
 		("can_colorize", can_colorize_entry as BuiltinFn),
 		("get_theme", get_theme_entry),
@@ -705,5 +706,5 @@ pub(super) fn make_module() -> Result<*mut PyObject, String> {
 			attrs.push((intern(attr_name), value));
 		}
 	}
-	install_module(name, attrs)
+	install_module(name, attrs.into_vec())
 }

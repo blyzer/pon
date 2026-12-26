@@ -15,6 +15,7 @@ use crate::{
 	abi::{pon_call, pon_make_function},
 	intern::intern,
 	object::PyObject,
+	rooted::Rooted,
 	thread_state::pon_err_set,
 };
 
@@ -64,6 +65,12 @@ pub fn run_exit_callbacks() {
 			.lock()
 			.unwrap_or_else(|poison| poison.into_inner()),
 	);
+	// Taking them out of the registry also took them out of its roots.
+	let _roots: Rooted<*mut PyObject> = callbacks
+		.iter()
+		.flat_map(|callback| core::iter::once(&callback.callable).chain(&callback.args))
+		.map(|&value| value as *mut PyObject)
+		.collect();
 	for callback in callbacks.into_iter().rev() {
 		let callable = callback.callable as *mut PyObject;
 		let mut args = callback
@@ -89,7 +96,6 @@ pub fn run_exit_callbacks() {
 /// (`Type: message`, see `sys.excepthook`) and clears the pending error so
 /// the remaining callbacks still run.
 fn report_ignored_exception() {
-	use std::io::Write;
 
 	let detail = crate::abi::exc::pending_exception_object().map(|value| {
 		// SAFETY: `pending_exception_object` returns a live heap exception.
@@ -109,12 +115,8 @@ fn report_ignored_exception() {
 		}
 	});
 	crate::thread_state::pon_err_clear();
-	let mut stderr = std::io::stderr().lock();
-	let _ = match detail {
-		Some(detail) => writeln!(stderr, "Exception ignored in atexit callback: {detail}"),
-		None => writeln!(stderr, "Exception ignored in atexit callback"),
-	};
-	let _ = stderr.flush();
+	let detail = detail.map_or_else(String::new, |detail| format!(": {detail}"));
+	crate::sys::report(&format!("Exception ignored in atexit callback{detail}"));
 }
 
 /// GC roots held by the registration table.  Consumed by

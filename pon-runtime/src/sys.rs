@@ -2,9 +2,16 @@
 
 use std::{
 	ffi::{CStr, c_char},
+	fs::File,
 	io::{self, Write},
+	mem::ManuallyDrop,
+	os::fd::FromRawFd,
 	panic::{AssertUnwindSafe, catch_unwind},
 	ptr,
+	sync::{
+		Mutex,
+		atomic::{AtomicPtr, Ordering},
+	},
 };
 
 use crate::{
@@ -75,6 +82,52 @@ pub unsafe extern "C" fn pon_io_flush_std() -> i32 {
 		Ok(Ok(())) => 0,
 		Ok(Err(message)) => return_minus_one_with_error(message),
 		Err(_) => return_minus_one_with_error("stdio flush panicked"),
+	}
+}
+
+/// Where [`write_stdio`] writes.
+#[derive(Clone, Copy)]
+pub(crate) enum Stdio {
+	Out = 1,
+	Err = 2,
+}
+
+/// Keeps the text of concurrent [`write_stdio`] calls apart. Each stream has
+/// its own lock: errors are reported even while a full stdout blocks. Null
+/// stands for the initial lock.
+static STDIO_LOCKS: [AtomicPtr<Mutex<()>>; 2] = [const { AtomicPtr::new(ptr::null_mut()) }; 2];
+
+/// Writes all of `text` in a blocking region: a full pipe can block for long.
+///
+/// This bypasses the handles of `std`. A child forked meanwhile would inherit
+/// their lock taken, and cannot replace it.
+pub(crate) fn write_stdio(stream: Stdio, text: &[u8]) -> io::Result<()> {
+	static INITIAL_LOCKS: [Mutex<()>; 2] = [const { Mutex::new(()) }; 2];
+	let index = stream as usize - 1;
+	crate::sync::blocking(|| {
+		// SAFETY: A lock that was stored is never freed.
+		let lock = unsafe { STDIO_LOCKS[index].load(Ordering::Acquire).as_ref() }
+			.unwrap_or(&INITIAL_LOCKS[index]);
+		let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+		// SAFETY: The descriptor is only borrowed: `ManuallyDrop` keeps it open.
+		let mut file = ManuallyDrop::new(unsafe { File::from_raw_fd(stream as i32) });
+		match file.write_all(text) {
+			// Without the stream, output is discarded, as by `std`.
+			Err(error) if error.raw_os_error() == Some(libc::EBADF) => Ok(()),
+			result => result,
+		}
+	})
+}
+
+/// Writes a diagnostic line to stderr. Nothing can be done about a failure.
+pub(crate) fn report(line: &str) {
+	let _ = write_stdio(Stdio::Err, format!("{line}\n").as_bytes());
+}
+
+/// Replaces the locks in a forked child: a thread of the parent may hold one.
+pub(crate) fn stdio_after_fork_in_child() {
+	for lock in &STDIO_LOCKS {
+		lock.store(Box::into_raw(Box::new(Mutex::new(()))), Ordering::Release);
 	}
 }
 

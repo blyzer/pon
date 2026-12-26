@@ -34,6 +34,7 @@ use crate::{
 	abstract_op::{self, BINARY_ADD, BINARY_MUL},
 	intern::intern,
 	object::PyObject,
+	rooted::Rooted,
 	thread_state::{pon_err_clear, thread_state_lock},
 	types::{
 		bool_, dict,
@@ -164,9 +165,9 @@ fn untag(object: *mut PyObject) -> *mut PyObject {
 }
 
 /// Collects the raw (untagged) argument window of a builtin call.
-unsafe fn arg_vec(argv: *mut *mut PyObject, argc: usize) -> Vec<*mut PyObject> {
+unsafe fn arg_vec(argv: *mut *mut PyObject, argc: usize) -> Rooted<*mut PyObject> {
 	if argv.is_null() {
-		return Vec::new();
+		return Rooted::new();
 	}
 	// SAFETY: The caller passes a live argv window of length argc.
 	let raw = unsafe { core::slice::from_raw_parts(argv, argc) };
@@ -1688,14 +1689,14 @@ unsafe extern "C" fn math_hypot(argv: *mut *mut PyObject, argc: usize) -> *mut P
 }
 
 /// Drains an iterable into a Vec of raw items.
-unsafe fn collect_items(object: *mut PyObject) -> Result<Vec<*mut PyObject>, *mut PyObject> {
+unsafe fn collect_items(object: *mut PyObject) -> Result<Rooted<*mut PyObject>, *mut PyObject> {
 	let whole = crate::native::collections::stable_iterable(object);
 	// SAFETY: `pon_get_iter` self-normalizes its argument.
 	let iter = unsafe { pon_get_iter(whole, ptr::null_mut()) };
 	if iter.is_null() {
 		return Err(ptr::null_mut());
 	}
-	let mut items = Vec::new();
+	let mut items = Rooted::new();
 	loop {
 		// SAFETY: `iter` is a live iterator object.
 		match unsafe { next_item(iter) } {

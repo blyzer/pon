@@ -37,6 +37,7 @@ use pon_gc::{GcTypeInfo, TypeId};
 use crate::{
 	abi, intern,
 	object::{PyMappingMethods, PyObject, PyObjectHeader, PySequenceMethods, PyType},
+	rooted::Rooted,
 	types::type_::{PyClassDict, PyHeapInstance, new_namespace, unicode_text},
 };
 
@@ -223,10 +224,10 @@ fn key_spelling(key: u32) -> String {
 /// Snapshot of `(key, value)` pairs in insertion order.  Value pointers stay
 /// rooted by the instance itself for the duration of the native call (the
 /// caller's frame keeps the view — and through it the instance — alive).
-unsafe fn entries_snapshot(view: &PyInstanceDict) -> Vec<(u32, *mut PyObject)> {
+unsafe fn entries_snapshot(view: &PyInstanceDict) -> Rooted<(u32, *mut PyObject)> {
 	match unsafe { backing(view) } {
 		Some(dict) => dict.iter().collect(),
-		None => Vec::new(),
+		None => Rooted::new(),
 	}
 }
 
@@ -447,14 +448,14 @@ fn value_equal(lhs: *mut PyObject, rhs: *mut PyObject) -> Result<bool, ()> {
 /// dict.  A non-string dict key maps to the `u32::MAX` sentinel (never a
 /// real interned id): equality treats it as a guaranteed miss, `update`
 /// rejects it.
-unsafe fn other_entries(object: *mut PyObject) -> Option<Vec<(u32, *mut PyObject)>> {
+unsafe fn other_entries(object: *mut PyObject) -> Option<Rooted<(u32, *mut PyObject)>> {
 	if let Some(view) = unsafe { as_view(object) } {
 		return Some(unsafe { entries_snapshot(view) });
 	}
 	let object = crate::tag::untag_arg(object);
 	if unsafe { crate::types::dict::is_dict(object) } {
 		let entries = unsafe { crate::types::dict::dict_entries_snapshot(object) }.ok()?;
-		let mut out = Vec::with_capacity(entries.len());
+		let mut out = Rooted::new();
 		for entry in entries {
 			match unsafe { unicode_text(entry.key) } {
 				Some(text) => out.push((intern::intern(text), entry.value)),

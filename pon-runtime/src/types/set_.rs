@@ -9,8 +9,9 @@ use std::sync::LazyLock;
 
 use crate::{
 	object::{PyNumberMethods, PyObject, PyObjectHeader, PySequenceMethods, PyType},
+	rooted::Rooted,
 	types::{
-		dict::{hash_object, object_equal, type_name},
+		dict::{dispatch_user_eq, hash_object, object_equal, object_equal_structural, type_name},
 		type_,
 	},
 };
@@ -25,6 +26,12 @@ pub struct PySet {
 	pub entries: Vec<*mut PyObject>,
 	/// Open-addressed element index table. Buckets store indexes into `entries`.
 	pub buckets: Vec<Option<usize>>,
+	/// Hash of each element while `buckets` is not empty. An empty table is
+	/// built on the next lookup, because hashing can run Python code.
+	pub hashes:  Vec<isize>,
+	/// Counts changes to the elements, so a lookup that ran Python code can tell
+	/// whether its indexes are still valid.
+	pub version: u64,
 }
 
 /// Iterator over a set or frozenset snapshot.
@@ -110,6 +117,7 @@ pub unsafe extern "C" fn finalize_set(object: *mut u8) {
 	let set = unsafe { &mut *object.cast::<PySet>() };
 	unsafe { ptr::drop_in_place(ptr::addr_of_mut!(set.entries)) };
 	unsafe { ptr::drop_in_place(ptr::addr_of_mut!(set.buckets)) };
+	unsafe { ptr::drop_in_place(ptr::addr_of_mut!(set.hashes)) };
 }
 
 /// Traces the set retained by a set iterator.
@@ -130,6 +138,8 @@ pub unsafe fn init_set(ptr: *mut PySet, ob_type: *const PyType, capacity: usize)
 			ob_base: PyObjectHeader::new(ob_type),
 			entries: Vec::with_capacity(capacity),
 			buckets: Vec::with_capacity(bucket_capacity(capacity)),
+			hashes:  Vec::new(),
+			version: 0,
 		});
 	}
 }
@@ -170,9 +180,12 @@ pub unsafe fn set_ref(object: *mut PyObject) -> Result<&'static PySet, String> {
 }
 
 /// Returns an insertion-order snapshot of any supported set flavor.
-pub unsafe fn entries_snapshot(object: *mut PyObject) -> Result<Vec<*mut PyObject>, String> {
+pub unsafe fn entries_snapshot(object: *mut PyObject) -> Result<Rooted<*mut PyObject>, String> {
 	match unsafe { type_name(object) } {
-		Some("set") => Ok(unsafe { set_ref(object)? }.entries.clone()),
+		Some("set") => {
+			let _guard = crate::sync::begin_critical_section(object);
+			Ok(unsafe { set_ref(object)? }.entries.clone().into())
+		},
 		Some("frozenset") => unsafe { crate::types::frozenset::entries_snapshot(object) },
 		_ => Err("expected set or frozenset object".to_owned()),
 	}
@@ -189,12 +202,13 @@ pub unsafe fn set_add(set: *mut PyObject, item: *mut PyObject) -> Result<(), Str
 		return Err("set item is NULL".to_owned());
 	}
 	let hash = unsafe { hash_set_element(item)? };
-	ensure_set_buckets(unsafe { set_mut(set)? })?;
 	if unsafe { find_set_index(set, item, hash)? }.is_none() {
 		let storage = unsafe { set_mut(set)? };
 		ensure_set_insert_capacity(storage)?;
 		let index = storage.entries.len();
 		storage.entries.push(item);
+		storage.hashes.push(hash);
+		storage.version += 1;
 		insert_bucket_hashed(&mut storage.buckets, hash, index)?;
 	}
 	Ok(())
@@ -237,9 +251,8 @@ pub unsafe fn collect_prehashed_element(
 }
 
 /// Phase-2 bulk fill for `pon_build_set`, safe under the runtime lock:
-/// entries and buckets are built from the pre-computed hashes with NO rehash
-/// (the set layout stores no hashes, and `insert_bucket`'s rehash would
-/// re-enter user `__hash__` inside `with_runtime`).
+/// entries and buckets are built from the pre-computed hashes with NO rehash,
+/// which would re-enter user `__hash__` inside `with_runtime`.
 pub unsafe fn set_fill_prehashed(
 	set: *mut PyObject,
 	elements: &[(*mut PyObject, isize)],
@@ -248,11 +261,11 @@ pub unsafe fn set_fill_prehashed(
 	storage
 		.entries
 		.extend(elements.iter().map(|(item, _)| *item));
-	let mut buckets = vec![None; bucket_capacity(storage.entries.len())];
-	for (index, (_, hash)) in elements.iter().enumerate() {
-		insert_bucket_hashed(&mut buckets, *hash, index)?;
-	}
-	storage.buckets = buckets;
+	storage
+		.hashes
+		.extend(elements.iter().map(|(_, hash)| *hash));
+	storage.version += 1;
+	rebuild_set_buckets(storage)?;
 	Ok(())
 }
 
@@ -271,7 +284,6 @@ pub unsafe fn set_remove(set: *mut PyObject, item: *mut PyObject) -> Result<bool
 		return Err("set item is NULL".to_owned());
 	}
 	let hash = unsafe { hash_set_element(item)? };
-	ensure_set_buckets(unsafe { set_mut(set)? })?;
 	if let Some(index) = unsafe { find_set_index(set, item, hash)? } {
 		unsafe { remove_entry(set, index)? };
 		Ok(true)
@@ -288,18 +300,35 @@ pub unsafe fn set_pop(set: *mut PyObject) -> Result<Option<*mut PyObject>, Strin
 	unsafe { remove_entry(set, 0) }.map(Some)
 }
 
+/// Replaces every element of a mutable set by `entries`, which must be unique.
+pub unsafe fn replace_entries(
+	set: *mut PyObject,
+	entries: Vec<*mut PyObject>,
+) -> Result<(), String> {
+	let storage = unsafe { set_mut(set)? };
+	storage.entries = entries;
+	storage.buckets.clear();
+	storage.hashes.clear();
+	storage.version += 1;
+	Ok(())
+}
+
 /// Removes the entry at `index`, which the caller has just looked up.
 ///
 /// No element is hashed, so no Python code runs and the removal cannot fail
-/// halfway. The bucket table is replaced, not edited, to change the set's
-/// [`set_witness`].
+/// halfway.
 unsafe fn remove_entry(set: *mut PyObject, index: usize) -> Result<*mut PyObject, String> {
 	let storage = unsafe { set_mut(set)? };
 	if index >= storage.entries.len() {
 		return Err("set entry index is out of range".to_owned());
 	}
 	let value = storage.entries.remove(index);
-	let mut buckets = storage.buckets.clone();
+	storage.version += 1;
+	if storage.buckets.is_empty() {
+		return Ok(value);
+	}
+	storage.hashes.remove(index);
+	let buckets = &mut storage.buckets;
 	let mut used = 0;
 	let mut removed = None;
 	for (position, bucket) in buckets.iter_mut().enumerate() {
@@ -326,12 +355,10 @@ unsafe fn remove_entry(set: *mut PyObject, index: usize) -> Result<*mut PyObject
 			}
 		}
 	}
-	// With few free buckets left, probing slows down. The next lookup rebuilds
-	// an empty table.
+	// With few free buckets left, probing slows down.
 	if used * 4 > buckets.len() * 3 {
-		buckets = Vec::new();
+		rebuild_set_buckets(storage)?;
 	}
-	storage.buckets = buckets;
 	Ok(value)
 }
 
@@ -340,6 +367,8 @@ pub unsafe fn set_clear(set: *mut PyObject) -> Result<(), String> {
 	let set = unsafe { set_mut(set)? };
 	set.entries.clear();
 	set.buckets.clear();
+	set.hashes.clear();
+	set.version += 1;
 	Ok(())
 }
 
@@ -350,7 +379,6 @@ pub unsafe fn set_contains(set: *mut PyObject, item: *mut PyObject) -> Result<bo
 	}
 	let hash = unsafe { hash_set_element(item)? };
 	if unsafe { is_set(set) } {
-		ensure_set_buckets(unsafe { set_mut(set)? })?;
 		Ok(unsafe { find_set_index(set, item, hash)? }.is_some())
 	} else if unsafe { crate::types::frozenset::is_frozenset(set) } {
 		unsafe { crate::types::frozenset::frozenset_contains(set, item) }
@@ -461,72 +489,71 @@ pub unsafe fn find_element_index(
 	Ok(None)
 }
 
-/// Storage-shape witness for the deferred probe: every set mutation (add
-/// grows `entries`; remove/pop shrink it AND swap in a fresh bucket
-/// allocation; clear empties both) changes at least one component.
-fn set_witness(storage: &PySet) -> (usize, usize, usize, usize) {
-	(
-		storage.entries.len(),
-		storage.entries.as_ptr() as usize,
-		storage.buckets.len(),
-		storage.buckets.as_ptr() as usize,
-	)
-}
-
-/// Locates `item`'s entry index for `hash`.
+/// Locates `item`'s entry index for `hash`, building the bucket table first if
+/// needed.
 ///
-/// The set layout stores no element hashes, so candidate verification
-/// (rehash + equality) may dispatch Python-level hooks: the bucket chain is
-/// snapshotted under the borrow, hooks run with the borrow released, and
-/// every affirmative match is re-validated by slot identity — restarting
-/// whenever the storage shape changed underneath a dispatch (CPython
-/// `lookdict`'s `goto restart` discipline).
+/// Like the dict lookup: comparisons that need Python code run with no storage
+/// borrow held, a match is checked against the storage again, and a change to
+/// the elements restarts the search (CPython `lookdict`'s `goto restart`
+/// discipline).
 unsafe fn find_set_index(
 	set: *mut PyObject,
 	item: *mut PyObject,
 	hash: isize,
 ) -> Result<Option<usize>, String> {
+	// See the dict lookup.
+	let mut unequal: Option<Rooted<*mut PyObject>> = None;
 	'restart: loop {
-		// Also on a restart: a comparison may have removed an element, which can
-		// empty the table.
-		ensure_set_buckets(unsafe { set_mut(set)? })?;
-		let mut candidates: Vec<(usize, *mut PyObject)> = Vec::new();
-		let witness;
+		// Also on a restart: a comparison may have emptied the table.
+		unsafe { ensure_set_buckets(set)? };
+		let mut deferred: Vec<(usize, *mut PyObject)> = Vec::new();
+		let version;
 		{
 			let storage = unsafe { set_ref(set)? };
-			if storage.buckets.is_empty() {
-				return Ok(None);
-			}
-			witness = set_witness(storage);
+			version = storage.version;
 			let mut bucket = bucket_index(hash, storage.buckets.len());
 			for _ in 0..storage.buckets.len() {
 				let Some(index) = storage.buckets[bucket] else {
 					break;
 				};
-				if index != DELETED {
-					candidates.push((index, storage.entries[index]));
+				if index != DELETED && storage.hashes[index] == hash {
+					let entry = storage.entries[index];
+					match unsafe { object_equal_structural(entry, item) } {
+						Some(Ok(true)) => return Ok(Some(index)),
+						Some(Ok(false)) => {},
+						Some(Err(message)) => return Err(message),
+						None
+							if unequal
+								.as_ref()
+								.is_some_and(|entries| entries.contains(&entry)) => {},
+						None => deferred.push((index, entry)),
+					}
 				}
 				bucket = (bucket + 1) & (storage.buckets.len() - 1);
 			}
-			if candidates.is_empty() {
+			if deferred.is_empty() {
 				return Ok(None);
 			}
 		}
-		// Deferred pass: rehash + equality run with the borrow released.
-		for (index, entry) in candidates {
-			if entry == item {
-				return Ok(Some(index));
-			}
-			let matches =
-				unsafe { hash_set_element(entry)? } == hash && unsafe { object_equal(entry, item)? };
+		let _deferred_guard = crate::abi::scoped_roots(&raw const deferred);
+		for (position, &(index, entry)) in deferred.iter().enumerate() {
+			let equal = unsafe { dispatch_user_eq(entry, item)? };
 			let storage = unsafe { set_ref(set)? };
-			if matches {
-				if storage.entries.len() > index && storage.entries[index] == entry {
-					return Ok(Some(index));
+			if equal {
+				let index = if storage.version == version {
+					Some(index)
+				} else {
+					position_of_entry(storage, entry, hash)
+				};
+				if index.is_some() {
+					return Ok(index);
 				}
-				continue 'restart;
 			}
-			if set_witness(storage) != witness {
+			if storage.version != version {
+				let compared = position + usize::from(!equal);
+				unequal
+					.get_or_insert_with(Rooted::new)
+					.extend(deferred[..compared].iter().map(|&(_, entry)| entry));
 				continue 'restart;
 			}
 		}
@@ -534,11 +561,45 @@ unsafe fn find_set_index(
 	}
 }
 
-fn ensure_set_buckets(set: &mut PySet) -> Result<(), String> {
-	if set.buckets.len() < bucket_capacity(set.entries.len()) {
-		rebuild_set_buckets(set)?;
+/// The index of exactly the object `entry`. Runs no Python code.
+fn position_of_entry(storage: &PySet, entry: *mut PyObject, hash: isize) -> Option<usize> {
+	if storage.buckets.is_empty() {
+		return None;
 	}
-	Ok(())
+	let mut bucket = bucket_index(hash, storage.buckets.len());
+	for _ in 0..storage.buckets.len() {
+		let index = storage.buckets[bucket]?;
+		if index != DELETED && storage.entries[index] == entry {
+			return Some(index);
+		}
+		bucket = (bucket + 1) & (storage.buckets.len() - 1);
+	}
+	None
+}
+
+/// Gives the set a bucket table with room for its elements.
+unsafe fn ensure_set_buckets(set: *mut PyObject) -> Result<(), String> {
+	loop {
+		let storage = unsafe { set_mut(set)? };
+		if !storage.buckets.is_empty() || storage.entries.is_empty() {
+			if storage.buckets.len() < bucket_capacity(storage.entries.len()) {
+				rebuild_set_buckets(storage)?;
+			}
+			return Ok(());
+		}
+		// Hashing can run Python code that changes the set.
+		let version = storage.version;
+		let entries = unsafe { entries_snapshot(set)? };
+		let mut hashes = Vec::with_capacity(entries.len());
+		for &entry in &entries {
+			hashes.push(unsafe { hash_set_element(entry)? });
+		}
+		let storage = unsafe { set_mut(set)? };
+		if storage.version == version && storage.buckets.is_empty() {
+			storage.hashes = hashes;
+			return rebuild_set_buckets(storage);
+		}
+	}
 }
 
 fn ensure_set_insert_capacity(set: &mut PySet) -> Result<(), String> {
@@ -555,24 +616,15 @@ fn rebuild_set_buckets(set: &mut PySet) -> Result<(), String> {
 
 fn rebuild_set_buckets_with_capacity(set: &mut PySet, capacity: usize) -> Result<(), String> {
 	let mut buckets = vec![None; capacity];
-	for index in 0..set.entries.len() {
-		insert_bucket(&mut buckets, &set.entries, index)?;
+	for (index, &hash) in set.hashes.iter().enumerate() {
+		insert_bucket_hashed(&mut buckets, hash, index)?;
 	}
 	set.buckets = buckets;
 	Ok(())
 }
 
-fn insert_bucket(
-	buckets: &mut [Option<usize>],
-	entries: &[*mut PyObject],
-	index: usize,
-) -> Result<(), String> {
-	let hash = unsafe { hash_set_element(entries[index])? };
-	insert_bucket_hashed(buckets, hash, index)
-}
-
-/// Places `index` into the bucket chain for a KNOWN hash — the dispatch-free
-/// core of [`insert_bucket`], usable under the runtime lock.
+/// Places `index` into the bucket chain for a known hash. Runs no Python code,
+/// so it is usable under the runtime lock.
 fn insert_bucket_hashed(
 	buckets: &mut [Option<usize>],
 	hash: isize,
@@ -604,13 +656,14 @@ fn bucket_index(hash: isize, bucket_count: usize) -> usize {
 }
 
 unsafe extern "C" fn set_len_slot(object: *mut PyObject) -> isize {
-	match unsafe { entries_snapshot(object) } {
-		Ok(entries) => isize::try_from(entries.len()).unwrap_or(isize::MAX),
+	match unsafe { set_ref(object) } {
+		Ok(set) => isize::try_from(set.entries.len()).unwrap_or(isize::MAX),
 		Err(_) => -1,
 	}
 }
 
 unsafe extern "C" fn set_contains_slot(object: *mut PyObject, item: *mut PyObject) -> c_int {
+	let _guard = crate::sync::begin_critical_section(object);
 	match unsafe { set_contains(object, item) } {
 		Ok(true) => 1,
 		Ok(false) => 0,

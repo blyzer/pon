@@ -26,6 +26,7 @@ use crate::{
 	gcroot::HeldRoots,
 	intern::intern,
 	object::{PyMappingMethods, PyObject, PyObjectHeader, PyType},
+	rooted::Rooted,
 	thread_state::pon_err_set,
 	types::{bool_, bytes_, type_::unicode_text},
 };
@@ -345,14 +346,14 @@ fn clipped_repr(object: *mut PyObject, limit: usize) -> String {
 	}
 }
 
-fn collect_iterable(object: *mut PyObject) -> Result<Vec<*mut PyObject>, String> {
+fn collect_iterable(object: *mut PyObject) -> Result<Rooted<*mut PyObject>, String> {
 	let whole = crate::native::collections::stable_iterable(object);
 	// SAFETY: `pon_get_iter`/`pon_iter_next` self-normalize their arguments.
 	let iter = unsafe { pon_get_iter(whole, ptr::null_mut()) };
 	if iter.is_null() {
 		return Err("object is not iterable".to_owned());
 	}
-	let mut items = Vec::new();
+	let mut items = Rooted::new();
 	loop {
 		// SAFETY: `iter` is the live iterator obtained above.
 		let value = unsafe { pon_iter_next(iter, ptr::null_mut()) };

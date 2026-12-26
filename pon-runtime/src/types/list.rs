@@ -65,17 +65,22 @@ pub unsafe fn list_repr(object: *mut PyObject) -> Result<String, String> {
 	let Some(_guard) = crate::native::builtins_mod::ReprGuard::enter(object) else {
 		return Ok("[...]".to_owned());
 	};
-	let list = unsafe { &*object.cast::<PyList>() };
-	let items = unsafe { list.as_slice() };
+	list_items_repr(object).map_err(|()| "list element repr raised".to_owned())
+}
+
+/// Formats the elements of a list-layout object as `[a, b]`.
+///
+/// Each element is read when its turn comes: the last `repr()` may have changed
+/// the list.
+pub(crate) fn list_items_repr(object: *mut PyObject) -> Result<String, ()> {
 	let mut out = String::from("[");
-	for (index, item) in items.iter().copied().enumerate() {
+	let mut index = 0;
+	while let Some(item) = crate::abi::seq::list_get(object, index) {
 		if index != 0 {
 			out.push_str(", ");
 		}
-		match crate::native::builtins_mod::try_repr_text(item) {
-			Ok(text) => out.push_str(&text),
-			Err(()) => return Err("list element repr raised".to_owned()),
-		}
+		out.push_str(&crate::native::builtins_mod::try_repr_text(item)?);
+		index += 1;
 	}
 	out.push(']');
 	Ok(out)

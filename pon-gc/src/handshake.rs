@@ -123,6 +123,16 @@ impl GcHandshake {
 		}
 	}
 
+	/// Runs `fork` while no other thread holds this handshake's lock, so the
+	/// child does not inherit it locked.
+	pub fn with_lock_held<T>(&self, fork: impl FnOnce() -> T) -> T {
+		let _guard = self
+			.wait_lock
+			.lock()
+			.unwrap_or_else(|poison| poison.into_inner());
+		fork()
+	}
+
 	/// Clears any pending stop request and returns to [`GcPhase::Idle`].
 	pub fn resume(&self) {
 		{

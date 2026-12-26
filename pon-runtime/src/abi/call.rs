@@ -156,6 +156,9 @@ pub unsafe extern "C" fn pon_call_ex(
 		}
 		let mut flat_names = names.to_vec();
 		let mut flat_values = values.to_vec();
+		// `__new__` may drop its arguments before `__init__` gets them.
+		let _positional_roots = super::scoped_roots(&raw const flat_positional);
+		let _value_roots = super::scoped_roots(&raw const flat_values);
 		if let Some(dstar) = dstar {
 			if let Err(message) = unsafe {
 				function::extend_keywords_from_mapping(callee, dstar, &mut flat_names, &mut flat_values)

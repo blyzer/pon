@@ -301,6 +301,52 @@ pub fn type_modified(ty: *const PyType) {
 	}
 }
 
+/// The callee-saved registers of a thread that stops for collections.
+///
+/// The collector scans a stopped thread's stack, but a pointer can live in one
+/// of these registers only. Whichever native function saves it next may do so
+/// outside the scanned range, so the registers are published with the stack.
+#[cfg(target_arch = "x86_64")]
+pub(crate) type SavedRegisters = [usize; 6];
+#[cfg(target_arch = "aarch64")]
+pub(crate) type SavedRegisters = [usize; 10];
+
+/// Body of a naked `extern "C" fn()`: calls `$target` with a pointer to a
+/// [`SavedRegisters`] block on the stack.
+macro_rules! save_registers_and_call {
+	($target:path) => {{
+		#[cfg(target_arch = "x86_64")]
+		core::arch::naked_asm!(
+			"push rbp",
+			"push rbx",
+			"push r12",
+			"push r13",
+			"push r14",
+			"push r15",
+			"mov rdi, rsp",
+			"sub rsp, 8",
+			"call {target}",
+			"add rsp, 56",
+			"ret",
+			target = sym $target,
+		);
+		#[cfg(target_arch = "aarch64")]
+		core::arch::naked_asm!(
+			"stp x29, x30, [sp, #-96]!",
+			"stp x19, x20, [sp, #16]",
+			"stp x21, x22, [sp, #32]",
+			"stp x23, x24, [sp, #48]",
+			"stp x25, x26, [sp, #64]",
+			"stp x27, x28, [sp, #80]",
+			"add x0, sp, #16",
+			"bl {target}",
+			"ldp x29, x30, [sp], #96",
+			"ret",
+			target = sym $target,
+		);
+	}};
+}
+
 /// Marks the current thread as parked in a GC-safe blocking region.
 ///
 /// Call this immediately before a native wait that may block without executing
@@ -309,10 +355,22 @@ pub fn type_modified(ty: *const PyType) {
 /// the caller's frame and increments a nesting counter in the current
 /// `PonThreadState`.  While the counter is non-zero, a collector treats the
 /// thread as stopped and scans the published `[stack_top_fp, stack_base]` span.
-pub fn enter_blocking_region() {
-	let mut marker = 0usize;
-	let mut state = thread_state_lock();
-	state.enter_gc_safe_region((&mut marker as *mut usize).cast::<u8>());
+///
+/// The thread gives up its critical sections until it leaves the region, so a
+/// thread that waits for one of them is never held up by this one.
+///
+/// A naked shim: only at its first instruction do the callee-saved registers
+/// still hold the caller's values. See [`SavedRegisters`].
+#[unsafe(naked)]
+pub extern "C" fn enter_blocking_region() {
+	save_registers_and_call!(publish_blocking_region)
+}
+
+unsafe extern "C" fn publish_blocking_region(registers: *const SavedRegisters) {
+	let released = release_critical_sections();
+	RELEASED_SECTIONS.with(|stack| stack.borrow_mut().push(released));
+	// SAFETY: The shim passes a live register block.
+	unsafe { publish_stopped(registers) };
 }
 
 /// Leaves a blocking region previously entered by this thread.
@@ -320,55 +378,322 @@ pub fn enter_blocking_region() {
 /// The call is nesting-safe.  If a collector requested a stop while the native
 /// wait was finishing, this function immediately runs the safepoint slow path
 /// before returning to Python execution. It leaves pending signals to the next
-/// poll, because it could not report that a handler raised.
+/// poll, because it could not report that a handler raised, and it keeps the
+/// `errno` of the system call.
 pub fn leave_blocking_region() -> Result<(), &'static str> {
-	let result = {
-		let mut state = thread_state_lock();
-		state.leave_gc_safe_region()
-	};
+	#[cfg(not(target_os = "macos"))]
+	use libc::__errno_location as errno_location;
+	#[cfg(target_os = "macos")]
+	use libc::__error as errno_location;
+
+	// SAFETY: `errno_location` returns this thread's live errno slot.
+	let errno = unsafe { *errno_location() };
+	let result = leave_stopped_state();
 	if result.is_ok() {
-		park_for_collection();
+		let released = RELEASED_SECTIONS.with(|stack| stack.borrow_mut().pop());
+		reacquire_critical_sections(released.unwrap_or_default());
 	}
+	// SAFETY: As above.
+	unsafe { *errno_location() = errno };
 	result
 }
 
-/// Waits on `condvar` in a blocking region, for `timeout` at most, then runs
-/// `after` with the lock still held. Wake-ups may be spurious.
+/// Publishes this thread as stopped, without giving up critical sections.
+#[unsafe(naked)]
+extern "C" fn enter_stopped_state() {
+	save_registers_and_call!(publish_stopped)
+}
+
+unsafe extern "C" fn publish_stopped(registers: *const SavedRegisters) {
+	// SAFETY: The shims pass a live register block.
+	let saved = unsafe { *registers };
+	thread_state_lock().enter_gc_safe_region(registers.cast::<u8>().cast_mut(), saved);
+}
+
+/// Makes this thread count as running again, once no collection is under way.
+///
+/// Checking for a stop request and leaving are one step under the state lock.
+/// A collector that already counted this thread as stopped would otherwise find
+/// it running, skip its stack, and free what only that refers to.
+fn leave_stopped_state() -> Result<(), &'static str> {
+	loop {
+		{
+			let mut state = thread_state_lock();
+			if !must_stop_for_collection() {
+				return state.leave_gc_safe_region();
+			}
+		}
+		pon_gc::ack_global_stop();
+		pon_gc::wait_for_global_resume();
+	}
+}
+
+fn must_stop_for_collection() -> bool {
+	pon_gc::gc_stop_requested() && !pon_gc::current_thread_is_collecting()
+}
+
+/// Runs `op`, which may block and must not touch Python objects, in a blocking
+/// region.
+pub(crate) fn blocking<T>(op: impl FnOnce() -> T) -> T {
+	let _region = BlockingRegionGuard::enter();
+	op()
+}
+
+/// Runs `op` with this thread's critical sections given up.
+///
+/// For Python code called from inside one, such as an `__eq__` during a lookup:
+/// it can wait for a thread that needs the same section. The caller must check
+/// its object again afterwards.
+pub(crate) fn without_critical_sections<T>(op: impl FnOnce() -> T) -> T {
+	struct Reacquire(ReleasedSections);
+	impl Drop for Reacquire {
+		fn drop(&mut self) {
+			reacquire_critical_sections(core::mem::take(&mut self.0));
+		}
+	}
+	let _reacquire = Reacquire(release_critical_sections());
+	op()
+}
+
+/// The compiler holds this for reading while it works, which takes long and
+/// passes no safepoint. A fork takes it for writing: the child has only the
+/// forking thread, and could not use what another left half done.
+static COMPILING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Set while a fork waits for the compilers. The background one often has work
+/// left, and would otherwise hardly leave a gap.
+static FORK_WAITS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+const COMPILER_POLL: core::time::Duration = core::time::Duration::from_micros(50);
+
+/// Marks this thread as compiling. The guard must not be held while Python code
+/// runs, while this thread stops for a collection, or by a thread that calls
+/// this again.
+pub fn compiling() -> impl Drop {
+	use std::sync::TryLockError;
+	loop {
+		if !FORK_WAITS.load(Ordering::Acquire) {
+			match COMPILING.try_read() {
+				Ok(guard) => return guard,
+				Err(TryLockError::Poisoned(poison)) => return poison.into_inner(),
+				Err(TryLockError::WouldBlock) => {},
+			}
+		}
+		// Another thread forks, and waits for this one to stop if it is
+		// attached. A blocking region would attach it for good.
+		let pause = || std::thread::sleep(COMPILER_POLL);
+		if crate::thread::current_thread_is_attached() {
+			blocking(pause);
+		} else {
+			pause();
+		}
+	}
+}
+
+/// Waits for compilations to end, and keeps new ones from starting. They do not
+/// wait for other threads, so this ends.
+pub(crate) fn block_compiling() -> impl Drop {
+	use std::sync::TryLockError;
+	FORK_WAITS.store(true, Ordering::Release);
+	let guard = loop {
+		match COMPILING.try_write() {
+			Ok(guard) => break guard,
+			Err(TryLockError::Poisoned(poison)) => break poison.into_inner(),
+			Err(TryLockError::WouldBlock) => std::thread::sleep(COMPILER_POLL),
+		}
+	};
+	FORK_WAITS.store(false, Ordering::Release);
+	guard
+}
+
+/// Threads that wait for a change of something behind a mutex.
+///
+/// Unlike with `Condvar`, a thread takes the mutex again only once it counts as
+/// running. A thread that counts as stopped must not hold one, not even
+/// briefly: it would stay locked in a child that is forked meanwhile.
+#[derive(Default)]
+pub(crate) struct WaitQueue(std::sync::Mutex<std::collections::VecDeque<std::sync::Arc<Waiter>>>);
+
+struct Waiter {
+	thread:  std::thread::Thread,
+	process: u32,
+	since:   std::time::Instant,
+	/// Only changes while the waiter is in the queue, with the queue locked.
+	state:   core::sync::atomic::AtomicU8,
+}
+
+const WAITING: u8 = 0;
+const WOKEN: u8 = 1;
+const CHOSEN: u8 = 2;
+
+impl Waiter {
+	fn wake(&self, state: u8) {
+		self.state.store(state, Ordering::Release);
+		self.thread.unpark();
+	}
+}
+
+impl WaitQueue {
+	pub(crate) const fn new() -> Self {
+		Self(std::sync::Mutex::new(std::collections::VecDeque::new()))
+	}
+
+	fn waiters(
+		&self,
+	) -> std::sync::MutexGuard<'_, std::collections::VecDeque<std::sync::Arc<Waiter>>> {
+		self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+	}
+
+	/// Releases `guard` and waits in a blocking region until notified, for
+	/// `timeout` at most, or until `interrupted`, which it asks from time to
+	/// time. Goes first if this thread has waited `since` then: another one was
+	/// faster to use what it had been notified of.
+	///
+	/// Returns whether [`Self::wake_first`] keeps something for this thread.
+	pub(crate) fn wait<T>(
+		&self,
+		guard: std::sync::MutexGuard<'_, T>,
+		timeout: Option<core::time::Duration>,
+		since: Option<std::time::Instant>,
+		interrupted: Option<fn() -> bool>,
+	) -> bool {
+		const INTERVAL: core::time::Duration = core::time::Duration::from_millis(50);
+		let waiter = std::sync::Arc::new(Waiter {
+			thread:  std::thread::current(),
+			process: std::process::id(),
+			since:   since.unwrap_or_else(std::time::Instant::now),
+			state:   core::sync::atomic::AtomicU8::new(WAITING),
+		});
+		if since.is_some() {
+			self.waiters().push_front(std::sync::Arc::clone(&waiter));
+		} else {
+			self.waiters().push_back(std::sync::Arc::clone(&waiter));
+		}
+		drop(guard);
+		let deadline = timeout.map(|timeout| std::time::Instant::now() + timeout);
+		let woken = blocking(|| {
+			loop {
+				if waiter.state.load(Ordering::Acquire) != WAITING {
+					return true;
+				}
+				let left = deadline
+					.map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
+				if left.is_some_and(|left| left.is_zero())
+					|| interrupted.is_some_and(|interrupted| interrupted())
+				{
+					return false;
+				}
+				let interval = interrupted.map(|_| INTERVAL);
+				match left.into_iter().chain(interval).min() {
+					Some(time) => std::thread::park_timeout(time),
+					None => std::thread::park(),
+				}
+			}
+		});
+		if !woken {
+			self
+				.waiters()
+				.retain(|other| !std::sync::Arc::ptr_eq(other, &waiter));
+		}
+		waiter.state.load(Ordering::Acquire) == CHOSEN
+	}
+
+	pub(crate) fn notify_one(&self) {
+		self.notify(1);
+	}
+
+	/// Wakes the first thread. Returns whether it has waited so long that the
+	/// caller must keep what it gives up for it. Without that, a thread that
+	/// takes a lock again at once can win every time. `CPython` does the same
+	/// after 1 ms.
+	pub(crate) fn wake_first(&self) -> bool {
+		const FAIR_AFTER: core::time::Duration = core::time::Duration::from_millis(1);
+		let mut waiters = self.waiters();
+		while let Some(waiter) = waiters.pop_front() {
+			if waiter.process == std::process::id() {
+				let late = waiter.since.elapsed() >= FAIR_AFTER;
+				waiter.wake(if late { CHOSEN } else { WOKEN });
+				return late;
+			}
+		}
+		false
+	}
+
+	pub(crate) fn notify_all(&self) {
+		self.notify(usize::MAX);
+	}
+
+	fn notify(&self, mut count: usize) {
+		let mut waiters = self.waiters();
+		while count > 0
+			&& let Some(waiter) = waiters.pop_front()
+		{
+			// A forked child has the entries of its parent's threads.
+			if waiter.process == std::process::id() {
+				waiter.wake(WOKEN);
+				count -= 1;
+			}
+		}
+	}
+}
+
+/// Keeps a free lock for the thread that [`WaitQueue::wake_first`] chose: 0, or
+/// the process of that thread. A forked child does not have it.
+#[derive(Default)]
+pub(crate) struct Reservation(u32);
+
+impl Reservation {
+	pub(crate) fn is_active(&self) -> bool {
+		self.0 != 0 && self.0 == std::process::id()
+	}
+
+	/// Whether this thread must leave the lock to the chosen one. A finalizer
+	/// must not: the chosen thread waits for the end of the collection.
+	pub(crate) fn excludes_this_thread(&self) -> bool {
+		self.is_active() && !pon_gc::current_thread_is_collecting()
+	}
+
+	/// Wakes a thread for the lock, unless a chosen one is on its way.
+	pub(crate) fn offer(&mut self, queue: &WaitQueue) {
+		if !self.is_active() {
+			self.0 = if queue.wake_first() {
+				std::process::id()
+			} else {
+				0
+			};
+		}
+	}
+
+	/// For the chosen thread, which now takes the lock or waits again.
+	pub(crate) fn end(&mut self) {
+		self.0 = 0;
+	}
+}
+
+/// Waits on `queue`, for `timeout` at most. Returns whether
+/// [`WaitQueue::wake_first`] keeps something for this thread. If not, runs
+/// `after` with `mutex` locked again.
 ///
 /// Fails if a Python signal handler raised, with its exception pending. Only
 /// the main thread runs handlers, so only it wakes up regularly to look for
-/// signals.
+/// signals. For `since`, see [`WaitQueue::wait`].
 pub(crate) fn wait_interruptibly<T>(
-	condvar: &std::sync::Condvar,
+	queue: &WaitQueue,
+	mutex: &std::sync::Mutex<T>,
 	guard: std::sync::MutexGuard<'_, T>,
 	timeout: Option<core::time::Duration>,
+	since: Option<std::time::Instant>,
 	after: impl FnOnce(&mut T),
-) -> Result<(), ()> {
-	const SIGNAL_INTERVAL: core::time::Duration = core::time::Duration::from_millis(50);
-	let timeout = if crate::native::signal::running_on_main_thread() {
-		Some(timeout.map_or(SIGNAL_INTERVAL, |timeout| timeout.min(SIGNAL_INTERVAL)))
-	} else {
-		timeout
-	};
-	enter_blocking_region();
-	let mut guard = if let Some(timeout) = timeout {
-		condvar
-			.wait_timeout(guard, timeout)
-			.unwrap_or_else(|poison| poison.into_inner())
-			.0
-	} else {
-		condvar
-			.wait(guard)
-			.unwrap_or_else(|poison| poison.into_inner())
-	};
-	after(&mut guard);
-	// Leaving the region can park this thread for a collection, which other
-	// threads must be able to reach without this lock.
-	drop(guard);
-	let left = leave_blocking_region();
-	debug_assert!(left.is_ok());
+) -> Result<bool, ()> {
+	let interrupted = crate::native::signal::running_on_main_thread()
+		.then_some(crate::native::signal::has_pending_signals as fn() -> bool);
+	if queue.wait(guard, timeout, since, interrupted) {
+		return Ok(true);
+	}
+	after(&mut mutex.lock().unwrap_or_else(|poison| poison.into_inner()));
+	// Not with the mutex locked: this can park the thread for a collection.
 	if safepoint_poll() == 0 {
-		Ok(())
+		Ok(false)
 	} else {
 		Err(())
 	}
@@ -421,20 +746,16 @@ pub fn safepoint_poll() -> i32 {
 }
 
 /// Waits here while another thread that has asked for a stop collects garbage.
-fn park_for_collection() {
-	if pon_gc::gc_stop_requested() && !pon_gc::current_thread_is_collecting() {
-		let mut marker = 0usize;
-		{
-			let mut state = thread_state_lock();
-			state.enter_gc_safe_region((&mut marker as *mut usize).cast::<u8>());
-		}
-		pon_gc::ack_global_stop();
-		pon_gc::wait_for_global_resume();
-		let _ = {
-			let mut state = thread_state_lock();
-			state.leave_gc_safe_region()
-		};
+/// Critical sections are given up meanwhile, see [`release_critical_sections`].
+pub(crate) fn park_for_collection() {
+	if !must_stop_for_collection() {
+		return;
 	}
+	let released = release_critical_sections();
+	enter_stopped_state();
+	let left = leave_stopped_state();
+	debug_assert!(left.is_ok());
+	reacquire_critical_sections(released);
 }
 
 /// AoT-visible generated-code safepoint helper.
@@ -481,7 +802,9 @@ struct HeldCriticalLock {
 
 #[derive(Debug, Default)]
 struct CriticalSectionFrame {
-	locks:     Vec<HeldCriticalLock>,
+	/// The section's locks in key order. Inline, because every access to a list
+	/// enters a section.
+	locks:     [Option<HeldCriticalLock>; 2],
 	/// Guards this frame released when it was entered, as `(frame index, key)`,
 	/// sorted by key.  Naming the frame matters: a lock key can be owned by more
 	/// than one frame at once (an inner section that suspended an outer one and
@@ -490,8 +813,42 @@ struct CriticalSectionFrame {
 	suspended: Vec<(usize, usize)>,
 }
 
+/// Critical-section locks a thread has given up, as `(frame index, key)`.
+pub(crate) type ReleasedSections = Vec<(usize, usize)>;
+
 thread_local! {
 	 static CRITICAL_SECTION_STACK: RefCell<Vec<CriticalSectionFrame>> = const { RefCell::new(Vec::new()) };
+	 /// What each active blocking region of this thread has given up.
+	 static RELEASED_SECTIONS: RefCell<Vec<ReleasedSections>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Gives up every critical section of this thread, to be taken back with
+/// [`reacquire_critical_sections`].
+///
+/// A thread does this before it stops for a collection, blocks, or collects.
+/// Waiting for a critical section does not let a collection proceed, because
+/// the waiting code may hold unrooted values. So a stopped holder would keep
+/// the waiting thread from stopping, and the collection would never start.
+///
+/// Code in a critical section must therefore expect other threads to change its
+/// objects during any call that can run Python code or block.
+pub(crate) fn release_critical_sections() -> ReleasedSections {
+	CRITICAL_SECTION_STACK.with(|stack| {
+		let mut stack = stack.borrow_mut();
+		if stack.is_empty() {
+			return Vec::new();
+		}
+		suspend_active_locks(&mut stack)
+	})
+}
+
+/// Takes back what [`release_critical_sections`] gave up. The thread must count
+/// as running: it owns the sections once this returns.
+pub(crate) fn reacquire_critical_sections(released: ReleasedSections) {
+	if !released.is_empty() {
+		CRITICAL_SECTION_STACK
+			.with(|stack| restore_suspended_locks(&mut stack.borrow_mut(), released));
+	}
 }
 
 /// Guard for runtime object critical sections.
@@ -509,15 +866,12 @@ pub struct CriticalSectionGuard {
 
 impl CriticalSectionGuard {
 	fn enter(object: *mut PyObject) -> Self {
-		push_critical_section(ordered_keys(&[critical_section_key(object)]));
+		push_critical_section(section_keys(object));
 		Self { active: true }
 	}
 
 	fn enter2(left: *mut PyObject, right: *mut PyObject) -> Self {
-		push_critical_section(ordered_keys(&[
-			critical_section_key(left),
-			critical_section_key(right),
-		]));
+		push_critical_section(section_keys2(left, right));
 		Self { active: true }
 	}
 
@@ -544,11 +898,16 @@ fn critical_section_key(object: *mut PyObject) -> usize {
 	1 + ((hash >> 40) as usize % OBJECT_CRITICAL_SECTION_STRIPES)
 }
 
-fn ordered_keys(keys: &[usize]) -> Vec<usize> {
-	let mut keys: Vec<usize> = keys.iter().copied().collect();
-	keys.sort_unstable();
-	keys.dedup();
-	keys
+/// Lock keys of one section, without duplicates and in the order to lock them.
+type SectionKeys = [Option<usize>; 2];
+
+fn section_keys(object: *mut PyObject) -> SectionKeys {
+	[Some(critical_section_key(object)), None]
+}
+
+fn section_keys2(left: *mut PyObject, right: *mut PyObject) -> SectionKeys {
+	let (left, right) = (critical_section_key(left), critical_section_key(right));
+	[Some(left.min(right)), (left != right).then_some(left.max(right))]
 }
 
 fn critical_section_lock(key: usize) -> &'static PonMutex<()> {
@@ -559,24 +918,26 @@ fn critical_section_lock(key: usize) -> &'static PonMutex<()> {
 	&OBJECT_CRITICAL_SECTION_LOCKS[key - 1]
 }
 
-fn active_lock_keys(stack: &[CriticalSectionFrame]) -> Vec<usize> {
-	let mut keys = Vec::new();
-	for frame in stack {
-		for lock in &frame.locks {
-			if lock.owns && lock.guard.is_some() {
-				keys.push(lock.key);
-			}
-		}
-	}
-	keys.sort_unstable();
-	keys.dedup();
-	keys
+/// The mutex guards no data of its own, so a panic in a section says nothing
+/// about it. Other objects share the lock and must stay usable.
+fn lock_critical_section(key: usize) -> PonMutexGuard<'static, ()> {
+	critical_section_lock(key)
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether this thread holds the lock for `key`.
+fn lock_is_active(stack: &[CriticalSectionFrame], key: usize) -> bool {
+	stack
+		.iter()
+		.flat_map(|frame| frame.locks.iter().flatten())
+		.any(|lock| lock.key == key && lock.guard.is_some())
 }
 
 fn suspend_active_locks(stack: &mut [CriticalSectionFrame]) -> Vec<(usize, usize)> {
 	let mut held = Vec::new();
 	for (index, frame) in stack.iter_mut().enumerate() {
-		for lock in &mut frame.locks {
+		for lock in frame.locks.iter_mut().flatten() {
 			if lock.owns && lock.guard.is_some() {
 				lock.guard.take();
 				held.push((index, lock.key));
@@ -590,13 +951,12 @@ fn suspend_active_locks(stack: &mut [CriticalSectionFrame]) -> Vec<(usize, usize
 
 fn restore_suspended_locks(stack: &mut [CriticalSectionFrame], suspended: Vec<(usize, usize)>) {
 	for (index, key) in suspended {
-		let guard = critical_section_lock(key)
-			.lock()
-			.expect("object critical-section mutex should not be poisoned");
+		let guard = lock_critical_section(key);
 		let owner = stack.get_mut(index).and_then(|frame| {
 			frame
 				.locks
 				.iter_mut()
+				.flatten()
 				.find(|lock| lock.key == key && lock.owns && lock.guard.is_none())
 		});
 		debug_assert!(owner.is_some(), "suspended critical-section lock had no owner");
@@ -606,30 +966,26 @@ fn restore_suspended_locks(stack: &mut [CriticalSectionFrame], suspended: Vec<(u
 	}
 }
 
-fn push_critical_section(keys: Vec<usize>) {
+fn push_critical_section(keys: SectionKeys) {
 	CRITICAL_SECTION_STACK.with(|stack| {
 		let mut stack = stack.borrow_mut();
-		let active_keys = active_lock_keys(&stack);
-		let all_requested_locks_are_already_active = keys
+		// With no lock left to take, the outer sections keep theirs.
+		let owns = !keys
 			.iter()
-			.all(|key| active_keys.binary_search(key).is_ok());
-		let suspended = if stack.is_empty() || all_requested_locks_are_already_active {
-			Vec::new()
-		} else {
+			.flatten()
+			.all(|&key| lock_is_active(&stack, key));
+		let suspended = if owns {
 			suspend_active_locks(&mut stack)
+		} else {
+			Vec::new()
 		};
-
-		let mut locks = Vec::with_capacity(keys.len());
-		for key in keys {
-			if suspended.is_empty() && active_keys.binary_search(&key).is_ok() {
-				locks.push(HeldCriticalLock { key, owns: false, guard: None });
-			} else {
-				let guard = critical_section_lock(key)
-					.lock()
-					.expect("object critical-section mutex should not be poisoned");
-				locks.push(HeldCriticalLock { key, owns: true, guard: Some(guard) });
-			}
-		}
+		let locks = keys.map(|key| {
+			key.map(|key| HeldCriticalLock {
+				key,
+				owns,
+				guard: owns.then(|| lock_critical_section(key)),
+			})
+		});
 		stack.push(CriticalSectionFrame { locks, suspended });
 	});
 }
@@ -694,7 +1050,7 @@ pub unsafe fn store_heap_pointer(slot: *mut *mut PyObject, value: *mut PyObject)
 /// Acquires the legacy global critical section for generated-code callers.
 #[unsafe(no_mangle)]
 pub extern "C" fn pon_runtime_enter_critical_section() {
-	push_critical_section(ordered_keys(&[GLOBAL_CRITICAL_SECTION_KEY]));
+	push_critical_section([Some(GLOBAL_CRITICAL_SECTION_KEY), None]);
 }
 
 /// Releases the legacy global critical section for generated-code callers.
@@ -706,7 +1062,7 @@ pub extern "C" fn pon_runtime_leave_critical_section() {
 /// Acquires a one-object critical section for generated-code callers.
 #[unsafe(no_mangle)]
 pub extern "C" fn pon_runtime_begin_critical_section(object: *mut PyObject) {
-	push_critical_section(ordered_keys(&[critical_section_key(object)]));
+	push_critical_section(section_keys(object));
 }
 
 /// Releases the most recent one-object critical section for generated-code
@@ -719,7 +1075,7 @@ pub extern "C" fn pon_runtime_end_critical_section() {
 /// Acquires a two-object critical section for generated-code callers.
 #[unsafe(no_mangle)]
 pub extern "C" fn pon_runtime_begin_critical_section2(left: *mut PyObject, right: *mut PyObject) {
-	push_critical_section(ordered_keys(&[critical_section_key(left), critical_section_key(right)]));
+	push_critical_section(section_keys2(left, right));
 }
 
 /// Releases the most recent two-object critical section for generated-code
@@ -1030,5 +1386,28 @@ mod tests {
 				"object {index} lost updates, so two threads were inside its section together"
 			);
 		}
+	}
+
+	#[test]
+	fn a_lock_is_kept_for_a_thread_that_waited_long() {
+		let _state = crate::thread_state::test_state_lock();
+		for late in [false, true] {
+			let (queue, mutex) = (WaitQueue::new(), std::sync::Mutex::new(()));
+			let before = std::time::Instant::now() - core::time::Duration::from_millis(20);
+			let since = late.then_some(before);
+			std::thread::scope(|scope| {
+				let waiter = scope.spawn(|| queue.wait(mutex.lock().unwrap(), None, since, None));
+				let kept = loop {
+					let _guard = mutex.lock().unwrap();
+					if !queue.waiters().is_empty() {
+						break queue.wake_first();
+					}
+				};
+				// On a slow machine, the other one can be late too.
+				assert!(kept || !late);
+				assert_eq!(waiter.join().unwrap(), kept);
+			});
+		}
+		assert!(!WaitQueue::new().wake_first());
 	}
 }

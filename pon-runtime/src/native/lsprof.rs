@@ -17,6 +17,7 @@ use crate::{
 	abi,
 	intern::intern,
 	object::{PyObject, PyObjectHeader, PyType},
+	rooted::Rooted,
 	types::exc::ExceptionKind,
 };
 
@@ -29,6 +30,26 @@ struct PyProfilerEntry {
 	total_seconds:  f64,
 	inline_seconds: f64,
 	calls:          *mut PyObject,
+}
+
+impl crate::gcroot::HeldRoots for PyProfilerEntry {
+	unsafe fn held_roots(&self, push: &mut dyn FnMut(*mut PyObject)) {
+		push(self.code);
+		push(self.calls);
+	}
+}
+
+/// Code objects by function address.
+struct CodeCache {
+	index: HashMap<usize, usize>,
+	codes: Rooted<*mut PyObject>,
+}
+
+impl CodeCache {
+	fn insert(&mut self, function: usize, code: *mut PyObject) {
+		self.index.insert(function, self.codes.len());
+		self.codes.push(code);
+	}
 }
 
 pub(super) fn make_module() -> Result<*mut PyObject, String> {
@@ -321,8 +342,8 @@ unsafe extern "C" fn profiler_getstats(argv: *mut *mut PyObject, argc: usize) ->
 		);
 	}
 	let snapshots = abi::lsprof_stats_snapshot(receiver);
-	let mut code_cache = HashMap::new();
-	let mut entries = Vec::with_capacity(snapshots.len());
+	let mut code_cache = CodeCache { index: HashMap::new(), codes: Rooted::new() };
+	let mut entries = Rooted::new();
 	for snapshot in snapshots {
 		let entry = profiler_entry_from_snapshot(&snapshot, &mut code_cache);
 		if entry.is_null() {
@@ -330,7 +351,7 @@ unsafe extern "C" fn profiler_getstats(argv: *mut *mut PyObject, argc: usize) ->
 		}
 		entries.push(entry);
 	}
-	build_list(entries)
+	build_list(entries.into_vec())
 }
 
 static PROFILER_ENTRY_TYPE: LazyLock<usize> = LazyLock::new(|| {
@@ -351,9 +372,9 @@ fn profiler_entry_type() -> *mut PyType {
 
 fn profiler_entry_from_snapshot(
 	snapshot: &abi::LsprofEntrySnapshot,
-	code_cache: &mut HashMap<usize, *mut PyObject>,
+	code_cache: &mut CodeCache,
 ) -> *mut PyObject {
-	let mut calls = Vec::with_capacity(snapshot.calls.len());
+	let mut calls = Rooted::new();
 	for call in &snapshot.calls {
 		let entry = profiler_entry_from_call(call, code_cache);
 		if entry.is_null() {
@@ -361,7 +382,7 @@ fn profiler_entry_from_snapshot(
 		}
 		calls.push(entry);
 	}
-	let calls = build_list(calls);
+	let calls = build_list(calls.into_vec());
 	if calls.is_null() {
 		return ptr::null_mut();
 	}
@@ -381,7 +402,7 @@ fn profiler_entry_from_snapshot(
 
 fn profiler_entry_from_call(
 	call: &abi::LsprofCallSnapshot,
-	code_cache: &mut HashMap<usize, *mut PyObject>,
+	code_cache: &mut CodeCache,
 ) -> *mut PyObject {
 	let calls = build_list(Vec::new());
 	if calls.is_null() {
@@ -409,7 +430,7 @@ fn alloc_profiler_entry(
 	inline_seconds: f64,
 	calls: *mut PyObject,
 ) -> *mut PyObject {
-	Box::into_raw(Box::new(PyProfilerEntry {
+	crate::gcroot::alloc_traced(PyProfilerEntry {
 		ob_base: PyObjectHeader::new(profiler_entry_type()),
 		code,
 		callcount,
@@ -417,17 +438,13 @@ fn alloc_profiler_entry(
 		total_seconds,
 		inline_seconds,
 		calls,
-	}))
-	.cast::<PyObject>()
+	})
 }
 
-fn code_object_for_function(
-	function: *mut PyObject,
-	code_cache: &mut HashMap<usize, *mut PyObject>,
-) -> *mut PyObject {
+fn code_object_for_function(function: *mut PyObject, code_cache: &mut CodeCache) -> *mut PyObject {
 	let key = function as usize;
-	if let Some(&code) = code_cache.get(&key) {
-		return code;
+	if let Some(&position) = code_cache.index.get(&key) {
+		return code_cache.codes[position];
 	}
 	if !function.is_null() {
 		let code = unsafe { abi::pon_get_attr(function, intern("__code__"), ptr::null_mut()) };

@@ -391,7 +391,7 @@ pub unsafe extern "C" fn pon_match_keys(
 		let values_guard = super::scoped_roots(&values as *const _);
 		for key in keys {
 			if exact_dict {
-				match unsafe { dict::dict_get(subject, *key) } {
+				match unsafe { dict::dict_get_locked(subject, *key) } {
 					Ok(Some(value)) => values.push(value),
 					Ok(None) => return unsafe { super::pon_none() },
 					Err(message) => return super::return_null_with_error(message),

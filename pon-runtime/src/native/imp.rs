@@ -45,7 +45,7 @@
 use std::{
 	path::PathBuf,
 	ptr,
-	sync::{Condvar, LazyLock, Mutex, MutexGuard},
+	sync::{LazyLock, Mutex, MutexGuard},
 };
 
 use num_traits::ToPrimitive;
@@ -56,6 +56,7 @@ use crate::{
 	abi::exc::raise_kind_error_text,
 	intern::{intern, resolve},
 	object::{PyObject, PyUnicode},
+	sync::WaitQueue,
 	thread_state::{pon_err_clear, pon_err_message},
 	types::exc::ExceptionKind,
 };
@@ -67,7 +68,7 @@ type BuiltinFn = unsafe extern "C" fn(*mut *mut PyObject, usize) -> *mut PyObjec
 const PYC_MAGIC_NUMBER_TOKEN: i64 = 168_627_755; // 0x0A0D_0E2B
 
 /// Owning thread and recursion depth of the import lock.
-static IMPORT_LOCK: LazyLock<(Mutex<Option<(usize, usize)>>, Condvar)> =
+static IMPORT_LOCK: LazyLock<(Mutex<Option<(usize, usize)>>, WaitQueue)> =
 	LazyLock::new(Default::default);
 
 // ---------------------------------------------------------------------------
@@ -202,7 +203,9 @@ unsafe extern "C" fn acquire_lock_entry(_argv: *mut *mut PyObject, _argc: usize)
 			},
 			Some(_) => {},
 		}
-		if crate::sync::wait_interruptibly(&IMPORT_LOCK.1, owner, None, |_| ()).is_err() {
+		if crate::sync::wait_interruptibly(&IMPORT_LOCK.1, &IMPORT_LOCK.0, owner, None, None, |_| ())
+			.is_err()
+		{
 			return ptr::null_mut();
 		}
 	}

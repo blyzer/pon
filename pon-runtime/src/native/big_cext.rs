@@ -34,6 +34,7 @@ use crate::{
 	abi,
 	intern::intern,
 	object::{PyObject, PyObjectHeader, PyType},
+	rooted::Rooted,
 	thread_state::{pon_err_clear, pon_err_message},
 	types::{
 		bytearray_ as bytearray_type, bytes_ as bytes_type, exc::ExceptionKind,
@@ -247,16 +248,19 @@ fn bytes_or_text_arg(object: *mut PyObject, name: &str) -> Result<Vec<u8>, *mut 
 	)))
 }
 
-fn sequence_items(object: *mut PyObject, name: &str) -> Result<Vec<*mut PyObject>, *mut PyObject> {
+fn sequence_items(
+	object: *mut PyObject,
+	name: &str,
+) -> Result<Rooted<*mut PyObject>, *mut PyObject> {
 	let object = crate::tag::untag_arg(object);
 	if object.is_null() {
 		return Err(type_error(&format!("{name} must be a sequence")));
 	}
-	if let Some(items) = unsafe { abi::seq::exact_list_slice(object) } {
-		return Ok(items.to_vec());
+	if let Some(items) = unsafe { abi::seq::exact_list_items(object) } {
+		return Ok(items);
 	}
 	if let Some(items) = unsafe { abi::seq::exact_tuple_slice(object) } {
-		return Ok(items.to_vec());
+		return Ok(items.to_vec().into());
 	}
 	Err(type_error(&format!("{name} must be a sequence, not '{}'", type_name(object))))
 }
@@ -656,7 +660,7 @@ fn sqlite_params_from_object(
 	if let Some(items) = unsafe { abi::seq::tuple_storage_slice(object) } {
 		return items.iter().copied().map(sqlite_py_to_value).collect();
 	}
-	if let Some(items) = unsafe { abi::seq::exact_list_slice(object) } {
+	if let Some(items) = unsafe { abi::seq::exact_list_items(object) } {
 		return items.iter().copied().map(sqlite_py_to_value).collect();
 	}
 	Err(type_error("parameters must be a sequence"))

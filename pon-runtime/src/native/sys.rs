@@ -1532,7 +1532,7 @@ unsafe extern "C" fn simple_namespace_new(
 		Ok(object) => object,
 		Err(message) => return return_null_with_error(message),
 	};
-	let mut pairs = Vec::new();
+	let mut pairs = crate::rooted::Rooted::new();
 	if let Some(&source) = positional.first() {
 		if unsafe { super::builtins_mod::collect_dict_update_pairs(source, &mut pairs) }.is_err() {
 			return std::ptr::null_mut();
@@ -1838,7 +1838,6 @@ unsafe extern "C" fn sys_exc_info(argv: *mut *mut PyObject, argc: usize) -> *mut
 /// errors) is the honest surface; no Python traceback rendering exists to
 /// reuse here.
 unsafe extern "C" fn sys_excepthook(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
-	use std::io::Write;
 
 	if argc != 3 {
 		return return_null_with_error(format!(
@@ -1863,13 +1862,9 @@ unsafe extern "C" fn sys_excepthook(argv: *mut *mut PyObject, argc: usize) -> *m
 		}
 	};
 	let message = super::builtins_mod::str_text(value);
-	let mut stderr = std::io::stderr().lock();
-	let outcome = if message.is_empty() {
-		writeln!(stderr, "{type_name}")
-	} else {
-		writeln!(stderr, "{type_name}: {message}")
-	};
-	if let Err(error) = outcome.and_then(|()| stderr.flush()) {
+	let separator = if message.is_empty() { "" } else { ": " };
+	let text = format!("{type_name}{separator}{message}\n");
+	if let Err(error) = crate::sys::write_stdio(crate::sys::Stdio::Err, text.as_bytes()) {
 		return return_null_with_error(format!("excepthook() failed to write stderr: {error}"));
 	}
 	// SAFETY: Singleton accessor.
@@ -2454,7 +2449,10 @@ unsafe extern "C" fn sys_displayhook(argv: *mut *mut PyObject, argc: usize) -> *
 	let Ok(text) = super::builtins_mod::try_repr_text(value) else {
 		return core::ptr::null_mut();
 	};
-	println!("{text}");
+	let line = format!("{text}\n");
+	if let Err(error) = crate::sys::write_stdio(crate::sys::Stdio::Out, line.as_bytes()) {
+		return return_null_with_error(format!("displayhook() failed to write stdout: {error}"));
+	}
 	unsafe { crate::abi::pon_none() }
 }
 
