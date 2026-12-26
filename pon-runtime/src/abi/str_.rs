@@ -5217,7 +5217,7 @@ fn normalize_str_slice(
 	} else if stop >= start {
 		0
 	} else {
-		((start - stop - 1) / (-step) + 1) as usize
+		(start - stop - 1) as usize / step.unsigned_abs() + 1
 	};
 	Ok(crate::types::slice_::SliceIndices { start, stop, step, len: slice_len })
 }

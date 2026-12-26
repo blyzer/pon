@@ -543,6 +543,9 @@ fn alloc_callable_sentinel_iter(callable: *mut PyObject, sentinel: *mut PyObject
 }
 
 fn alloc_range(start: i64, stop: i64, step: i64) -> *mut PyObject {
+	if !range_fits_i64(start, stop, step) {
+		return alloc_longrange(start.into(), stop.into(), step.into());
+	}
 	alloc_native(NativePayload::Range { start, stop, step }, range_type())
 }
 
@@ -756,7 +759,10 @@ unsafe extern "C" fn native_range_len_slot(object: *mut PyObject) -> isize {
 	match len.to_isize() {
 		Some(value) => value,
 		None => {
-			pon_err_set("Python int too large to convert to C ssize_t");
+			crate::abi::exc::raise_kind_error_text(
+				crate::types::exc::ExceptionKind::OverflowError,
+				"Python int too large to convert to C ssize_t",
+			);
 			-1
 		},
 	}
@@ -3143,9 +3149,16 @@ fn length(object: *mut PyObject) -> Result<i64, String> {
 		if let Some(native) = as_native(object) {
 			return match &native.payload {
 				NativePayload::Range { start, stop, step } => Ok(range_len(*start, *stop, *step)),
-				NativePayload::LongRange { start, stop, step } => longrange_len(start, stop, step)
-					.to_i64()
-					.ok_or_else(|| "Python int too large to convert to C ssize_t".to_owned()),
+				NativePayload::LongRange { start, stop, step } => {
+					longrange_len(start, stop, step).to_i64().ok_or_else(|| {
+						let message = "Python int too large to convert to C ssize_t";
+						crate::abi::exc::raise_kind_error_text(
+							crate::types::exc::ExceptionKind::OverflowError,
+							message,
+						);
+						message.to_owned()
+					})
+				},
 				_ => Err(len_type_error(object)),
 			};
 		}
@@ -3209,6 +3222,26 @@ fn len_type_error(object: *mut PyObject) -> String {
 	format!("object of type '{name}' has no len()")
 }
 
+/// Whether the length of a range and the value after its last one are `i64`s,
+/// so that neither [`range_len`] nor its iterator can overflow.
+fn range_fits_i64(start: i64, stop: i64, step: i64) -> bool {
+	const SAFE: core::ops::Range<i64> = -(1 << 61)..1 << 61;
+	if SAFE.contains(&start) && SAFE.contains(&stop) && SAFE.contains(&step) {
+		return true;
+	}
+	let (start, stop, step) = (i128::from(start), i128::from(stop), i128::from(step));
+	let distance = if step > 0 { stop - start } else { start - stop };
+	let len = if distance > 0 {
+		(distance - 1) / step.abs() + 1
+	} else {
+		0
+	};
+	step != i128::from(i64::MIN)
+		&& distance.abs() <= i128::from(i64::MAX)
+		&& i64::try_from(start + len * step).is_ok()
+}
+
+/// The arguments must meet [`range_fits_i64`].
 fn range_len(start: i64, stop: i64, step: i64) -> i64 {
 	if step > 0 {
 		if start >= stop {

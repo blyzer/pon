@@ -271,9 +271,13 @@ static TEST_STATE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 #[cfg(test)]
 #[must_use]
 pub fn test_state_lock() -> MutexGuard<'static, ()> {
-	TEST_STATE_LOCK
-		.lock()
-		.unwrap_or_else(|poison| poison.into_inner())
+	// A thread that already ran Python code must not hold up the collections of
+	// the test that has the lock.
+	crate::sync::blocking(|| {
+		TEST_STATE_LOCK
+			.lock()
+			.unwrap_or_else(|poison| poison.into_inner())
+	})
 }
 
 /// Records a Phase-A diagnostic error.

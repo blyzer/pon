@@ -6,6 +6,9 @@ set -u
 MODE="${1:-fast}"
 FAIL=0
 LOG="$(mktemp -d)/gate"
+# Property tests try the same cases every time, so that a gate failure belongs
+# to the change under test. Plain `cargo test` tries new ones.
+export PROPTEST_RNG_SEED="${PROPTEST_RNG_SEED:-42}"
 
 run() {
   local name="$1"; shift

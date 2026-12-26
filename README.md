@@ -115,6 +115,12 @@ The correctness contract is differential: a corpus module passes only if `pon` p
 
 The [full-suite baseline and failure analysis](docs/cpython-baseline.md) explains how to reproduce the 749-module run. CI publishes the raw scoreboard and a summary of recurring exceptions.
 
+Property tests ([proptest](https://docs.rs/proptest)) check the collector, dicts, sets, integers, slices and `marshal` against simple models with random input. The gate uses a fixed seed, `cargo test` a new one each time. A failing case is saved in `proptest-regressions/` and tried again from then on: commit it with the fix. A panic inside the runtime can abort the process before that, so choose the seed yourself when you try many cases:
+
+```sh
+PROPTEST_CASES=20000 PROPTEST_RNG_SEED=42 cargo test -p pon-gc -p pon-runtime --lib -- properties marshal
+```
+
 The standing gate is `scripts/gate.sh`; only its output counts as a gate claim:
 
 ```sh

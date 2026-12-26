@@ -598,10 +598,6 @@ impl WaitQueue {
 		waiter.state.load(Ordering::Acquire) == CHOSEN
 	}
 
-	pub(crate) fn notify_one(&self) {
-		self.notify(1);
-	}
-
 	/// Wakes the first thread. Returns whether it has waited so long that the
 	/// caller must keep what it gives up for it. Without that, a thread that
 	/// takes a lock again at once can win every time. `CPython` does the same

@@ -1884,6 +1884,9 @@ pub unsafe fn collect_stack_range_roots(
 }
 
 #[cfg(test)]
+mod properties;
+
+#[cfg(test)]
 mod tests {
 	use std::{
 		ptr,
@@ -1901,7 +1904,7 @@ mod tests {
 
 	/// Marking is on or off for the whole process, and objects allocated while
 	/// it is on survive a collection. So tests with a heap run one at a time.
-	fn reset_write_barrier_for_test() -> std::sync::MutexGuard<'static, ()> {
+	pub(super) fn reset_write_barrier_for_test() -> std::sync::MutexGuard<'static, ()> {
 		let guard = BARRIER_TEST_LOCK
 			.lock()
 			.unwrap_or_else(|poison| poison.into_inner());
@@ -1911,7 +1914,7 @@ mod tests {
 		guard
 	}
 
-	struct Roots(Vec<*mut u8>);
+	pub(super) struct Roots(pub(super) Vec<*mut u8>);
 
 	impl RootSource for Roots {
 		fn for_each_root(&mut self, visitor: &mut dyn FnMut(*mut u8)) {
