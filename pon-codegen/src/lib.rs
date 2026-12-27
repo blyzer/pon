@@ -382,6 +382,43 @@ mod tests {
 		}
 	}
 
+	/// The optimizing tier has no route from an error to a handler.
+	#[test]
+	fn functions_with_handlers_stay_on_the_baseline() {
+		let source = "
+def plain(n):
+    while n < 9:
+        n = n + 1
+    return 'text'
+def tries(n):
+    while n < 9:
+        n = n + 1
+    try: return open(n)
+    except OSError: return 'text'
+def finishes(n):
+    while n < 9:
+        n = n + 1
+    try: return open(n)
+    finally: n = 0
+def manages(n, lock):
+    while n < 9:
+        n = n + 1
+    with lock: return 'text'
+";
+		let mut program = pon_ir::lower_source(source).expect("valid source");
+		infer_module_types(&mut program, &ModuleAnnotations::default());
+		for (name, planned) in
+			[("plain", true), ("tries", false), ("finishes", false), ("manages", false)]
+		{
+			let functions = &program.functions;
+			let function = functions
+				.iter()
+				.find(|function| function.name == name)
+				.expect("function");
+			assert_eq!(plan_function(function).is_some(), planned, "{name}");
+		}
+	}
+
 	/// The JIT maps each block of code or data on its own. Two can be further
 	/// apart than any shorter reference reaches, which aborts the process.
 	#[test]

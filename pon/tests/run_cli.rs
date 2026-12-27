@@ -1625,6 +1625,78 @@ fn assert_script_passes(tag: &str, source: &str) {
 	);
 }
 
+#[test]
+fn handlers_still_catch_errors_after_many_calls() {
+	assert_script_passes(
+		"pon-hot-handlers",
+		r#"
+import time
+
+def convert(number, text):
+    result = number + 1
+    try: result += int(text)
+    except ValueError: return result
+    return result * 2
+def nested(number, divisor):
+    result = number + 1
+    try:
+        try: result += number // divisor
+        except KeyError: return 'wrong handler'
+    except ZeroDivisionError: result += 100
+    return result
+def in_loop(number, divisor):
+    total = 0
+    for i in range(5):
+        try: total += number // (divisor + i)
+        except ZeroDivisionError:
+            total += 1000
+            continue
+        total += 1
+    return total
+def finishes(number, divisor):
+    steps = []
+    try: steps.append(number // divisor)
+    except ZeroDivisionError: steps.append('except')
+    finally: steps.append(number + 1)
+    return steps
+class Suppress:
+    def __enter__(self): return self
+    def __exit__(self, kind, error, traceback): return kind is not None
+def suppressed(number, divisor):
+    with Suppress():
+        number += 1
+        number //= divisor
+        number += 10
+    return number
+def deleted(number, keep):
+    try:
+        if not keep: del number
+        return number + 1
+    except UnboundLocalError: return 'unbound'
+def unassigned(number, keep):
+    if keep: other = number
+    try: return other + 1
+    except UnboundLocalError: return 'unbound'
+
+for function, good, bad, expected in [
+    (convert, (7, '3'), (7, 'x'), 8),
+    (nested, (7, 3), (7, 0), 108),
+    (in_loop, (7, 3), (7, 0), 1017),
+    (finishes, (7, 3), (7, 0), ['except', 8]),
+    (suppressed, (7, 3), (7, 0), 8),
+    (deleted, (7, 3), (7, 0), 'unbound'),
+    (unassigned, (7, 3), (7, 0), 'unbound'),
+]:
+    assert function(*bad) == expected, ('cold', function.__name__)
+    for _ in range(300): function(*good)
+    # The optimized code is compiled on another thread.
+    time.sleep(0.1)
+    for _ in range(300):
+        assert function(*bad) == expected, ('hot', function.__name__)
+"#,
+	);
+}
+
 #[cfg(unix)]
 #[test]
 fn function_code_equality_tells_bodies_apart() {
