@@ -12,7 +12,7 @@ digraph pon_pipeline {
   ir [label="pon-ir/src/ir.rs\nModule → Function → Block\nInstKind + Terminator", fillcolor="#bfdbfe"];
   print [label="pon-ir/src/print.rs\nfunction_text\ninspectable PON IR", fillcolor="#e0f2fe"];
   baseline [label="pon-codegen/src/baseline.rs\nboxed tier-0", fillcolor="#dcfce7"];
-  optimize [label="pon-codegen/src/optimizing.rs\ntyped regions / feedback", fillcolor="#dcfce7"];
+  optimize [label="pon-codegen/src/optimizing.rs\ninline small ints", fillcolor="#dcfce7"];
   jit [label="pon-jit/src/tierup.rs + inspect.rs\nCranelift JIT / OSR", fillcolor="#bbf7d0"];
   object [label="pon-aot/src/object_module.rs\nCranelift object file", fillcolor="#fce7f3"];
   reach [label="pon-aot/src/reachable.rs\nreachable functions/modules", fillcolor="#fce7f3"];
@@ -23,7 +23,7 @@ digraph pon_pipeline {
   source -> parse -> desugar -> lower -> ir;
   ir -> print [label="debug/tests"];
   ir -> baseline;
-  ir -> optimize [label="typed tier"];
+  ir -> optimize [label="optimizing tier"];
   baseline -> jit;
   optimize -> jit;
   jit -> run;

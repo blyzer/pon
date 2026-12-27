@@ -108,6 +108,7 @@ pub type TierUpRootHook = unsafe extern "C" fn(TierUpRootVisit, *mut c_void);
 
 static TIERUP_HOOK: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 static TIERUP_ROOT_HOOK: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
+static TIERUP_FORK_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 /// Identity anchor for the Python-visible `object.__new__` staticmethod
 /// descriptor: `call_type_from_argv` must keep taking the default `tp_new`
 /// slot path when the only `__new__` in a class's MRO is object's generic
@@ -945,6 +946,12 @@ pub static HELPERS: &[HelperDecl] = &[
 		symbol:  "pon_rich_compare",
 		address: object::pon_rich_compare as *const (),
 		params:  PARAMS_OP_OBJ_OBJ,
+		ret:     AbiTy::PyObjectPtr,
+	},
+	HelperDecl {
+		symbol:  "pon_small_int",
+		address: number::pon_small_int as *const (),
+		params:  PARAMS_OBJ,
 		ret:     AbiTy::PyObjectPtr,
 	},
 	HelperDecl {
@@ -2022,6 +2029,9 @@ impl Drop for ClassConstructionRootGuard {
 
 unsafe impl Send for Runtime {}
 
+/// `Runtime::long_type`, for code that must not take the runtime lock.
+static LONG_TYPE: AtomicPtr<PyType> = AtomicPtr::new(ptr::null_mut());
+
 static RUNTIME: LazyLock<Mutex<Option<Runtime>>> = LazyLock::new(|| Mutex::new(None));
 
 fn runtime_lock() -> MutexGuard<'static, Option<Runtime>> {
@@ -2040,6 +2050,11 @@ pub(crate) fn runtime_is_initialized() -> bool {
 
 pub(crate) fn runtime_type_type() -> *mut PyType {
 	with_runtime(|runtime| runtime._type_type).unwrap_or(ptr::null_mut())
+}
+
+/// Whether `object` is exactly an `int`. It must not be tagged or null.
+pub(crate) unsafe fn is_boxed_int(object: *mut PyObject) -> bool {
+	unsafe { (*object).ob_type.cast_mut() == LONG_TYPE.load(Ordering::Acquire) }
 }
 
 /// Canonical `int` type object (C-API twin registration).
@@ -2290,6 +2305,7 @@ fn perform_runtime_init() -> Result<(), String> {
 
 			register_builtins(&mut runtime)?;
 			exc::publish_exception_type_roots(exception_types);
+			LONG_TYPE.store(runtime.long_type, Ordering::Release);
 			*slot = Some(runtime);
 			// The heap now has its final address (the slot is a process-lifetime
 			// static); publish it so GC allocation needs no runtime lock.
@@ -5564,6 +5580,18 @@ pub unsafe extern "C" fn pon_tierup_set_hook(hook: *mut ()) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pon_tierup_set_root_hook(hook: *mut ()) {
 	TIERUP_ROOT_HOOK.store(hook, Ordering::Release);
+}
+
+/// Sets what a forked child runs, before any Python code, to let go of the
+/// compiler thread of its parent. Only the first call has an effect.
+pub fn set_tierup_fork_hook(hook: fn()) {
+	let _ = TIERUP_FORK_HOOK.set(hook);
+}
+
+pub(crate) fn tierup_after_fork_in_child() {
+	if let Some(hook) = TIERUP_FORK_HOOK.get() {
+		hook();
+	}
 }
 
 /// Function-entry tier-up probe. Bumps hotness and queues tier-up once hot.

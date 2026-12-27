@@ -1704,9 +1704,7 @@ for function, good, bad, expected in [
 
 #[test]
 fn ordinary_code_does_the_same_after_many_calls() {
-	assert_script_passes(
-		"pon-hot-code",
-		r#"
+	let source = r#"
 import time
 def count_down(n):
     while n > 0: n = n - 1
@@ -1740,8 +1738,260 @@ for function, usual, other in cases:
     time.sleep(0.05)
     for _ in [0] * 300: function(*usual)
     assert [result(function, usual), result(function, other)] == before, function.__name__
-"#,
-	);
+"#;
+	assert_script_passes("pon-hot-code", source);
+	assert_script_passes_with("pon-hot-code-optimized", source, &OPTIMIZE);
+}
+
+#[cfg(unix)]
+#[test]
+fn hot_functions_share_locals_with_closures_and_builtins() {
+	let source = r#"
+import weakref
+def captured(n):
+    seen = []
+    def note(x): seen.append(x)
+    for i in range(n):
+        if i % 4000 == 0: note(i)
+    return seen
+assert captured(12001) == [0, 4000, 8000, 12000]
+
+def make():
+    a = "a"; c = "c"
+    def inner(n):
+        b = "own"
+        def get(): return b
+        i = 0
+        while i < n: i += 1
+        b = "changed"
+        return b, get()
+        return a, c
+    def show(): return a, c
+    return inner, show
+inner, show = make()
+for _ in range(3): assert inner(12000) == ("changed", "changed")
+assert show() == ("a", "c")
+
+def nested(n, m):
+    t = 0
+    for i in range(n):
+        for j in range(m):
+            try: t += j // (i % 3)
+            except ZeroDivisionError as error: t -= 1
+    return t
+expected = 3 * (sum(range(3000)) + sum(j // 2 for j in range(3000)) - 3000)
+assert [nested(9, 3000) for _ in range(3)] == [expected] * 3
+
+def outcome(function, *args):
+    try: return repr(function(*args))
+    except Exception as error: return type(error).__name__ + str(error)
+def local(function):
+    n = 1; n = n + 2
+    return function(n)
+def indexed(items):
+    n = 0; n = n + 1
+    items[n] = n
+    items += (n,)
+    return items[n], items[n:], [n], (n, n), {n: n}, f"{n}", repr(list[int, n])
+uses = [iter, memoryview, vars, weakref.ref, lambda n: isinstance(n, int), type, hash, str,
+        lambda n: "abc"[n:], lambda n: weakref.WeakSet([n])]
+def direct():
+    n = 1; n = n + 2
+    results = []
+    for use in uses:
+        try: results.append(repr(use(n)))
+        except TypeError as error: results.append(str(error))
+    try: iter(n)
+    except TypeError as error: results.append(str(error))
+    try: isinstance(1, n)
+    except TypeError as error: results.append("isinstance")
+    return results
+first = [outcome(local, use) for use in uses], direct(), indexed([0, 0, 0])
+for _ in range(60):
+    assert ([outcome(local, use) for use in uses], direct(), indexed([0, 0, 0])) == first
+
+def closure(k):
+    def body(n):
+        t = 0
+        while n: t += n * k; n -= 1
+        return t
+    return body
+for k in range(100):
+    body = closure(k)
+    for _ in range(20): assert body(3) == 6 * k
+"#;
+	assert_script_passes("pon-hot-closures", source);
+	assert_script_passes_with("pon-hot-closures-optimized", source, &OPTIMIZE);
+}
+
+#[cfg(unix)]
+#[test]
+fn blocked_signals_wait_for_the_program() {
+	let source = r#"
+import faulthandler, os, signal
+def total(n):
+    t = 0
+    for i in range(n): t += i
+    return t
+everything = signal.valid_signals()
+before = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+for _ in range(40): total(2000)  # starts the background compiler
+faulthandler.dump_traceback_later(600)
+signal.pthread_sigmask(signal.SIG_BLOCK, everything)
+assert signal.SIGUSR1 in signal.pthread_sigmask(signal.SIG_BLOCK, [])
+# Would end the program if another thread took it.
+os.kill(os.getpid(), signal.SIGUSR1)
+os.kill(os.getpid(), signal.SIGTRAP)
+for _ in range(40): total(2000)
+assert signal.sigpending() == {signal.SIGUSR1, signal.SIGTRAP}, signal.sigpending()
+assert signal.sigwait({signal.SIGTRAP}) == signal.SIGTRAP
+assert signal.sigwait({signal.SIGUSR1}) == signal.SIGUSR1
+signal.pthread_sigmask(signal.SIG_UNBLOCK, everything)
+assert signal.pthread_sigmask(signal.SIG_SETMASK, before) == set()
+faulthandler.cancel_dump_traceback_later()
+"#;
+	assert_script_passes("pon-signals", source);
+	assert_script_passes_with("pon-signals-background", source, &[("PON_OPTIMIZE", "1")]);
+}
+
+#[cfg(unix)]
+#[test]
+fn hot_functions_import_fork_and_make_functions() {
+	let source = r#"
+import gc, os, sys, tempfile
+with tempfile.TemporaryDirectory() as folder:
+    sys.path.insert(0, folder)
+    def module(name, source):
+        with open(os.path.join(folder, name + ".py"), "w") as file: file.write(source)
+    module("hot_loop", "i = 0\nwhile i < 12000: i += 1\nresult = i\n")
+    module("short_loop", "names = []\nfor n in 'abc': names.append(n)\n")
+    ends = []
+    def before(count):
+        total = 0
+        for i in range(count): total += i
+        import short_loop
+        ends.append(total)
+        return total, short_loop.names
+    def after():
+        while True:
+            done = 1
+            if done: break
+        import hot_loop
+        ends.append("after")
+        return hot_loop.result
+    assert before(12000) == (71994000, ["a", "b", "c"])
+    assert after() == 12000
+    assert ends == [71994000, "after"]
+
+def make(a):
+    b = a + 1
+    def inner(x): return x + b
+    return inner
+made = [make(i) for i in range(60)]
+assert [f(1) for f in made] == list(range(2, 62))
+assert len({f.__code__ for f in made}) == 1
+
+freed = []
+class Held:
+    def __del__(self): freed.append(1)
+def closure(held):
+    def body(x):
+        if held: return x + 1
+    return body
+def use(count):
+    for _ in range(count):
+        body = closure(Held())
+        for i in range(20): assert body(i) == i + 1
+use(40)
+child = os.fork()
+if child == 0:
+    freed.clear()
+    use(60)
+    for _ in range(50):
+        gc.collect()
+        if len(freed) > 40: os._exit(0)
+        use(1)
+        import time; time.sleep(0.02)
+    os._exit(1)
+assert os.waitpid(child, 0)[1] == 0
+
+try: from pon import tier
+except ImportError: tier = lambda function: "tier0"
+def queued(n):
+    t = 0
+    for i in range(n): t += i * 3 % 7
+    return t
+body = "    x = x + a * 2 - 1 if x < a else x - 1\n" * 60
+space = {}
+exec("".join(f"def f{i}(a):\n    x = a\n{body}    return x\n" for i in range(6)), space)
+for i in range(6):
+    for _ in range(16): space[f"f{i}"](3)
+for _ in range(16): queued(1)
+child = os.fork()
+if child == 0:
+    # Calls nothing else, because that could start the compiler too.
+    for _ in range(40): queued(20000)
+    os._exit(tier(queued) == "queued")
+assert os.waitpid(child, 0)[1] == 0
+"#;
+	assert_script_passes("pon-hot-imports", source);
+	assert_script_passes_with("pon-hot-imports-optimized", source, &OPTIMIZE);
+	assert_script_passes_with("pon-hot-imports-background", source, &[("PON_OPTIMIZE", "1")]);
+}
+
+/// Compiles with inline paths as soon as a function is hot.
+#[cfg(unix)]
+const OPTIMIZE: [(&str, &str); 2] = [("PON_OPTIMIZE", "1"), ("PON_SYNC_TIERUP", "1")];
+
+#[cfg(unix)]
+#[test]
+fn inline_int_operators_agree_with_the_runtime() {
+	let source = r#"
+import operator
+binary = [
+    (lambda a, b: a + b, operator.add), (lambda a, b: a - b, operator.sub),
+    (lambda a, b: a * b, operator.mul), (lambda a, b: a // b, operator.floordiv),
+    (lambda a, b: a % b, operator.mod), (lambda a, b: a & b, operator.and_),
+    (lambda a, b: a | b, operator.or_), (lambda a, b: a ^ b, operator.xor),
+    (lambda a, b: a >> b, operator.rshift), (lambda a, b: a < b, operator.lt),
+    (lambda a, b: a <= b, operator.le), (lambda a, b: a > b, operator.gt),
+    (lambda a, b: a >= b, operator.ge), (lambda a, b: a == b, operator.eq),
+    (lambda a, b: a != b, operator.ne), (lambda a, b: a is b, operator.is_),
+    (lambda a, b: a is not b, operator.is_not),
+    (lambda a, b: True if a < b else False, operator.lt),
+    (lambda a, b: True if a == b else False, operator.eq),
+]
+unary = [(lambda a: -a, operator.neg), (lambda a: +a, operator.pos),
+         (lambda a: ~a, operator.invert), (lambda a: not a, operator.not_),
+         (lambda a: True if a else False, operator.truth)]
+class Int(int): pass
+edges = [0, 1, 7, 64, 2**32, 3037000500, 2**62 - 1, 2**62, 2**63, 2**70]
+values = [n for edge in edges for n in (edge, -edge)] + [True, False, 2.5, -0.0, "", None, Int(3)]
+def result(function, *args):
+    try: value = function(*args)
+    except Exception as error: return type(error)
+    return type(value), repr(value)
+for function, _ in binary:
+    for i in range(50): function(i, 3)
+for function, _ in unary:
+    for i in range(50): function(i)
+for a in values:
+    for function, expected in unary:
+        assert result(function, a) == result(expected, a), (expected, a)
+    for b in values:
+        for function, expected in binary:
+            assert result(function, a, b) == result(expected, a, b), (expected, a, b)
+
+def same(a, b): return a is b, a is not b, id(a) == id(b)
+for _ in range(50):
+    for n in (1, -5, 1000):
+        [listed] = [n]
+        assert same(n, listed) == (True, False, True)
+        assert same(n, n + 1) == (False, True, False)
+        assert same(n, float(n)) == same(None, n) == (False, True, False)
+"#;
+	assert_script_passes("pon-inline-ints", source);
+	assert_script_passes_with("pon-inline-ints-optimized", source, &OPTIMIZE);
 }
 
 #[cfg(unix)]

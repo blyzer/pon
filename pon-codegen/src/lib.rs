@@ -8,7 +8,7 @@ use cranelift_module::{FuncId, Linkage, Module as ClifModule, ModuleError};
 use pon_ir::ir::Module as IrModule;
 
 use crate::{
-	baseline::{CodegenError, NameMap, compile_function as compile_baseline_function},
+	baseline::{CodeKind, CodegenError, NameMap, compile_function as compile_baseline_function},
 	helpers::declare_helpers,
 };
 
@@ -85,6 +85,7 @@ pub fn compile_ir_module<M: ClifModule>(
 			// frames stay on the conservative scan (see baseline::
 			// declare_gc_values).
 			mode == CompileMode::Jit,
+			CodeKind::baseline(ir_module, index),
 		)?;
 		module.define_function(func_ids[index], ctx)?;
 	}
@@ -94,9 +95,6 @@ pub fn compile_ir_module<M: ClifModule>(
 
 /// Whether the optimizing tier may compile anything: only if `PON_OPTIMIZE` is
 /// set to something other than `0`.
-///
-/// It is off by default because it is known to change what programs do: it
-/// can lose assignments, run them twice, and turn `bool` results into `int`.
 #[must_use]
 pub fn optimizing_tier_enabled() -> bool {
 	static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
@@ -105,12 +103,7 @@ pub fn optimizing_tier_enabled() -> bool {
 	*ENABLED
 }
 
-/// Compile typed IR through the Phase-D optimizing entry point.
-///
-/// Functions with a typed region that the optimizing lowerer can currently
-/// handle are emitted through the unboxed fast-path compiler.  Everything else
-/// is lowered by the baseline boxed compiler, preserving tier-0 semantics for
-/// functions that have no safe typed region yet.
+/// Compiles `ir_module` with the optimizing tier; see [`optimizing`].
 pub fn compile_optimized_ir_module<M: ClifModule>(
 	module: &mut M,
 	ir_module: &IrModule,
@@ -124,23 +117,23 @@ pub fn compile_optimized_ir_module<M: ClifModule>(
 	let entry_arg_counts = baseline::entry_arg_counts(ir_module);
 
 	for (index, function) in ir_module.functions.iter().enumerate() {
-		match optimizing::plan_function(function).filter(optimizing::can_compile_plan) {
-			Some(plan) => optimizing::compile_function(
-				module, &helpers, &func_ids, &names, function, &plan, ctx, fctx,
-			)?,
-			None => compile_baseline_function(
-				module,
-				&helpers,
-				&func_ids,
-				&ir_module.functions,
-				&names,
-				function,
-				entry_arg_counts[index],
-				ctx,
-				fctx,
-				mode == CompileMode::Jit,
-			)?,
-		}
+		compile_baseline_function(
+			module,
+			&helpers,
+			&func_ids,
+			&ir_module.functions,
+			&names,
+			function,
+			entry_arg_counts[index],
+			ctx,
+			fctx,
+			mode == CompileMode::Jit,
+			if can_optimize(function) {
+				CodeKind::Optimized
+			} else {
+				CodeKind::baseline(ir_module, index)
+			},
+		)?;
 		module.define_function(func_ids[index], ctx)?;
 	}
 
@@ -173,34 +166,18 @@ fn declare_ir_functions<M: ClifModule>(
 		.collect()
 }
 
-/// Ruff-AST annotation reader and opt-only annotation scrubber.
-pub mod annotations;
 /// Baseline Cranelift lowering for boxed Python IR with Phase-B family hubs.
 pub mod baseline;
 /// Runtime helper import declaration and Phase-B signature metadata.
 pub mod helpers;
-/// Local typed metadata inference for Phase-D AoT.
-pub mod infer;
 /// Shared Cranelift ISA and flag construction helpers.
 pub mod isa;
-/// Phase-D optimizing codegen planning and cold-twin lowering skeleton.
+/// The SSA values that instructions and terminators read.
+mod operands;
+/// The optimizing tier: inline paths for small ints in the baseline lowering.
 pub mod optimizing;
-/// Typed-region discovery for future optimizing-tier entry points.
-pub mod region;
 
-pub use annotations::{
-	AnnotationSource, FunctionAnnotations, LocalAnnotation, ModuleAnnotations,
-	read_module_annotations, strip_annotations_for_lowering,
-};
-pub use infer::infer_module_types;
-pub use optimizing::{
-	ColdCallSite, ColdTwinPlan, EntryGuard, FastPathPlan, GuardFailure, LoweringStep,
-	OptimizingPlan, StackMapDecl, lowering_steps, plan_function, plan_region,
-};
-pub use region::{
-	RegionExit, RegionExitKind, TypedInput, TypedRegion, TypedValue, find_maximal_typed_region,
-	inst_operands, inst_unboxed_type, is_fast_path_kind, terminator_operands,
-};
+pub use optimizing::can_optimize;
 
 #[cfg(test)]
 mod tests {
@@ -210,13 +187,7 @@ mod tests {
 		DataDescription, DataId, Module, ModuleDeclarations, ModuleReloc, ModuleResult,
 		default_libcall_names,
 	};
-	use pon_ir::{
-		ir::{
-			Block, BlockId, Function, FunctionId, Inst, InstKind, LocalId, Module as IrModule,
-			Terminator, Value,
-		},
-		types::Type,
-	};
+	use pon_ir::ir::{Module as IrModule, Terminator};
 	use pon_runtime::abi::HELPERS;
 
 	use super::*;
@@ -254,30 +225,6 @@ mod tests {
 		builder.symbol(FT_GC_STOP_REQUESTED, stop_requested as *const u8);
 	}
 
-	fn optimizable_load_local_module() -> IrModule {
-		IrModule {
-			functions: vec![Function {
-				name:               "typed_arg".to_owned(),
-				arity:              1,
-				is_coroutine:       false,
-				is_generator:       false,
-				is_async_generator: false,
-				params:             Default::default(),
-				n_locals:           1,
-				blocks:             vec![Block {
-					id:    BlockId(0),
-					insts: vec![
-						Inst::new(Value(0), InstKind::LoadLocal(LocalId(0)))
-							.with_inferred_type(Type::IntI64),
-					],
-					term:  Terminator::Return(Value(0)),
-				}],
-			}],
-			main:      FunctionId(0),
-			names:     vec![],
-		}
-	}
-
 	fn compiled_entry_clif(ir_module: &IrModule, optimized: bool) -> String {
 		let mut module = jit_module();
 		let mut ctx = module.make_context();
@@ -295,29 +242,10 @@ mod tests {
 	}
 
 	#[test]
-	fn optimized_module_entry_uses_typed_lowering_for_optimizable_function() {
-		let ir_module = optimizable_load_local_module();
-		assert!(
-			plan_function(&ir_module.functions[0]).is_some(),
-			"fixture must remain eligible for the optimizing entry"
-		);
-
-		let baseline = compiled_entry_clif(&ir_module, false);
-		let optimized = compiled_entry_clif(&ir_module, true);
-
-		assert!(
-			!baseline.contains("sshr.i64"),
-			"baseline entry should stay on the boxed lowering path:\n{baseline}"
-		);
-		assert!(
-			optimized.contains("sshr.i64"),
-			"optimized entry should untag the integer in the typed fast path:\n{optimized}"
-		);
-		assert!(
-			optimized.contains("brif"),
-			"optimized entry should emit typed guard control flow rather than pure boxed \
-			 CLIF:\n{optimized}"
-		);
+	fn only_the_optimizing_tier_compares_inline() {
+		let program = pon_ir::lower_source("while a < b: a = a + 1").expect("valid source");
+		assert!(!compiled_entry_clif(&program, false).contains("icmp slt"));
+		assert!(compiled_entry_clif(&program, true).contains("icmp slt"));
 	}
 
 	/// Forwards to a JIT module and keeps the kinds of references in its code.
@@ -395,43 +323,6 @@ mod tests {
 		}
 	}
 
-	/// The optimizing tier has no route from an error to a handler.
-	#[test]
-	fn functions_with_handlers_stay_on_the_baseline() {
-		let source = "
-def plain(n):
-    while n < 9:
-        n = n + 1
-    return 'text'
-def tries(n):
-    while n < 9:
-        n = n + 1
-    try: return open(n)
-    except OSError: return 'text'
-def finishes(n):
-    while n < 9:
-        n = n + 1
-    try: return open(n)
-    finally: n = 0
-def manages(n, lock):
-    while n < 9:
-        n = n + 1
-    with lock: return 'text'
-";
-		let mut program = pon_ir::lower_source(source).expect("valid source");
-		infer_module_types(&mut program, &ModuleAnnotations::default());
-		for (name, planned) in
-			[("plain", true), ("tries", false), ("finishes", false), ("manages", false)]
-		{
-			let functions = &program.functions;
-			let function = functions
-				.iter()
-				.find(|function| function.name == name)
-				.expect("function");
-			assert_eq!(plan_function(function).is_some(), planned, "{name}");
-		}
-	}
-
 	/// The JIT maps each block of code or data on its own. Two can be further
 	/// apart than any shorter reference reaches, which aborts the process.
 	#[test]
@@ -453,8 +344,7 @@ def loop(n):
     while n:
         n = 'text'
 ";
-		let mut program = pon_ir::lower_source(source).expect("valid source");
-		infer_module_types(&mut program, &ModuleAnnotations::default());
+		let program = pon_ir::lower_source(source).expect("valid source");
 		let function = |name: &str| {
 			let functions = &program.functions;
 			functions
@@ -462,10 +352,7 @@ def loop(n):
 				.find(|function| function.name == name)
 				.expect("function")
 		};
-		assert!(
-			plan_function(function("typed")).is_some_and(|plan| optimizing::can_compile_plan(&plan)),
-			"the optimizing tier must take this function"
-		);
+		assert!(can_optimize(function("typed")), "the optimizing tier must take this function");
 
 		// Each has references to its own module, whichever tier compiles it.
 		let check = |compile: &dyn Fn(&mut Recorder, &mut Context, &mut FunctionBuilderContext)| {

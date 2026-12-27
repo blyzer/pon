@@ -169,10 +169,12 @@ unsafe extern "C" fn op_truth(argv: *mut *mut PyObject, argc: usize) -> *mut PyO
 	}
 }
 
-/// Raw tagged-word identity: the same physical comparison compiled `is`
-/// performs (heap objects by pointer, immediate small ints by value).
+/// Whether `a is b`. An `int` with a tagged form can also be boxed, any number
+/// of times, so those are the same object if they are equal. Compiled code
+/// (`compare::lower_is_op`) and `id()` agree.
 fn same_object(a: *mut PyObject, b: *mut PyObject) -> bool {
-	a == b
+	let small = |object| unsafe { abi::number::pon_small_int(object) };
+	a == b || (!small(a).is_null() && small(a) == small(b))
 }
 
 unsafe extern "C" fn op_is(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {

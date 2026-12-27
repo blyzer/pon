@@ -12,10 +12,9 @@ execution-mode decision.
   lowered functions in a reachable module remain available to the backend.
 - Each selected source module is compiled to native object code and linked
   with Pon's runtime archive into a target executable.
-- `--opt` with `PON_OPTIMIZE=1` in the environment selects typed AoT lowering
-  when available; uncovered functions fall back to baseline lowering. Without
-  that variable `--opt` prints a note and has no effect, because typed lowering
-  still miscompiles some ordinary code.
+- `--opt` with `PON_OPTIMIZE=1` in the environment adds inline paths for
+  small ints to the baseline lowering. Without that variable `--opt` prints a
+  note and has no effect.
 - Dynamic imports are not followed as static edges. Runtime module roots are
   included best-effort and can be skipped if they cannot be lowered or violate
   dynamic-code policy.

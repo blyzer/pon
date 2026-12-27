@@ -4,7 +4,7 @@ use cranelift_codegen::ir::{self, FuncRef, InstBuilder, condcodes::IntCC};
 use cranelift_frontend::FunctionBuilder;
 use pon_ir::ir::{CmpOp, Value as IrValue};
 
-use super::{CodegenError, LowerState, call_pyobject_helper};
+use super::{CodegenError, HelperFuncRefs, LowerState, call_pyobject_helper, small_int};
 
 /// Reserve rich-comparison lowering.
 #[allow(dead_code)]
@@ -95,7 +95,7 @@ pub(crate) fn lower_compare_op(
 
 pub(crate) fn lower_is_op(
 	builder: &mut FunctionBuilder<'_>,
-	const_bool: FuncRef,
+	helpers: &HelperFuncRefs,
 	state: &LowerState,
 	lhs: IrValue,
 	rhs: IrValue,
@@ -103,18 +103,21 @@ pub(crate) fn lower_is_op(
 	ptr_ty: ir::Type,
 	exception_exit: ir::Block,
 ) -> Result<ir::Value, CodegenError> {
+	let pointers = state.never_int.contains(&lhs) || state.never_int.contains(&rhs);
 	let lhs = state.value(lhs)?;
 	let rhs = state.value(rhs)?;
-	let condition = builder.ins().icmp(
-		if negate {
-			IntCC::NotEqual
-		} else {
-			IntCC::Equal
-		},
-		lhs,
-		rhs,
-	);
-	Ok(box_bool_i32(builder, const_bool, condition, ptr_ty, exception_exit))
+	let same = builder.ins().icmp(IntCC::Equal, lhs, rhs);
+	let same = if pointers {
+		same
+	} else {
+		small_int::lower_same(builder, helpers.small_int, same, lhs, rhs)
+	};
+	let condition = if negate {
+		builder.ins().icmp_imm(IntCC::Equal, same, 0)
+	} else {
+		same
+	};
+	Ok(box_bool_i32(builder, helpers.const_bool, condition, ptr_ty, exception_exit))
 }
 
 pub(crate) fn lower_bool_test_op(
@@ -165,7 +168,7 @@ fn call_is_true(
 	status
 }
 
-fn box_bool_i32(
+pub(super) fn box_bool_i32(
 	builder: &mut FunctionBuilder<'_>,
 	const_bool: FuncRef,
 	condition: ir::Value,

@@ -17,7 +17,7 @@ flowchart TD
     P --> W{PON_SYNC_TIERUP non-empty?}
     W -->|No| B[Single background compiler thread]
     W -->|Yes| S[Compile synchronously]
-    B --> I[Clone IR, infer types, plan, compile]
+    B --> I[Compile with inline small-int paths]
     S --> I
     I --> R{Tier-1 usable and state still queued?}
     R -->|No| F[Keep tier-0 entry; disable or retire request]
@@ -25,10 +25,6 @@ flowchart TD
     U --> O{Matching OSR header and live set fits 16 slots?}
     O -->|Yes| E[Publish OSR entry]
     O -->|No| N[Use tier-1 on later function entries]
-    E --> D{Repeated guard deopts?}
-    N --> D
-    D -->|64 in epoch| A[Reset to tier-0 and increase retry backoff]
-    A -->|Epoch reaches 8| X[Disable further tier-up]
 ```
 
 The runtime intentionally does not depend on the concrete JIT implementation:
@@ -42,10 +38,10 @@ available if tier-up is disabled, deferred, ineligible, or fails.
 | --- | --- | --- |
 | Entry/loop thresholds | 16 calls; 10,000 loop backedges | `pon-runtime/src/abi.rs` |
 | Request ownership | Atomic queued state; feedback snapshot; GC-visible pin until request retires | `pon-runtime/src/abi.rs`, `pon-jit/src/tierup.rs` |
-| Compilation | One worker per driver by default; optional synchronous mode; clone registered IR before inference | `pon-jit/src/tierup.rs` |
+| Compilation | One worker per driver by default; optional synchronous mode; compile from the registered IR | `pon-jit/src/tierup.rs` |
 | Installation/failure | Install only from queued state; keep tier-0 on compile failure/ineligibility | `pon-jit/src/tierup.rs` |
 | OSR | Loop-header-specific entry; boxed local/live-value transfer; maximum 16 slots | `pon-jit/src/tierup.rs`, `pon-codegen/src/baseline/control.rs` |
-| Deopt backoff | Reset after 64 transfers; retry threshold grows by epoch; disable after epoch 8 | `pon-runtime/src/abi.rs` |
+| Deopt backoff (compiled code does not deoptimize at present) | Reset after 64 transfers; retry threshold grows by epoch; disable after epoch 8 | `pon-runtime/src/abi.rs` |
 
 The exact state, threshold, and transfer-buffer rules are maintained in the
 [JIT-tiering contract](../contracts/jit-tiering.md); this table is a navigation
@@ -53,8 +49,8 @@ map, not a second source of truth.
 
 ## Failure and correctness properties
 
-- Feedback narrows optimization planning but is not proof of a runtime type;
-  tier-1 guards remain responsible for invalidating assumptions.
+- Tier-1 code tests its operands each time and calls the tier-0 helper if an
+  inline path does not apply, so it assumes nothing that could stop being true.
 - Queue contention, driver shutdown, missing registered IR, a compile error,
   or an oversized OSR live set must not make the baseline entry unusable.
 - GC must see the queued function while the background thread holds its raw
@@ -63,9 +59,6 @@ map, not a second source of truth.
 - An OSR transfer must use the same local/live-value ordering on the producer
   and consumer sides. If the matching entry is absent, baseline execution
   continues rather than entering a different loop header.
-- A tier-1 deoptimization returns dispatch to tier 0 before another optimizing
-  attempt; repeated misses increase the threshold or eventually disable
-  recompilation.
 
 ## Tests and extension points
 

@@ -104,14 +104,14 @@
 <title>optimize</title>
 <path fill="#dcfce7" stroke="#334155" d="M1078.96,-97C1078.96,-97 939.55,-97 939.55,-97 933.55,-97 927.55,-91 927.55,-85 927.55,-85 927.55,-73 927.55,-73 927.55,-67 933.55,-61 939.55,-61 939.55,-61 1078.96,-61 1078.96,-61 1084.96,-61 1090.96,-67 1090.96,-73 1090.96,-73 1090.96,-85 1090.96,-85 1090.96,-91 1084.96,-97 1078.96,-97"/>
 <text xml:space="preserve" text-anchor="middle" x="1009.25" y="-80.55" font-family="Helvetica,sans-Serif" font-size="11.00">pon&#45;codegen/src/optimizing.rs</text>
-<text xml:space="preserve" text-anchor="middle" x="1009.25" y="-68.55" font-family="Helvetica,sans-Serif" font-size="11.00">typed regions / feedback</text>
+<text xml:space="preserve" text-anchor="middle" x="1009.25" y="-68.55" font-family="Helvetica,sans-Serif" font-size="11.00">inline small ints</text>
 </g>
 <!-- ir&#45;&gt;optimize -->
 <g id="edge7" class="edge">
 <title>ir&#45;&gt;optimize</title>
 <path fill="none" stroke="#475569" d="M832.77,-105.29C860.06,-101.2 890.9,-96.58 919.02,-92.37"/>
 <polygon fill="#475569" stroke="#475569" points="919.21,-94.82 925.77,-91.36 918.49,-89.97 919.21,-94.82"/>
-<text xml:space="preserve" text-anchor="middle" x="879.92" y="-102.6" font-family="Helvetica,sans-Serif" font-size="9.00">typed tier</text>
+<text xml:space="preserve" text-anchor="middle" x="879.92" y="-102.6" font-family="Helvetica,sans-Serif" font-size="9.00">optimizing tier</text>
 </g>
 <!-- reach -->
 <g id="node11" class="node">

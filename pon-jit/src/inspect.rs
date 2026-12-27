@@ -3,10 +3,7 @@
 //! Every tier-0 module compile registers its finalized entrypoints here (see
 //! [`crate::tierup::TierUpDriver::register_module`]); `pon.ir`/`pon.clif`/
 //! `pon.asm` resolve a function's tier-0 entry address through the
-//! [`pon_runtime::inspect`] hook into this process-wide registry. The registry
-//! is global rather than per-driver on purpose: the frontend creates one
-//! `JitEngine` per source module, so the active tier-up driver only knows the
-//! most recently compiled module.
+//! [`pon_runtime::inspect`] hook into this process-wide registry.
 
 use std::{
 	collections::HashMap,
@@ -18,7 +15,7 @@ use cranelift_frontend::FunctionBuilderContext;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Module as ClifModule, default_libcall_names};
 use pon_codegen::{
-	baseline::{NameMap, compile_function as compile_baseline_function, entry_arg_counts},
+	baseline::{CodeKind, NameMap, compile_function as compile_baseline_function, entry_arg_counts},
 	helpers::declare_helpers,
 	isa::{OptLevel, make_isa},
 };
@@ -116,6 +113,7 @@ fn lower_into(
 		// Match the executing tier-0 lowering so `pon.clif`/`pon.asm`
 		// render the code that actually runs (incl. safepoint spills).
 		true,
+		CodeKind::baseline(ir_module, function_index),
 	)
 	.map_err(render_error)?;
 	if !want_asm {

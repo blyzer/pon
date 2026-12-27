@@ -44,7 +44,7 @@ An initial Pon experiment should be deliberately narrower:
    repeatable or semantics are unclear.
 
 This is a research enabler, not an accepted implementation commitment. Pon's
-existing unboxed `i64` paths and typed-region lowerer are the natural starting
+inline small-int paths (`baseline/small_int.rs`) are the natural starting
 point; do not assume float unboxing or general object virtualization is already
 complete.
 
@@ -77,8 +77,7 @@ discipline with a different ABI:
 - X2 `crates/jit/src/opt/sink.rs`: trace-specific sinking algorithm.
 - Pon `pon-runtime/src/capi/mod.rs`, `twin.rs`, and `include/Python.h`: current
   Pon source-rebuild path.
-- Pon `pon-codegen/src/optimizing.rs` and `pon-codegen/src/region.rs`: existing
-  typed optimization boundary.
+- Pon `pon-codegen/src/baseline/small_int.rs`: existing inline paths.
 - [Pon native-extension design](native-extension-compatibility.md): proposed
   capability tiers and implementation gates.
 - [Runtime research roadmap](runtime-research-roadmap.md): dispositions for
