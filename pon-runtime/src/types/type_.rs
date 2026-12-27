@@ -1035,12 +1035,54 @@ unsafe fn validate_slot_layout(
 		.copied()
 		.filter(|base| unsafe { own_slot_count(*base) != 0 })
 		.count();
-	if slotted_bases > 1 {
+	if slotted_bases > 1 || unsafe { mixes_value_types(bases) } {
 		let message = "multiple bases have instance lay-out conflict";
 		unsafe { abi::exc::pon_raise_type_error(message.as_ptr(), message.len()) };
 		return false;
 	}
 	true
+}
+
+/// Whether `bases` derive from two built-in types that store their values
+/// differently, such as `list` and `dict`.
+unsafe fn mixes_value_types(bases: &[*mut PyType]) -> bool {
+	const VALUE_TYPES: [&str; 11] = [
+		"int",
+		"float",
+		"complex",
+		"str",
+		"bytes",
+		"bytearray",
+		"list",
+		"tuple",
+		"dict",
+		"set",
+		"frozenset",
+	];
+	let mut first = None;
+	for &base in bases {
+		if base.is_null() {
+			continue;
+		}
+		let value_type = if abi::exc::type_derives_base_exception(base.cast_const()) {
+			Some("BaseException")
+		} else {
+			unsafe { mro::mro_entries(base) }
+				.into_iter()
+				.filter(|entry| !entry.is_null() && !type_dispatches_python_dunders(*entry))
+				.find_map(|entry| {
+					let name = unsafe { (*entry).name() };
+					VALUE_TYPES
+						.into_iter()
+						.find(|&value_type| value_type == name)
+				})
+		};
+		if value_type.is_some() && first.is_some() && first != value_type {
+			return true;
+		}
+		first = first.or(value_type);
+	}
+	false
 }
 
 fn namespace_allows_dict(bases: &[*mut PyType], spec: &SlotSpec) -> bool {

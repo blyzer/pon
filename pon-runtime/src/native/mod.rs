@@ -91,6 +91,16 @@ pub(crate) fn decimal_digit_value(ch: char) -> Option<u32> {
 	unicodedata::decimal_digit_value(ch)
 }
 
+/// Whether `ch` is a digit for `str.isdigit()`.
+pub(crate) fn is_digit(ch: char) -> bool {
+	unicodedata::is_digit(ch)
+}
+
+/// Whether `ch` has a numeric value, as for `str.isnumeric()`.
+pub(crate) fn is_numeric(ch: char) -> bool {
+	unicodedata::is_numeric(ch)
+}
+
 pub(crate) fn at_fork_default_marker() -> *mut PyObject {
 	os::at_fork_default_marker()
 }

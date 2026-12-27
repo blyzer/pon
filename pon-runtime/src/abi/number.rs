@@ -5,7 +5,7 @@
 //! while routing concrete int/bool/float/complex operands through real numeric
 //! semantics before falling back to generic slot dispatch for foreign objects.
 
-use num_bigint::BigInt;
+use num_bigint::{BigInt, Sign};
 use num_integer::Integer;
 use num_traits::{Signed, ToPrimitive, Zero};
 
@@ -97,6 +97,11 @@ pub(crate) unsafe fn binary_op_with_flavor(
 ) -> *mut PyObject {
 	if let Some(result) = bool_bitwise_result(op, a, b) {
 		return result;
+	}
+	if !crate::tag::is_small_int(a) || !crate::tag::is_small_int(b) {
+		if let Some(result) = unsafe { abstract_op::class_number_operator(op, inplace, a, b) } {
+			return result;
+		}
 	}
 	super::catch_object_helper(|| match unsafe { (numeric_value(a), numeric_value(b)) } {
 		(Some(left), Some(right)) => {
@@ -191,6 +196,14 @@ pub unsafe extern "C" fn pon_unary_op(
 				return int::from_i64(if value { -2 } else { -1 });
 			}
 		}
+		let name = match op {
+			UNARY_NEG => "__neg__",
+			UNARY_POS => "__pos__",
+			_ => "__invert__",
+		};
+		if let Some(result) = unsafe { abstract_op::class_unary_operator(name, a) } {
+			return result;
+		}
 		match unsafe { numeric_value(a) } {
 			Some(value) => unary_numeric(op, value),
 			None => unsafe { unary_fallback(op, a) },
@@ -226,7 +239,7 @@ pub unsafe extern "C" fn pon_number_inplace(
 ) -> *mut PyObject {
 	unsafe { super::record_feedback_binary(feedback, a, b) };
 	super::catch_object_helper(|| {
-		if crate::tag::is_small_int(a) {
+		if crate::tag::is_small_int(a) && crate::tag::is_small_int(b) {
 			if let (Some(left), Some(right)) = unsafe { (numeric_value(a), numeric_value(b)) } {
 				let result = binary_numeric(op, left, right);
 				if result.is_null() || !unsafe { abstract_op::is_not_implemented(result) } {
@@ -296,6 +309,9 @@ pub fn abs_object(object: *mut PyObject) -> *mut PyObject {
 	super::catch_object_helper(|| {
 		unsafe {
 			install_runtime_int_slots(object);
+			if let Some(result) = abstract_op::class_unary_operator("__abs__", object) {
+				return result;
+			}
 		}
 		match unsafe { numeric_value(object) } {
 			Some(NumericValue::IntI64(value)) => value
@@ -303,7 +319,7 @@ pub fn abs_object(object: *mut PyObject) -> *mut PyObject {
 				.map_or_else(|| int::from_bigint(BigInt::from(value).abs()), int::from_i64),
 			Some(NumericValue::Int(value)) => int::from_bigint(value.abs()),
 			Some(NumericValue::Float(value)) => float::from_f64(value.abs()),
-			Some(NumericValue::Complex(real, imag)) => float::from_f64(real.hypot(imag)),
+			Some(NumericValue::Complex(real, imag)) => complex_absolute(real, imag),
 			None => raise_type_error("bad operand type for abs()"),
 		}
 	})
@@ -332,7 +348,7 @@ pub fn divmod_objects(left: *mut PyObject, right: *mut PyObject) -> *mut PyObjec
 	})
 }
 
-fn divmod_ints(left: &BigInt, right: &BigInt) -> *mut PyObject {
+pub(crate) fn divmod_ints(left: &BigInt, right: &BigInt) -> *mut PyObject {
 	if right.is_zero() {
 		return raise_zero_division_error("division by zero");
 	}
@@ -341,18 +357,42 @@ fn divmod_ints(left: &BigInt, right: &BigInt) -> *mut PyObject {
 	unsafe { crate::abi::seq::pon_build_tuple(values.as_mut_ptr(), values.len()) }
 }
 
+/// `(left // right, left % right)`. The remainder is exact and has the sign of
+/// `right`.
+fn float_div_mod(left: f64, right: f64) -> (f64, f64) {
+	let mut remainder = left % right;
+	let mut quotient = (left - remainder) / right;
+	if remainder == 0.0 {
+		remainder = 0.0_f64.copysign(right);
+	} else if (right < 0.0) != (remainder < 0.0) {
+		remainder += right;
+		quotient -= 1.0;
+	}
+	if quotient == 0.0 {
+		return (0.0_f64.copysign(left / right), remainder);
+	}
+	let floor = quotient.floor();
+	(
+		if quotient - floor > 0.5 {
+			floor + 1.0
+		} else {
+			floor
+		},
+		remainder,
+	)
+}
+
 fn divmod_reals(left: NumericValue, right: NumericValue) -> *mut PyObject {
 	let Some(left) = real_as_f64(left) else {
-		return raise_type_error("int too large to convert to float");
+		return raise_too_large_for_float("int too large to convert to float");
 	};
 	let Some(right) = real_as_f64(right) else {
-		return raise_type_error("int too large to convert to float");
+		return raise_too_large_for_float("int too large to convert to float");
 	};
 	if right == 0.0 {
 		return raise_zero_division_error("division by zero");
 	}
-	let quotient = (left / right).floor();
-	let remainder = left - quotient * right;
+	let (quotient, remainder) = float_div_mod(left, right);
 	let mut values = [float::from_f64(quotient), float::from_f64(remainder)];
 	unsafe { crate::abi::seq::pon_build_tuple(values.as_mut_ptr(), values.len()) }
 }
@@ -373,7 +413,7 @@ pub unsafe extern "C" fn pon_number_as_f64(object: *mut PyObject) -> f64 {
 			Some(NumericValue::IntI64(value)) => float::from_f64(value as f64),
 			Some(NumericValue::Int(value)) => match value.to_f64() {
 				Some(value) => float::from_f64(value),
-				None => raise_type_error("int too large to convert to float"),
+				None => raise_too_large_for_float("int too large to convert to float"),
 			},
 			Some(NumericValue::Float(value)) => float::from_f64(value),
 			Some(NumericValue::Complex(..)) => raise_type_error("can't convert complex to float"),
@@ -532,7 +572,7 @@ fn binary_i64_fallback(op: NumberOp, left: i64, right: i64) -> *mut PyObject {
 	binary_int(op, &BigInt::from(left), &BigInt::from(right))
 }
 
-fn binary_int(op: NumberOp, left: &BigInt, right: &BigInt) -> *mut PyObject {
+pub(crate) fn binary_int(op: NumberOp, left: &BigInt, right: &BigInt) -> *mut PyObject {
 	match op {
 		BINARY_ADD => int::from_bigint(left + right),
 		BINARY_SUB => int::from_bigint(left - right),
@@ -555,10 +595,12 @@ fn binary_int(op: NumberOp, left: &BigInt, right: &BigInt) -> *mut PyObject {
 		BINARY_AND => int::from_bigint(left & right),
 		BINARY_OR => int::from_bigint(left | right),
 		BINARY_XOR => int::from_bigint(left ^ right),
-		BINARY_DIV => match (left.to_f64(), right.to_f64()) {
-			(_, Some(0.0)) => raise_zero_division_error("division by zero"),
-			(Some(left), Some(right)) => float::from_f64(left / right),
-			_ => raise_type_error("int too large to convert to float"),
+		BINARY_DIV if right.is_zero() => raise_zero_division_error("division by zero"),
+		BINARY_DIV => match divide_ints(left, right) {
+			quotient if quotient.is_infinite() => {
+				raise_too_large_for_float("integer division result too large for a float")
+			},
+			quotient => float::from_f64(quotient),
 		},
 		// Numeric domain rejection (`1 @ 2`): NotImplemented lets the caller
 		// run the full dispatch and raise the operand-typed TypeError.
@@ -568,10 +610,10 @@ fn binary_int(op: NumberOp, left: &BigInt, right: &BigInt) -> *mut PyObject {
 
 fn pow_int(left: &BigInt, right: &BigInt) -> *mut PyObject {
 	if right.is_negative() {
-		return match (left.to_f64(), right.to_f64()) {
+		return match (int_as_f64(left), int_as_f64(right)) {
 			(Some(0.0), _) => raise_zero_division_error("zero to a negative power"),
 			(Some(left), Some(right)) => float::from_f64(left.powf(right)),
-			_ => raise_type_error("int too large to convert to float"),
+			_ => raise_too_large_for_float("int too large to convert to float"),
 		};
 	}
 	let Some(exponent) = right.to_u32() else {
@@ -595,11 +637,17 @@ fn shift_int(left: &BigInt, right: &BigInt, left_shift: bool) -> *mut PyObject {
 }
 
 fn binary_float(op: NumberOp, left: NumericValue, right: NumericValue) -> *mut PyObject {
+	if matches!(
+		op,
+		BINARY_LSHIFT | BINARY_RSHIFT | BINARY_AND | BINARY_OR | BINARY_XOR | BINARY_MATMUL
+	) {
+		return unsafe { super::pon_not_implemented() };
+	}
 	let Some(left) = real_as_f64(left) else {
-		return raise_type_error("int too large to convert to float");
+		return raise_too_large_for_float("int too large to convert to float");
 	};
 	let Some(right) = real_as_f64(right) else {
-		return raise_type_error("int too large to convert to float");
+		return raise_too_large_for_float("int too large to convert to float");
 	};
 
 	match op {
@@ -617,14 +665,14 @@ fn binary_float(op: NumberOp, left: NumericValue, right: NumericValue) -> *mut P
 			if right == 0.0 {
 				raise_zero_division_error("division by zero")
 			} else {
-				float::from_f64((left / right).floor())
+				float::from_f64(float_div_mod(left, right).0)
 			}
 		},
 		BINARY_MOD => {
 			if right == 0.0 {
 				raise_zero_division_error("division by zero")
 			} else {
-				float::from_f64(left - (left / right).floor() * right)
+				float::from_f64(float_div_mod(left, right).1)
 			}
 		},
 		BINARY_POW => {
@@ -632,8 +680,14 @@ fn binary_float(op: NumberOp, left: NumericValue, right: NumericValue) -> *mut P
 			// exponents keep the IEEE special-case results (float_pow).
 			if left == 0.0 && right < 0.0 && right.is_finite() {
 				raise_zero_division_error("zero to a negative power")
+			} else if left < 0.0 && left.is_finite() && right.is_finite() && right.fract() != 0.0 {
+				pow_complex((left, 0.0), (right, 0.0))
 			} else {
-				float::from_f64(left.powf(right))
+				let power = left.powf(right);
+				if power.is_infinite() && left.is_finite() && right.is_finite() {
+					return raise_power_too_large();
+				}
+				float::from_f64(power)
 			}
 		},
 		_ => unsafe { super::pon_not_implemented() },
@@ -641,54 +695,209 @@ fn binary_float(op: NumberOp, left: NumericValue, right: NumericValue) -> *mut P
 }
 
 fn binary_complex(op: NumberOp, left: NumericValue, right: NumericValue) -> *mut PyObject {
+	if !matches!(op, BINARY_ADD | BINARY_SUB | BINARY_MUL | BINARY_DIV | BINARY_POW) {
+		return unsafe { super::pon_not_implemented() };
+	}
+	let left_is_real = !matches!(left, NumericValue::Complex(..));
+	let right_is_real = !matches!(right, NumericValue::Complex(..));
 	let Some((left_real, left_imag)) = as_complex(left) else {
-		return raise_type_error("int too large to convert to complex");
+		return raise_too_large_for_float("int too large to convert to float");
 	};
 	let Some((right_real, right_imag)) = as_complex(right) else {
-		return raise_type_error("int too large to convert to complex");
+		return raise_too_large_for_float("int too large to convert to float");
 	};
 
+	// A real number has no imaginary part, not even a zero whose sign counts.
+	match (op, left_is_real, right_is_real) {
+		(BINARY_ADD, true, _) => return complex_::from_f64s(left_real + right_real, right_imag),
+		(BINARY_ADD, _, true) => return complex_::from_f64s(left_real + right_real, left_imag),
+		(BINARY_SUB, true, _) => return complex_::from_f64s(left_real - right_real, -right_imag),
+		(BINARY_SUB, _, true) => return complex_::from_f64s(left_real - right_real, left_imag),
+		(BINARY_MUL, true, _) => {
+			return complex_::from_f64s(left_real * right_real, left_real * right_imag);
+		},
+		(BINARY_MUL, _, true) => {
+			return complex_::from_f64s(left_real * right_real, left_imag * right_real);
+		},
+		(BINARY_DIV, _, true) if right_real != 0.0 => {
+			return complex_::from_f64s(left_real / right_real, left_imag / right_real);
+		},
+		(BINARY_DIV, true, _) if (right_real, right_imag) != (0.0, 0.0) => {
+			let (real, imag) = divide_real_by_complex(left_real, (right_real, right_imag));
+			return complex_::from_f64s(real, imag);
+		},
+		_ => {},
+	}
 	match op {
 		BINARY_ADD => complex_::from_f64s(left_real + right_real, left_imag + right_imag),
 		BINARY_SUB => complex_::from_f64s(left_real - right_real, left_imag - right_imag),
-		BINARY_MUL => complex_::from_f64s(
-			left_real * right_real - left_imag * right_imag,
-			left_real * right_imag + left_imag * right_real,
-		),
-		BINARY_DIV => {
-			let denominator = right_real.mul_add(right_real, right_imag * right_imag);
-			if denominator == 0.0 {
-				raise_zero_division_error("division by zero")
-			} else {
-				complex_::from_f64s(
-					(left_real * right_real + left_imag * right_imag) / denominator,
-					(left_imag * right_real - left_real * right_imag) / denominator,
-				)
-			}
+		BINARY_MUL => {
+			let (real, imag) = multiply_complex((left_real, left_imag), (right_real, right_imag));
+			complex_::from_f64s(real, imag)
 		},
-		BINARY_POW => pow_complex(left_real, left_imag, right_real, right_imag),
+		BINARY_DIV => match divide_complex((left_real, left_imag), (right_real, right_imag)) {
+			Some((real, imag)) => complex_::from_f64s(real, imag),
+			None => raise_zero_division_error("division by zero"),
+		},
+		BINARY_POW => pow_complex((left_real, left_imag), (right_real, right_imag)),
 		_ => unsafe { super::pon_not_implemented() },
 	}
 }
 
-fn pow_complex(left_real: f64, left_imag: f64, right_real: f64, right_imag: f64) -> *mut PyObject {
-	if left_real == 0.0 && left_imag == 0.0 {
-		if right_real == 0.0 && right_imag == 0.0 {
-			return complex_::from_f64s(1.0, 0.0);
-		}
-		if right_real < 0.0 || right_imag != 0.0 {
-			return raise_zero_division_error("zero to a negative or complex power");
-		}
-		return complex_::from_f64s(0.0, 0.0);
-	}
+type ComplexParts = (f64, f64);
 
-	let radius = left_real.hypot(left_imag);
-	let theta = left_imag.atan2(left_real);
-	let log_real = radius.ln();
-	let exp_real = right_real * log_real - right_imag * theta;
-	let exp_imag = right_real * theta + right_imag * log_real;
-	let scale = exp_real.exp();
-	complex_::from_f64s(scale * exp_imag.cos(), scale * exp_imag.sin())
+pub(crate) fn complex_absolute(real: f64, imag: f64) -> *mut PyObject {
+	let radius = real.hypot(imag);
+	if radius.is_infinite() && real.is_finite() && imag.is_finite() {
+		return raise_too_large_for_float("absolute value too large");
+	}
+	float::from_f64(radius)
+}
+
+fn multiply_complex((mut a, mut b): ComplexParts, (mut c, mut d): ComplexParts) -> ComplexParts {
+	let product = (a * c - b * d, a * d + b * c);
+	if !product.0.is_nan() || !product.1.is_nan() {
+		return product;
+	}
+	// As in C99, annex G: the product of an infinity is one.
+	let zero_nan = |part: &mut f64| {
+		if part.is_nan() {
+			*part = 0.0_f64.copysign(*part);
+		}
+	};
+	let mut infinite = false;
+	if a.is_infinite() || b.is_infinite() {
+		(a, b) = infinite_direction((a, b));
+		zero_nan(&mut c);
+		zero_nan(&mut d);
+		infinite = true;
+	}
+	if c.is_infinite() || d.is_infinite() {
+		(c, d) = infinite_direction((c, d));
+		zero_nan(&mut a);
+		zero_nan(&mut b);
+		infinite = true;
+	}
+	if !infinite
+		&& [a * c, b * d, a * d, b * c]
+			.iter()
+			.any(|part| part.is_infinite())
+	{
+		[&mut a, &mut b, &mut c, &mut d]
+			.into_iter()
+			.for_each(zero_nan);
+		infinite = true;
+	}
+	if infinite {
+		(f64::INFINITY * (a * c - b * d), f64::INFINITY * (a * d + b * c))
+	} else {
+		product
+	}
+}
+
+/// The direction of a value with an infinite part.
+fn infinite_direction((real, imag): ComplexParts) -> ComplexParts {
+	let unit = |part: f64| f64::from(u8::from(part.is_infinite())).copysign(part);
+	(unit(real), unit(imag))
+}
+
+/// Divides like CPython, by the larger part of the divisor first. `None` for a
+/// division by zero.
+fn divide_complex((a, b): ComplexParts, (c, d): ComplexParts) -> Option<ComplexParts> {
+	if c == 0.0 && d == 0.0 {
+		return None;
+	}
+	let quotient = if c.abs() >= d.abs() {
+		let ratio = d / c;
+		let divisor = c + d * ratio;
+		((a + b * ratio) / divisor, (b - a * ratio) / divisor)
+	} else {
+		let ratio = c / d;
+		let divisor = c * ratio + d;
+		((a * ratio + b) / divisor, (b * ratio - a) / divisor)
+	};
+	if !quotient.0.is_nan() || !quotient.1.is_nan() {
+		return Some(quotient);
+	}
+	let finite = |(real, imag): ComplexParts| real.is_finite() && imag.is_finite();
+	let infinite = |(real, imag): ComplexParts| real.is_infinite() || imag.is_infinite();
+	Some(if infinite((a, b)) && finite((c, d)) {
+		let (x, y) = infinite_direction((a, b));
+		(f64::INFINITY * (x * c + y * d), f64::INFINITY * (y * c - x * d))
+	} else if infinite((c, d)) && finite((a, b)) {
+		let (x, y) = infinite_direction((c, d));
+		(0.0 * (a * x + b * y), 0.0 * (b * x - a * y))
+	} else {
+		quotient
+	})
+}
+
+/// Like [`divide_complex`] for a dividend without an imaginary part.
+fn divide_real_by_complex(a: f64, (c, d): ComplexParts) -> ComplexParts {
+	let quotient = if c.abs() >= d.abs() {
+		let ratio = d / c;
+		let divisor = c + d * ratio;
+		(a / divisor, (-a * ratio) / divisor)
+	} else {
+		let ratio = c / d;
+		let divisor = c * ratio + d;
+		((a * ratio) / divisor, -a / divisor)
+	};
+	if quotient.0.is_nan()
+		&& quotient.1.is_nan()
+		&& a.is_finite()
+		&& (c.is_infinite() || d.is_infinite())
+	{
+		let (x, y) = infinite_direction((c, d));
+		return (0.0 * (a * x), 0.0 * (-a * y));
+	}
+	quotient
+}
+
+fn pow_complex(base: ComplexParts, exponent: ComplexParts) -> *mut PyObject {
+	let (real, imag) = exponent;
+	let power = if exponent == (0.0, 0.0) {
+		Some((1.0, 0.0))
+	} else if imag == 0.0 && real.trunc() == real && real.abs() <= 100.0 {
+		// Repeated multiplication is exact for small integers.
+		let mut result = (1.0, 0.0);
+		let mut square = base;
+		let mut bits = real.abs() as u32;
+		while bits != 0 {
+			if bits & 1 == 1 {
+				result = multiply_complex(result, square);
+			}
+			bits >>= 1;
+			square = multiply_complex(square, square);
+		}
+		if real < 0.0 && base != (0.0, 0.0) {
+			divide_complex((1.0, 0.0), result)
+		} else if real < 0.0 {
+			None
+		} else {
+			Some(result)
+		}
+	} else if base == (0.0, 0.0) {
+		// CPython lets a NaN pass.
+		(imag == 0.0 && (real >= 0.0 || real.is_nan())).then_some((0.0, 0.0))
+	} else {
+		let radius = base.0.hypot(base.1);
+		let angle = base.1.atan2(base.0);
+		let mut scale = radius.powf(real);
+		let mut phase = angle * real;
+		if imag != 0.0 {
+			scale *= (-angle * imag).exp();
+			phase += imag * radius.ln();
+		}
+		Some((scale * phase.cos(), scale * phase.sin()))
+	};
+	match power {
+		None => raise_zero_division_error("zero to a negative or complex power"),
+		Some((real, imag)) if real.is_infinite() || imag.is_infinite() => {
+			raise_too_large_for_float("complex exponentiation")
+		},
+		Some((real, imag)) => complex_::from_f64s(real, imag),
+	}
 }
 
 fn unary_numeric(op: NumberOp, value: NumericValue) -> *mut PyObject {
@@ -722,10 +931,76 @@ fn unary_numeric(op: NumberOp, value: NumericValue) -> *mut PyObject {
 	}
 }
 
+/// `None` if the value is too large.
+pub(crate) fn int_as_f64(value: &BigInt) -> Option<f64> {
+	value.to_f64().filter(|value| value.is_finite())
+}
+
+/// The float nearest to `left / right`, infinite if that is too large.
+fn divide_ints(left: &BigInt, right: &BigInt) -> f64 {
+	const EXACT_BITS: u64 = f64::MANTISSA_DIGITS as u64;
+	if left.bits() <= EXACT_BITS
+		&& right.bits() <= EXACT_BITS
+		&& let (Some(left), Some(right)) = (left.to_f64(), right.to_f64())
+	{
+		return left / right;
+	}
+	// Scale so that the integer quotient has 55 or 56 bits: two more than fit.
+	let negative = (left.sign() == Sign::Minus) != (right.sign() == Sign::Minus);
+	let signed = |magnitude: f64| if negative { -magnitude } else { magnitude };
+	if left.is_zero() {
+		return signed(0.0);
+	}
+	let shift = 55 - (left.bits() as i64 - right.bits() as i64);
+	let (scaled_left, scaled_right) = if shift >= 0 {
+		(left.magnitude() << shift as u64, right.magnitude().clone())
+	} else {
+		(left.magnitude().clone(), right.magnitude() << shift.unsigned_abs())
+	};
+	let (quotient, remainder) = scaled_left.div_rem(&scaled_right);
+	let mut quotient = quotient.to_u64().unwrap_or(0);
+	// Round once, to the bits that the result can hold; ties go to even.
+	let bits = i64::from(64 - quotient.leading_zeros());
+	let dropped = (bits - EXACT_BITS as i64).max(shift - 1074);
+	if dropped > bits {
+		return signed(0.0);
+	}
+	let half = 1u64 << (dropped - 1);
+	let rest = quotient & ((half << 1) - 1);
+	quotient >>= dropped;
+	if rest > half || rest == half && (!remainder.is_zero() || quotient & 1 == 1) {
+		quotient += 1;
+	}
+	signed(float::scale(quotient as f64, (dropped - shift).min(2000) as i32))
+}
+
+pub(crate) fn raise_too_large_for_float(message: &str) -> *mut PyObject {
+	crate::abi::exc::raise_kind_error_text(crate::types::exc::ExceptionKind::OverflowError, message)
+}
+
+/// `OverflowError(34, 'Numerical result out of range')`, from C's `pow`.
+fn raise_power_too_large() -> *mut PyObject {
+	let kind = crate::types::exc::ExceptionKind::OverflowError;
+	let text = "Numerical result out of range";
+	let mut args = vec![core::ptr::null_mut(); 2];
+	let _roots = crate::abi::scoped_roots(&args as *const _);
+	args[0] = unsafe { crate::abi::pon_const_int(i64::from(libc::ERANGE)) };
+	args[1] = unsafe { crate::abi::pon_const_str(text.as_ptr(), text.len()) };
+	if args.iter().any(|arg| arg.is_null()) {
+		return core::ptr::null_mut();
+	}
+	let ty = crate::abi::exception_type_object(kind).cast::<PyObject>();
+	let error = unsafe { crate::abi::pon_call(ty, args.as_mut_ptr(), args.len()) };
+	if error.is_null() {
+		return core::ptr::null_mut();
+	}
+	unsafe { crate::abi::exc::pon_raise(error, core::ptr::null_mut()) }
+}
+
 fn real_as_f64(value: NumericValue) -> Option<f64> {
 	match value {
 		NumericValue::IntI64(value) => Some(value as f64),
-		NumericValue::Int(value) => value.to_f64(),
+		NumericValue::Int(value) => int_as_f64(&value),
 		NumericValue::Float(value) => Some(value),
 		NumericValue::Complex(..) => None,
 	}
@@ -734,7 +1009,7 @@ fn real_as_f64(value: NumericValue) -> Option<f64> {
 fn as_complex(value: NumericValue) -> Option<(f64, f64)> {
 	match value {
 		NumericValue::IntI64(value) => Some((value as f64, 0.0)),
-		NumericValue::Int(value) => value.to_f64().map(|value| (value, 0.0)),
+		NumericValue::Int(value) => int_as_f64(&value).map(|value| (value, 0.0)),
 		NumericValue::Float(value) => Some((value, 0.0)),
 		NumericValue::Complex(real, imag) => Some((real, imag)),
 	}

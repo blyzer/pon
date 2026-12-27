@@ -3127,6 +3127,8 @@ pub(crate) fn bind_native_keywords_for_name(
 			&["self", "length", "byteorder", "signed"],
 			3,
 		),
+		// `bytes.hex(sep, bytes_per_sep=1)`: an absent `sep` stays NULL.
+		"hex" => bind_constructor_slots(positional, keywords, "hex", &["", "sep", "bytes_per_sep"]),
 		// `str.split(sep=None, maxsplit=-1)` / `str.rsplit` (bytes/bytearray
 		// share the row: same signature, dispatch is by function name): the
 		// bound receiver occupies the first slot (`to_bytes` precedent) and

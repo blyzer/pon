@@ -794,6 +794,9 @@ unsafe extern "C" fn native_range_subscript_slot(
 	if crate::abi::seq::is_slice(key) {
 		return range_payload_slice(&start, &step, &len, key);
 	}
+	let Ok(key) = crate::types::slice_::resolve_key(key) else {
+		return ptr::null_mut();
+	};
 	let index = match unsafe { bool_::to_bool(key) } {
 		Some(flag) => Some(BigInt::from(i64::from(flag))),
 		None => unsafe { crate::types::int::to_bigint(key) },
@@ -819,25 +822,18 @@ fn range_payload_slice(
 	len: &BigInt,
 	key: *mut PyObject,
 ) -> *mut PyObject {
-	let Some(len) = len.to_usize() else {
-		return fail("range is too large to slice");
-	};
-	let indices = match crate::abi::seq::normalize_slice(
-		unsafe { &*key.cast::<crate::types::slice_::PySlice>() },
-		len,
-	) {
+	let slice = unsafe { &*key.cast::<crate::types::slice_::PySlice>() };
+	let (first, last, stride) = match crate::types::slice_::exact_indices(slice, len) {
 		Ok(indices) => indices,
-		Err(message) => {
-			return if message == "slice step cannot be zero" {
-				unsafe { crate::abi::exc::pon_raise_value_error(message.as_ptr(), message.len()) }
-			} else {
-				unsafe { crate::abi::exc::pon_raise_type_error(message.as_ptr(), message.len()) }
-			};
+		Err(message) if message == "slice step cannot be zero" => {
+			return unsafe { crate::abi::exc::pon_raise_value_error(message.as_ptr(), message.len()) };
 		},
+		// The exception is already raised.
+		Err(_) => return ptr::null_mut(),
 	};
-	let sub_start = start + BigInt::from(indices.start) * step;
-	let sub_stop = start + BigInt::from(indices.stop) * step;
-	let sub_step = step * BigInt::from(indices.step);
+	let sub_start = start + first * step;
+	let sub_stop = start + last * step;
+	let sub_step = step * stride;
 	match (sub_start.to_i64(), sub_stop.to_i64(), sub_step.to_i64()) {
 		(Some(start), Some(stop), Some(step)) => alloc_range(start, stop, step),
 		_ => alloc_longrange(sub_start, sub_stop, sub_step),
@@ -1413,7 +1409,7 @@ pub unsafe extern "C" fn builtin_format(argv: *mut *mut PyObject, argc: usize) -
 	}
 	match abi::str_::format_object_with_spec(args[0], &spec) {
 		Ok(text) => alloc_str(&text),
-		Err(message) => fail_preserving(message),
+		Err(message) => abi::format::raise_format_error(&message),
 	}
 }
 
@@ -3410,10 +3406,16 @@ unsafe fn numeric_constructor(argv: *mut *mut PyObject, argc: usize, name: &str)
 			if let Some(value) = object_to_f64(args[0]) {
 				crate::types::float::from_f64(value)
 			} else if let Some(text) = object_to_string(args[0]) {
-				match text.trim().parse::<f64>() {
-					Ok(value) => crate::types::float::from_f64(value),
-					Err(_) => fail(format!("could not convert string to float: {text}")),
-				}
+				crate::types::float::parse(&text).map_or_else(
+					|| {
+						let text = crate::types::str_::repr(&text);
+						abi::exc::raise_kind_error_text(
+							crate::types::exc::ExceptionKind::ValueError,
+							&format!("could not convert string to float: {text}"),
+						)
+					},
+					crate::types::float::from_f64,
+				)
 			} else {
 				// Objects exposing `__float__` (numpy scalars, Decimal, ...).
 				match unsafe { crate::native::math::coerce_f64(args[0]) } {

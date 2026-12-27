@@ -95,7 +95,7 @@ pub fn find(haystack: &str, needle: &str) -> isize {
 
 #[must_use]
 pub fn find_range(text: &str, needle: &str, start: usize, end: usize) -> Option<isize> {
-	let (slice, cp_start) = bounded_slice(text, start, end);
+	let (slice, cp_start) = bounded_slice(text, start, end)?;
 	if needle.is_empty() {
 		return Some(cp_start as isize);
 	}
@@ -106,7 +106,7 @@ pub fn find_range(text: &str, needle: &str, start: usize, end: usize) -> Option<
 
 #[must_use]
 pub fn rfind_range(text: &str, needle: &str, start: usize, end: usize) -> Option<isize> {
-	let (slice, cp_start) = bounded_slice(text, start, end);
+	let (slice, cp_start) = bounded_slice(text, start, end)?;
 	if needle.is_empty() {
 		return Some((cp_start + codepoint_len(slice)) as isize);
 	}
@@ -123,7 +123,9 @@ pub fn startswith(text: &str, prefix: &str) -> StrPredicate {
 
 #[must_use]
 pub fn startswith_range(text: &str, prefix: &str, start: usize, end: usize) -> StrPredicate {
-	let (slice, _) = bounded_slice(text, start, end);
+	let Some((slice, _)) = bounded_slice(text, start, end) else {
+		return StrPredicate::False;
+	};
 	if slice.starts_with(prefix) {
 		StrPredicate::True
 	} else {
@@ -133,7 +135,9 @@ pub fn startswith_range(text: &str, prefix: &str, start: usize, end: usize) -> S
 
 #[must_use]
 pub fn endswith_range(text: &str, suffix: &str, start: usize, end: usize) -> StrPredicate {
-	let (slice, _) = bounded_slice(text, start, end);
+	let Some((slice, _)) = bounded_slice(text, start, end) else {
+		return StrPredicate::False;
+	};
 	if slice.ends_with(suffix) {
 		StrPredicate::True
 	} else {
@@ -144,7 +148,9 @@ pub fn endswith_range(text: &str, suffix: &str, start: usize, end: usize) -> Str
 /// Python `str.count`, counting non-overlapping occurrences in a range.
 #[must_use]
 pub fn count_range(text: &str, needle: &str, start: usize, end: usize) -> usize {
-	let (slice, _) = bounded_slice(text, start, end);
+	let Some((slice, _)) = bounded_slice(text, start, end) else {
+		return 0;
+	};
 	if needle.is_empty() {
 		return codepoint_len(slice) + 1;
 	}
@@ -287,7 +293,8 @@ pub fn rstrip(text: &str, chars: Option<&str>) -> String {
 
 #[must_use]
 pub fn lower(text: &str) -> String {
-	text.chars().flat_map(char::to_lowercase).collect()
+	// Unlike `char::to_lowercase`, this knows the final sigma.
+	text.to_lowercase()
 }
 
 #[must_use]
@@ -300,8 +307,11 @@ pub fn casefold(text: &str) -> String {
 	let mut out = String::with_capacity(text.len());
 	for ch in text.chars() {
 		match ch {
-			'\u{00DF}' | '\u{1E9E}' => out.push_str("ss"),
-			_ => out.extend(ch.to_lowercase()),
+			'\u{131}' => out.push(ch),
+			'\u{1E9E}' => out.push_str("ss"),
+			// Cherokee folds to its original letters, which are uppercase.
+			'\u{13A0}'..='\u{13FD}' | '\u{AB70}'..='\u{ABBF}' => out.extend(ch.to_uppercase()),
+			_ => out.extend(ch.to_uppercase().flat_map(char::to_lowercase)),
 		}
 	}
 	out
@@ -310,11 +320,11 @@ pub fn casefold(text: &str) -> String {
 #[must_use]
 pub fn swapcase(text: &str) -> String {
 	let mut out = String::with_capacity(text.len());
-	for ch in text.chars() {
+	for (ch, lower) in with_lowercase(text) {
 		if ch.is_lowercase() {
 			out.extend(ch.to_uppercase());
 		} else if ch.is_uppercase() {
-			out.extend(ch.to_lowercase());
+			out.push_str(&lower);
 		} else {
 			out.push(ch);
 		}
@@ -322,16 +332,73 @@ pub fn swapcase(text: &str) -> String {
 	out
 }
 
+/// Each character with its lowercase form, which depends on the text around a
+/// sigma.
+fn with_lowercase(text: &str) -> impl Iterator<Item = (char, String)> {
+	let lower: Vec<char> = text.to_lowercase().chars().collect();
+	let mut next = 0;
+	text.chars().map(move |ch| {
+		let start = next;
+		next += ch.to_lowercase().count();
+		(ch, lower[start..next].iter().collect())
+	})
+}
+
+/// Characters with a single titlecase form: the digraphs that are letters.
+fn is_titlecase(ch: char) -> bool {
+	matches!(ch, '\u{1C5}' | '\u{1C8}' | '\u{1CB}' | '\u{1F2}'
+		| '\u{1F88}'..='\u{1F8F}' | '\u{1F98}'..='\u{1F9F}' | '\u{1FA8}'..='\u{1FAF}'
+		| '\u{1FBC}' | '\u{1FCC}' | '\u{1FFC}')
+}
+
+fn is_cased(ch: char) -> bool {
+	ch.is_lowercase() || ch.is_uppercase() || is_titlecase(ch)
+}
+
+/// Appends the titlecase form, which Rust only has as an unstable function.
+fn push_titlecase(out: &mut String, ch: char) {
+	const IOTA_BELOW: char = '\u{345}';
+	let single = match ch as u32 {
+		0x1c4..=0x1c6 => 0x1c5,
+		0x1c7..=0x1c9 => 0x1c8,
+		0x1ca..=0x1cc => 0x1cb,
+		0x1f1..=0x1f3 => 0x1f2,
+		// Georgian letters are not capitalized in titles.
+		code @ (0x10d0..=0x10fa | 0x10fd..=0x10ff) => code,
+		code @ (0x1f80..=0x1faf) => code | 8,
+		0x1fb3 | 0x1fbc => 0x1fbc,
+		0x1fc3 | 0x1fcc => 0x1fcc,
+		0x1ff3 | 0x1ffc => 0x1ffc,
+		_ => 0,
+	};
+	if let Some(single) = char::from_u32(single).filter(|&single| single != '\0') {
+		out.push(single);
+		return;
+	}
+	let mut upper = ch.to_uppercase();
+	out.extend(upper.next());
+	if ch == '\u{149}' {
+		out.extend(upper);
+		return;
+	}
+	for rest in upper {
+		if rest == '\u{399}' {
+			out.push(IOTA_BELOW);
+		} else {
+			out.extend(rest.to_lowercase());
+		}
+	}
+}
+
 #[must_use]
 pub fn capitalize(text: &str) -> String {
-	let mut chars = text.chars();
-	let Some(first) = chars.next() else {
-		return String::new();
-	};
 	let mut out = String::with_capacity(text.len());
-	out.extend(first.to_uppercase());
-	for ch in chars {
-		out.extend(ch.to_lowercase());
+	for (index, (ch, lower)) in with_lowercase(text).enumerate() {
+		if index == 0 {
+			push_titlecase(&mut out, ch);
+		} else {
+			out.push_str(&lower);
+		}
 	}
 	out
 }
@@ -339,19 +406,14 @@ pub fn capitalize(text: &str) -> String {
 #[must_use]
 pub fn title(text: &str) -> String {
 	let mut out = String::with_capacity(text.len());
-	let mut new_word = true;
-	for ch in text.chars() {
-		if ch.is_alphanumeric() {
-			if new_word {
-				out.extend(ch.to_uppercase());
-				new_word = false;
-			} else {
-				out.extend(ch.to_lowercase());
-			}
+	let mut in_word = false;
+	for (ch, lower) in with_lowercase(text) {
+		if in_word {
+			out.push_str(&lower);
 		} else {
-			out.push(ch);
-			new_word = true;
+			push_titlecase(&mut out, ch);
 		}
+		in_word = is_cased(ch);
 	}
 	out
 }
@@ -465,7 +527,7 @@ pub fn is_digit_str(text: &str) -> bool {
 
 #[must_use]
 pub fn is_numeric_str(text: &str) -> bool {
-	nonempty_all(text, |ch| ch.is_numeric() || is_digit_char(ch))
+	nonempty_all(text, is_numeric_char)
 }
 
 #[must_use]
@@ -475,12 +537,17 @@ pub fn is_alpha_str(text: &str) -> bool {
 
 #[must_use]
 pub fn is_alnum_str(text: &str) -> bool {
-	nonempty_all(text, |ch| ch.is_alphanumeric() || is_digit_char(ch))
+	nonempty_all(text, |ch| ch.is_alphabetic() || is_numeric_char(ch))
+}
+
+/// Whitespace as Python has it: with the ASCII separators.
+pub(crate) fn is_space_char(ch: char) -> bool {
+	ch.is_whitespace() || matches!(ch, '\u{1C}'..='\u{1F}')
 }
 
 #[must_use]
 pub fn is_space_str(text: &str) -> bool {
-	nonempty_all(text, char::is_whitespace)
+	nonempty_all(text, is_space_char)
 }
 
 #[must_use]
@@ -492,7 +559,7 @@ pub fn is_ascii_str(text: &str) -> bool {
 pub fn is_lower_str(text: &str) -> bool {
 	let mut cased = false;
 	for ch in text.chars() {
-		if ch.is_uppercase() {
+		if ch.is_uppercase() || is_titlecase(ch) {
 			return false;
 		}
 		if ch.is_lowercase() {
@@ -506,7 +573,7 @@ pub fn is_lower_str(text: &str) -> bool {
 pub fn is_upper_str(text: &str) -> bool {
 	let mut cased = false;
 	for ch in text.chars() {
-		if ch.is_lowercase() {
+		if ch.is_lowercase() || is_titlecase(ch) {
 			return false;
 		}
 		if ch.is_uppercase() {
@@ -521,7 +588,7 @@ pub fn is_title_str(text: &str) -> bool {
 	let mut cased = false;
 	let mut expect_upper = true;
 	for ch in text.chars() {
-		if ch.is_uppercase() {
+		if ch.is_uppercase() || is_titlecase(ch) {
 			if !expect_upper {
 				return false;
 			}
@@ -532,7 +599,7 @@ pub fn is_title_str(text: &str) -> bool {
 				return false;
 			}
 			cased = true;
-		} else if !ch.is_alphabetic() {
+		} else {
 			expect_upper = true;
 		}
 	}
@@ -666,13 +733,16 @@ pub fn escape_non_ascii(text: &str) -> String {
 	out
 }
 
-fn bounded_slice(text: &str, start: usize, end: usize) -> (&str, usize) {
-	let len = codepoint_len(text);
-	let start = start.min(len);
-	let end = end.min(len).max(start);
-	let start_byte = byte_offset_for_codepoint(text, start).unwrap_or(text.len());
-	let end_byte = byte_offset_for_codepoint(text, end).unwrap_or(text.len());
-	(&text[start_byte..end_byte], start)
+/// `None` if the range ends before it starts, so that not even an empty string
+/// is in it.
+fn bounded_slice(text: &str, start: usize, end: usize) -> Option<(&str, usize)> {
+	let end = end.min(codepoint_len(text));
+	if start > end {
+		return None;
+	}
+	let start_byte = byte_offset_for_codepoint(text, start)?;
+	let end_byte = byte_offset_for_codepoint(text, end)?;
+	Some((&text[start_byte..end_byte], start))
 }
 
 fn split_on(text: &str, sep: &str, maxsplit: isize) -> Vec<String> {
@@ -715,7 +785,7 @@ fn rsplit_on(text: &str, sep: &str, maxsplit: isize) -> Vec<String> {
 fn split_whitespace(text: &str, maxsplit: isize) -> Vec<String> {
 	let limit = usize::try_from(maxsplit).ok();
 	if matches!(limit, Some(0)) {
-		let trimmed = text.trim_start_matches(char::is_whitespace);
+		let trimmed = text.trim_start_matches(is_space_char);
 		return if trimmed.is_empty() {
 			Vec::new()
 		} else {
@@ -723,11 +793,11 @@ fn split_whitespace(text: &str, maxsplit: isize) -> Vec<String> {
 		};
 	}
 	let mut out = Vec::new();
-	let mut rest = text.trim_start_matches(char::is_whitespace);
+	let mut rest = text.trim_start_matches(is_space_char);
 	while !rest.is_empty() && limit.is_none_or(|max| out.len() < max) {
-		let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+		let end = rest.find(is_space_char).unwrap_or(rest.len());
 		out.push(rest[..end].to_owned());
-		rest = rest[end..].trim_start_matches(char::is_whitespace);
+		rest = rest[end..].trim_start_matches(is_space_char);
 	}
 	if !rest.is_empty() {
 		out.push(rest.to_owned());
@@ -738,7 +808,7 @@ fn split_whitespace(text: &str, maxsplit: isize) -> Vec<String> {
 fn rsplit_whitespace(text: &str, maxsplit: isize) -> Vec<String> {
 	let limit = usize::try_from(maxsplit).ok();
 	if matches!(limit, Some(0)) {
-		let trimmed = text.trim_end_matches(char::is_whitespace);
+		let trimmed = text.trim_end_matches(is_space_char);
 		return if trimmed.is_empty() {
 			Vec::new()
 		} else {
@@ -746,13 +816,13 @@ fn rsplit_whitespace(text: &str, maxsplit: isize) -> Vec<String> {
 		};
 	}
 	let mut out = Vec::new();
-	let mut rest = text.trim_end_matches(char::is_whitespace);
+	let mut rest = text.trim_end_matches(is_space_char);
 	while !rest.is_empty() && limit.is_none_or(|max| out.len() < max) {
 		let start = rest
-			.rfind(char::is_whitespace)
+			.rfind(is_space_char)
 			.map_or(0, |index| index + rest[index..].chars().next().unwrap().len_utf8());
 		out.push(rest[start..].to_owned());
-		rest = rest[..start].trim_end_matches(char::is_whitespace);
+		rest = rest[..start].trim_end_matches(is_space_char);
 	}
 	if !rest.is_empty() {
 		out.push(rest.to_owned());
@@ -764,7 +834,7 @@ fn rsplit_whitespace(text: &str, maxsplit: isize) -> Vec<String> {
 fn strip_sides(text: &str, chars: Option<&str>, left: bool, right: bool) -> String {
 	let should_strip = |ch: char| match chars {
 		Some(chars) => chars.contains(ch),
-		None => ch.is_whitespace(),
+		None => is_space_char(ch),
 	};
 	let mut start = 0usize;
 	let mut end = text.len();
@@ -808,7 +878,11 @@ fn pad(text: &str, width: usize, fill: char, mode: PadMode) -> String {
 	let (left, right) = match mode {
 		PadMode::Left => (0, total),
 		PadMode::Right => (total, 0),
-		PadMode::Center => (total / 2, total - (total / 2)),
+		PadMode::Center => {
+			// Like CPython, which side gets the odd one depends on the width.
+			let left = total / 2 + (total & width & 1);
+			(left, total - left)
+		},
 	};
 	let mut out = String::with_capacity(text.len() + fill.len_utf8().saturating_mul(total));
 	out.extend(std::iter::repeat_n(fill, left));
@@ -833,37 +907,27 @@ fn in_ranges(ch: char, ranges: &[(u32, u32)]) -> bool {
 }
 
 fn is_decimal_char(ch: char) -> bool {
-	const DECIMAL_RANGES: &[(u32, u32)] = &[
-		(0x0030, 0x0039),
-		(0x0660, 0x0669),
-		(0x06f0, 0x06f9),
-		(0x0966, 0x096f),
-		(0x09e6, 0x09ef),
-		(0x0a66, 0x0a6f),
-		(0x0ae6, 0x0aef),
-		(0x0b66, 0x0b6f),
-		(0x0be6, 0x0bef),
-		(0x0c66, 0x0c6f),
-		(0x0ce6, 0x0cef),
-		(0x0d66, 0x0d6f),
-		(0x0e50, 0x0e59),
-		(0x0ed0, 0x0ed9),
-		(0x0f20, 0x0f29),
-		(0x1040, 0x1049),
-		(0x17e0, 0x17e9),
-		(0x1810, 0x1819),
-		(0xff10, 0xff19),
-		(0x1d7ce, 0x1d7ff),
-	];
-	in_ranges(ch, DECIMAL_RANGES)
+	if ch.is_ascii() {
+		ch.is_ascii_digit()
+	} else {
+		crate::native::decimal_digit_value(ch).is_some()
+	}
 }
 
 fn is_digit_char(ch: char) -> bool {
-	is_decimal_char(ch)
-		|| matches!(
-			 ch,
-			 '\u{00B2}' | '\u{00B3}' | '\u{00B9}' | '\u{2070}' | '\u{2074}'..='\u{2079}' | '\u{2080}'..='\u{2089}'
-		)
+	if ch.is_ascii() {
+		ch.is_ascii_digit()
+	} else {
+		crate::native::is_digit(ch)
+	}
+}
+
+fn is_numeric_char(ch: char) -> bool {
+	if ch.is_ascii() {
+		ch.is_ascii_digit()
+	} else {
+		crate::native::is_numeric(ch)
+	}
 }
 
 fn is_identifier_start(ch: char) -> bool {

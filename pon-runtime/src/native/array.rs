@@ -847,11 +847,14 @@ unsafe extern "C" fn array_subscript_slot(
 	object: *mut PyObject,
 	key: *mut PyObject,
 ) -> *mut PyObject {
+	let Ok(key) = crate::types::slice_::resolve_key(key) else {
+		return ptr::null_mut();
+	};
 	let Some(array) = (unsafe { as_array(object) }) else {
 		return fail("array receiver is invalid");
 	};
 	if crate::abi::seq::is_slice(key) {
-		let indices = match crate::abi::seq::normalize_slice(
+		let indices = match crate::types::slice_::normalize_slice(
 			unsafe { &*key.cast::<PySlice>() },
 			element_count(array),
 		) {
@@ -931,6 +934,9 @@ unsafe extern "C" fn array_ass_subscript_slot(
 	key: *mut PyObject,
 	value: *mut PyObject,
 ) -> c_int {
+	let Ok(key) = crate::types::slice_::resolve_key(key) else {
+		return -1;
+	};
 	if crate::abi::seq::is_slice(key) {
 		let (replacement_typecode, replacement) = if value.is_null() {
 			(0, Vec::new())
@@ -952,7 +958,7 @@ unsafe extern "C" fn array_ass_subscript_slot(
 			let _ = raise_type_error("bad argument type for built-in operation");
 			return -1;
 		}
-		let indices = match crate::abi::seq::normalize_slice(
+		let indices = match crate::types::slice_::normalize_slice(
 			unsafe { &*key.cast::<PySlice>() },
 			element_count(array),
 		) {

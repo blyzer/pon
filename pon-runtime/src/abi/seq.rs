@@ -33,7 +33,7 @@ use crate::{
 		list::{self, PyList},
 		method,
 		range_::{self, PyRange},
-		slice_::{self, PySlice, SliceIndices},
+		slice_::{self, PySlice, SliceIndices, normalize_slice, resolve_key},
 		tuple::{self, PyTuple},
 		type_,
 	},
@@ -708,8 +708,8 @@ fn raise_seq_stream_error(message: String) -> *mut PyObject {
 	{
 		super::exc::raise_index_error_text(&message)
 	} else if message.starts_with("expected int, got ")
-		|| message.contains(" expected list, got ")
-		|| message.contains(" expected tuple, got ")
+		|| message.contains("expected list, got ")
+		|| message.contains("expected tuple, got ")
 	{
 		raise_typed(ExceptionKind::TypeError, &message)
 	} else {
@@ -983,13 +983,14 @@ pub(crate) fn list_get(object: *mut PyObject, index: usize) -> Option<*mut PyObj
 	unsafe { (*cells).as_slice() }.get(index).copied()
 }
 
-/// Finds the first element at or after `start` that equals `needle`.
+/// Finds the first element in `start..end` that equals `needle`.
 ///
 /// Python-level `__eq__` runs outside the critical section and can change the
 /// list, so elements are read one at a time.
 fn list_find(
 	object: *mut PyObject,
 	start: usize,
+	end: usize,
 	needle: *mut PyObject,
 ) -> Result<Option<(usize, *mut PyObject)>, String> {
 	let Some(cells) = (unsafe { list_cells_ptr(object) }) else {
@@ -1000,6 +1001,9 @@ fn list_find(
 		let item = {
 			let _guard = crate::sync::begin_critical_section(object);
 			loop {
+				if index >= end {
+					return Ok(None);
+				}
 				// SAFETY: As in `list_snapshot`.
 				let Some(&item) = (unsafe { (*cells).as_slice() }).get(index) else {
 					return Ok(None);
@@ -1170,62 +1174,6 @@ fn range_len(start: i64, stop: i64, step: i64) -> Result<usize, String> {
 		diff / -i128::from(step) + 1
 	};
 	usize::try_from(len).map_err(|_| "range is too large".to_owned())
-}
-
-fn normalize_slice_bound(
-	value: *mut PyObject,
-	len: isize,
-	default_none: isize,
-	lower: isize,
-	upper: isize,
-) -> Result<isize, String> {
-	if is_none(value) {
-		return Ok(default_none.clamp(lower, upper));
-	}
-	let mut value = index_value(value)?;
-	if value < 0 {
-		value = value.saturating_add(len);
-	}
-	Ok(value.clamp(lower, upper))
-}
-
-pub(crate) fn normalize_slice(slice: &PySlice, len: usize) -> Result<SliceIndices, String> {
-	let len =
-		isize::try_from(len).map_err(|_| "sequence is too large for slice indices".to_owned())?;
-	let step = if is_none(slice.step) {
-		1
-	} else {
-		index_value(slice.step)?
-	};
-	if step == 0 {
-		return Err("slice step cannot be zero".to_owned());
-	}
-
-	let (start, stop) = if step > 0 {
-		(
-			normalize_slice_bound(slice.start, len, 0, 0, len)?,
-			normalize_slice_bound(slice.stop, len, len, 0, len)?,
-		)
-	} else {
-		(
-			normalize_slice_bound(slice.start, len, len - 1, -1, len - 1)?,
-			normalize_slice_bound(slice.stop, len, -1, -1, len - 1)?,
-		)
-	};
-
-	let slice_len = if step > 0 {
-		if stop <= start {
-			0
-		} else {
-			((stop - start - 1) / step + 1) as usize
-		}
-	} else if stop >= start {
-		0
-	} else {
-		(start - stop - 1) as usize / step.unsigned_abs() + 1
-	};
-
-	Ok(SliceIndices { start, stop, step, len: slice_len })
 }
 
 fn sliced_values(
@@ -1483,6 +1431,7 @@ fn list_assign_slice_raw(
 }
 
 fn list_subscript_raw(object: *mut PyObject, key: *mut PyObject) -> Result<*mut PyObject, String> {
+	let key = resolve_key(key)?;
 	if is_slice(key) {
 		sequence_slice_raw(object, key)
 	} else {
@@ -1495,7 +1444,11 @@ fn list_ass_subscript_raw(
 	key: *mut PyObject,
 	value: *mut PyObject,
 ) -> Result<(), String> {
+	let key = resolve_key(key)?;
 	if is_slice(key) {
+		// Reading `value` can run Python code while only this frame has `key`.
+		let roots = vec![key];
+		let _roots = super::scoped_roots(&roots as *const _);
 		list_assign_slice_raw(object, key, value)
 	} else {
 		list_set_index_raw(object, index_value(key)?, value)
@@ -1503,6 +1456,7 @@ fn list_ass_subscript_raw(
 }
 
 fn tuple_subscript_raw(object: *mut PyObject, key: *mut PyObject) -> Result<*mut PyObject, String> {
+	let key = resolve_key(key)?;
 	if is_slice(key) {
 		sequence_slice_raw(object, key)
 	} else {
@@ -1511,6 +1465,7 @@ fn tuple_subscript_raw(object: *mut PyObject, key: *mut PyObject) -> Result<*mut
 }
 
 fn range_subscript_raw(object: *mut PyObject, key: *mut PyObject) -> Result<*mut PyObject, String> {
+	let key = resolve_key(key)?;
 	if is_slice(key) {
 		sequence_slice_raw(object, key)
 	} else {
@@ -1540,8 +1495,28 @@ fn list_pop_raw(list_object: *mut PyObject, index: isize) -> Result<*mut PyObjec
 	Ok(value)
 }
 
-fn list_index_raw(list_object: *mut PyObject, needle: *mut PyObject) -> Result<usize, String> {
-	match list_find(list_object, 0, needle)? {
+/// The `start` and `stop` arguments of `index`, for a sequence of `len`.
+fn index_bounds(args: &[*mut PyObject]) -> Result<(isize, isize), String> {
+	let bound = |index: usize, default| match args.get(index) {
+		// Unlike the methods of `str`, these take no `None`.
+		Some(&value) if is_none(value) => Err(crate::types::slice_::bound_error()),
+		Some(&value) => crate::types::slice_::bound_arg(value, default),
+		None => Ok(default),
+	};
+	Ok((bound(0, 0)?, bound(1, isize::MAX)?))
+}
+
+fn from_end(bound: isize, len: usize) -> usize {
+	usize::try_from(bound).unwrap_or_else(|_| len.saturating_sub(bound.unsigned_abs()))
+}
+
+fn list_index_raw(
+	list_object: *mut PyObject,
+	needle: *mut PyObject,
+	(start, end): (isize, isize),
+) -> Result<usize, String> {
+	let len = sequence_len_raw(list_object)?;
+	match list_find(list_object, from_end(start, len), from_end(end, len), needle)? {
 		Some((index, _)) => Ok(index),
 		None => Err("list.index(x): x not in list".to_owned()),
 	}
@@ -1554,7 +1529,7 @@ fn list_index_raw(list_object: *mut PyObject, needle: *mut PyObject) -> Result<u
 /// such a comparison runs.
 fn list_remove_raw(list_object: *mut PyObject, needle: *mut PyObject) -> Result<(), String> {
 	let _guard = crate::sync::begin_critical_section(list_object);
-	let index = list_index_raw(list_object, needle)?;
+	let index = list_index_raw(list_object, needle, (0, isize::MAX))?;
 	if list_get(list_object, index).is_some() {
 		list_delete_index_raw(list_object, index as isize)?;
 	}
@@ -1564,18 +1539,23 @@ fn list_remove_raw(list_object: *mut PyObject, needle: *mut PyObject) -> Result<
 fn list_count_raw(list_object: *mut PyObject, needle: *mut PyObject) -> Result<usize, String> {
 	let mut count = 0usize;
 	let mut start = 0usize;
-	while let Some((index, _)) = list_find(list_object, start, needle)? {
+	while let Some((index, _)) = list_find(list_object, start, usize::MAX, needle)? {
 		count += 1;
 		start = index + 1;
 	}
 	Ok(count)
 }
 
-fn tuple_index_raw(tuple_object: *mut PyObject, needle: *mut PyObject) -> Result<usize, String> {
+fn tuple_index_raw(
+	tuple_object: *mut PyObject,
+	needle: *mut PyObject,
+	(start, end): (isize, isize),
+) -> Result<usize, String> {
 	let Some(items) = (unsafe { tuple_storage_slice(tuple_object) }) else {
 		return Err(format!("tuple.index expected tuple, got {}", object_type_name(tuple_object)));
 	};
-	for (index, item) in items.iter().copied().enumerate() {
+	let (start, end) = (from_end(start, items.len()), from_end(end, items.len()));
+	for (index, item) in items.iter().copied().enumerate().take(end).skip(start) {
 		if unsafe { crate::types::dict::object_equal(item, needle)? } {
 			return Ok(index);
 		}
@@ -1740,15 +1720,12 @@ unsafe extern "C" fn list_inplace_repeat_slot(
 	receiver: *mut PyObject,
 	count: *mut PyObject,
 ) -> *mut PyObject {
+	if !crate::types::slice_::can_index(count) {
+		return unsafe { super::pon_not_implemented() };
+	}
 	let count = match repeat_count_value(count) {
 		Ok(count) => count,
-		Err(message) if message == "repeat count is out of range" => {
-			return raise_seq_repeat_error(message);
-		},
-		Err(_) => {
-			crate::thread_state::pon_err_clear();
-			return unsafe { super::pon_not_implemented() };
-		},
+		Err(message) => return raise_seq_repeat_error(message),
 	};
 	let Some(list) = (unsafe { list_cells(receiver) }) else {
 		return unsafe { super::pon_not_implemented() };
@@ -1758,9 +1735,12 @@ unsafe extern "C" fn list_inplace_repeat_slot(
 		list.len = 0;
 		return receiver;
 	}
-	// SAFETY: `list_cells` returned the live storage.
-	let items = unsafe { core::slice::from_raw_parts(list.items.cast_const(), list.len) };
-	let items = if list.len == 0 { &[][..] } else { items };
+	let items = match list.len {
+		// An empty list may have no storage.
+		0 => &[],
+		// SAFETY: `list_cells` returned the live storage.
+		len => unsafe { core::slice::from_raw_parts(list.items.cast_const(), len) },
+	};
 	let values = match repeated_values(items, count - 1) {
 		Ok(values) => values,
 		Err(message) => return raise_typed(ExceptionKind::MemoryError, &message),
@@ -1941,7 +1921,7 @@ unsafe extern "C" fn list_pop_method(argv: *mut *mut PyObject, argc: usize) -> *
 			));
 		}
 		let index = if args.len() == 2 {
-			match index_value(args[1]) {
+			match crate::types::slice_::ssize_arg(args[1]) {
 				Ok(index) => index,
 				Err(message) => return raise_seq_stream_error(message),
 			}
@@ -1961,13 +1941,15 @@ unsafe extern "C" fn list_index_method(argv: *mut *mut PyObject, argc: usize) ->
 			Ok(args) => args,
 			Err(message) => return return_null_with_error(message),
 		};
-		if args.len() != 2 {
+		if !(2..=4).contains(&args.len()) {
 			return raise_seq_type_error(format!(
-				"list.index expected 1 argument, got {}",
+				"index expected 1 to 3 arguments, got {}",
 				args.len().saturating_sub(1)
 			));
 		}
-		match list_index_raw(args[0], args[1]) {
+		let found =
+			index_bounds(&args[2..]).and_then(|bounds| list_index_raw(args[0], args[1], bounds));
+		match found {
 			Ok(index) => unsafe { super::pon_const_int(index as i64) },
 			Err(message) => raise_seq_stream_error(message),
 		}
@@ -2005,7 +1987,7 @@ unsafe extern "C" fn list_insert_method(argv: *mut *mut PyObject, argc: usize) -
 				args.len().saturating_sub(1)
 			));
 		}
-		let index = match index_value(args[1]) {
+		let index = match crate::types::slice_::ssize_arg(args[1]) {
 			Ok(index) => index,
 			Err(message) => return raise_seq_stream_error(message),
 		};
@@ -2079,13 +2061,15 @@ unsafe extern "C" fn tuple_index_method(argv: *mut *mut PyObject, argc: usize) -
 			Ok(args) => args,
 			Err(message) => return return_null_with_error(message),
 		};
-		if args.len() != 2 {
+		if !(2..=4).contains(&args.len()) {
 			return raise_seq_type_error(format!(
-				"tuple.index expected 1 argument, got {}",
+				"index expected 1 to 3 arguments, got {}",
 				args.len().saturating_sub(1)
 			));
 		}
-		match tuple_index_raw(args[0], args[1]) {
+		let found =
+			index_bounds(&args[2..]).and_then(|bounds| tuple_index_raw(args[0], args[1], bounds));
+		match found {
 			Ok(index) => unsafe { super::pon_const_int(index as i64) },
 			Err(message) => raise_seq_stream_error(message),
 		}
@@ -2148,7 +2132,7 @@ unsafe extern "C" fn list_contains_slot(object: *mut PyObject, item: *mut PyObje
 		pon_err_set("list contains slot received a non-list");
 		return -1;
 	}
-	match list_find(object, 0, item) {
+	match list_find(object, 0, usize::MAX, item) {
 		Ok(found) => c_int::from(found.is_some()),
 		Err(message) => {
 			pon_err_set(message);
@@ -2235,7 +2219,7 @@ unsafe extern "C" fn list_repeat_slot(
 	object: *mut PyObject,
 	count: *mut PyObject,
 ) -> *mut PyObject {
-	if !is_list(object) {
+	if !has_list_storage(object) {
 		return raise_seq_type_error("can only repeat list");
 	}
 	let count = match repeat_count_value(count) {
@@ -2279,7 +2263,7 @@ fn repeat_count_value(count: *mut PyObject) -> Result<usize, String> {
 	if index.is_null() {
 		return Err("repeat count must be an integer".to_owned());
 	}
-	let count = long_value(index)?;
+	let count = long_value(index).map_err(|_| "repeat count is out of range".to_owned())?;
 	if count <= 0 {
 		Ok(0)
 	} else {
@@ -2422,6 +2406,7 @@ pub(crate) fn ensure_list_type_methods_installed(ty: *mut PyType) {
 		("__contains__", list_dunder_contains as *const u8),
 		("__add__", list_dunder_add as *const u8),
 		("__iadd__", list_dunder_iadd as *const u8),
+		("__imul__", list_dunder_imul as *const u8),
 		("__eq__", list_dunder_eq as *const u8),
 		("__ne__", list_dunder_ne as *const u8),
 		("__lt__", list_dunder_lt as *const u8),
@@ -3193,6 +3178,31 @@ unsafe extern "C" fn list_dunder_iadd(argv: *mut *mut PyObject, argc: usize) -> 
 	})
 }
 
+/// `list.__imul__(self, count)`: repeats the list in place.
+unsafe extern "C" fn list_dunder_imul(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	catch_object_helper(|| {
+		let args = match method_args(argv, argc, "list.__imul__") {
+			Ok(args) => args,
+			Err(message) => return return_null_with_error(message),
+		};
+		let receiver = match ensure_list_method_receiver(args, "__imul__") {
+			Ok(receiver) => receiver,
+			Err(raised) => return raised,
+		};
+		if args.len() != 2 {
+			return raise_seq_type_error(format!(
+				"expected 1 argument, got {}",
+				args.len().saturating_sub(1)
+			));
+		}
+		let count = unsafe { super::number::pon_index(args[1]) };
+		if count.is_null() {
+			return count;
+		}
+		unsafe { list_inplace_repeat_slot(receiver, count) }
+	})
+}
+
 /// `list.__repr__(self)`: Python list display over the embedded storage.
 unsafe extern "C" fn list_dunder_repr(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
 	catch_object_helper(|| {
@@ -3555,6 +3565,10 @@ pub unsafe extern "C" fn pon_seq_get_item(
 ) -> *mut PyObject {
 	crate::untag_prelude!(object, index_or_slice);
 	catch_object_helper(|| {
+		let index_or_slice = match resolve_key(index_or_slice) {
+			Ok(key) => key,
+			Err(message) => return return_null_with_sequence_error(message),
+		};
 		if is_slice(index_or_slice) {
 			match sequence_slice_raw(object, index_or_slice) {
 				Ok(value) => value,

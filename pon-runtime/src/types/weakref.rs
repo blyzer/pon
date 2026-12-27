@@ -606,6 +606,19 @@ pub fn weakref_proxy_type() -> *mut PyObject {
 	(*WEAKPROXY_TYPE as *mut PyType).cast::<PyObject>()
 }
 
+/// The live referent of a proxy, or any other object itself. The error is a
+/// raised `ReferenceError`.
+pub(crate) unsafe fn unwrap_proxy(object: *mut PyObject) -> Result<*mut PyObject, *mut PyObject> {
+	let is_proxy = !object.is_null()
+		&& crate::tag::is_heap(object)
+		&& unsafe { (*object).ob_type }.cast_mut().cast::<PyObject>() == weakref_proxy_type();
+	if is_proxy {
+		unsafe { proxy_live_referent(object) }
+	} else {
+		Ok(object)
+	}
+}
+
 /// Live referent of a proxy, or a raised `ReferenceError` for a dead one.
 unsafe fn proxy_live_referent(object: *mut PyObject) -> Result<*mut PyObject, *mut PyObject> {
 	if object.is_null() {

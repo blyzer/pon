@@ -185,6 +185,52 @@ unsafe extern "C" fn object_dunder_ne_native(
 	}
 }
 
+/// Whether `ty` is the built-in `str`, `bytes` or `bytearray`.
+unsafe fn is_text_type(ty: *mut PyType) -> bool {
+	!ty.is_null()
+		&& !type_::type_dispatches_python_dunders(ty)
+		&& matches!(unsafe { (*ty).name() }, "str" | "bytes" | "bytearray")
+}
+
+/// `__eq__` and `__ne__` of `str`, `bytes` and `bytearray`, whose instances may
+/// be of a subclass.
+unsafe extern "C" fn text_dunder_cmp_native<const OP: u8>(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	let name = if OP == crate::abstract_op::RICH_EQ {
+		"__eq__"
+	} else {
+		"__ne__"
+	};
+	let args = match unsafe { object_dunder_cmp_args(argv, argc, name) } {
+		Ok(args) => args,
+		Err(raised) => return raised,
+	};
+	let [left, right] = [0, 1].map(|index| {
+		let object = crate::tag::untag_arg(args[index]);
+		unsafe { type_::payload_subclass_value(object) }.unwrap_or(object)
+	});
+	let kinds = [left, right].map(|value| unsafe { dict::type_name(value) });
+	match kinds {
+		[Some("str"), Some("str")]
+		| [Some("bytes"), Some("bytes")]
+		| [Some("bytearray"), Some("bytes" | "bytearray")] => unsafe {
+			crate::abstract_op::rich_compare(OP, left, right)
+		},
+		// Any other buffer.
+		[Some("bytearray"), _] => {
+			let [Some(left), Some(right)] = [left, right].map(crate::types::int::bytes_like_payload)
+			else {
+				return unsafe { abi::pon_not_implemented() };
+			};
+			let equal = (left == right) == (OP == crate::abstract_op::RICH_EQ);
+			unsafe { abi::pon_const_bool(i32::from(equal)) }
+		},
+		_ => unsafe { abi::pon_not_implemented() },
+	}
+}
+
 /// Shape validation for the object-default comparison natives; raises the
 /// CPython slot-wrapper TypeErrors.
 unsafe fn object_dunder_cmp_args<'a>(
@@ -240,7 +286,14 @@ unsafe extern "C" fn object_dunder_hash_native(
 /// type — so hashability probes stay truthful.  Kept out of any real tp_dict
 /// so instance-side dispatch (rich compare, `hash()`) is untouched.
 unsafe fn object_slot_method_fallback(ty: *mut PyType, name_id: u32) -> *mut PyObject {
-	let entry = if name_id == intern::intern("__eq__") {
+	let is_text = unsafe { mro::mro_entries(ty) }
+		.into_iter()
+		.any(|base| unsafe { is_text_type(base) });
+	let entry = if is_text && name_id == intern::intern("__eq__") {
+		text_dunder_cmp_native::<{ crate::abstract_op::RICH_EQ }> as *const u8
+	} else if is_text && name_id == intern::intern("__ne__") {
+		text_dunder_cmp_native::<{ crate::abstract_op::RICH_NE }> as *const u8
+	} else if name_id == intern::intern("__eq__") {
 		object_dunder_eq_native as *const u8
 	} else if name_id == intern::intern("__ne__") {
 		object_dunder_ne_native as *const u8
@@ -311,13 +364,14 @@ pub(crate) unsafe fn ensure_builtin_type_surface(ty: *mut PyType) {
 	} else if type_name == "bool" {
 		// `bool.bit_length`-style access inherits int's surface through the
 		// bool→int MRO rung; materialize the base (int) surface and register
-		// bool so `lookup_in_type` walks the rung. Nothing lands in bool's
-		// own tp_dict, keeping CPython's `bool.bit_length is int.bit_length`
-		// identity.
+		// bool so `lookup_in_type` walks the rung. Only the operators that
+		// return a bool land in bool's own tp_dict, keeping CPython's
+		// `bool.bit_length is int.bit_length` identity.
 		let base = unsafe { (*ty).tp_base };
 		if !base.is_null() {
 			crate::types::int::ensure_int_type_methods_installed(base);
 		}
+		crate::types::int::ensure_bool_type_methods_installed(ty);
 		crate::sync::register_namespaced_type(ty);
 	}
 }
@@ -501,12 +555,20 @@ unsafe fn set_instance_class(
 /// Look up `name` in `ty` and its MRO without invoking descriptor binding.
 #[must_use]
 pub unsafe fn lookup_in_type(ty: *mut PyType, name: u32) -> *mut PyObject {
+	unsafe { lookup_with_owner(ty, name) }.map_or(ptr::null_mut(), |(_, value)| value)
+}
+
+/// Like [`lookup_in_type`], with the class that has `name`.
+pub(crate) unsafe fn lookup_with_owner(
+	ty: *mut PyType,
+	name: u32,
+) -> Option<(*mut PyType, *mut PyObject)> {
 	if ty.is_null() {
-		return ptr::null_mut();
+		return None;
 	}
 	let known_types = sync::namespaced_types();
 	if !known_types.contains(&ty) {
-		return ptr::null_mut();
+		return None;
 	}
 	for cls in unsafe { mro::mro_entries(ty) } {
 		if cls.is_null() || !known_types.contains(&cls) {
@@ -515,11 +577,41 @@ pub unsafe fn lookup_in_type(ty: *mut PyType, name: u32) -> *mut PyObject {
 		let dict = unsafe { (*cls).tp_dict };
 		if let Some(dict) = unsafe { dict_from_ptr(dict) } {
 			if let Some(value) = dict.get(name) {
-				return value;
+				return Some((cls, value));
 			}
 		}
 	}
-	ptr::null_mut()
+	None
+}
+
+/// Whether the class `ty` gets the first of `names` that it has from a class
+/// statement. A built-in number before that class has its own operators.
+pub(crate) unsafe fn class_defines(ty: *mut PyType, names: &[&str]) -> bool {
+	let is_class = |ty: *mut PyType| crate::types::type_::type_dispatches_python_dunders(ty);
+	if !is_class(ty) {
+		return false;
+	}
+	let mut ids = [0; 2];
+	for (id, name) in ids.iter_mut().zip(names) {
+		*id = intern::intern(name);
+	}
+	for cls in unsafe { mro::mro_entries(ty) } {
+		if cls.is_null() {
+			continue;
+		}
+		if is_class(cls) {
+			// Classes are never freed, and their attributes stay in place.
+			let dict = unsafe { dict_from_ptr((*cls).tp_dict) };
+			if dict.is_some_and(|dict| ids[..names.len()].iter().any(|&id| dict.get(id).is_some())) {
+				return true;
+			}
+		} else if matches!(unsafe { (*cls).name() }, "int" | "float" | "complex")
+			&& !names.contains(&"__matmul__")
+		{
+			return false;
+		}
+	}
+	false
 }
 
 /// Invoke `descr.__get__(obj, owner)` when a descriptor slot or Python dunder
@@ -1403,7 +1495,8 @@ pub unsafe fn super_lookup(
 				return unsafe { descriptor_get(value, bind_obj, owner) };
 			}
 		}
-		if cls == object_type {
+		let is_comparison = || [intern::intern("__eq__"), intern::intern("__ne__")].contains(&name);
+		if cls == object_type || unsafe { is_text_type(cls) } && is_comparison() {
 			let fallback = unsafe { object_slot_method_fallback(cls, name) };
 			if !fallback.is_null() {
 				let bind_obj = if obj == owner.cast::<PyObject>() {
@@ -1769,6 +1862,8 @@ enum GetSetPayload {
 	/// `function` slot descriptors keyed by interned attribute name; get/set
 	/// delegate to `types::function` so the semantics stay in that module.
 	FunctionAttr(u32),
+	/// The numeric attributes of `int` (`real`, `numerator`, ...), read-only.
+	IntAttr(u32),
 }
 
 /// A `getset_descriptor` instance (CPython `PyGetSetDescr`: the applicable
@@ -1789,7 +1884,7 @@ impl PyGetSetDescr {
 	fn name(&self) -> String {
 		match self.payload {
 			GetSetPayload::Type(kind) => kind.attr_name().to_owned(),
-			GetSetPayload::FunctionAttr(name_id) => {
+			GetSetPayload::FunctionAttr(name_id) | GetSetPayload::IntAttr(name_id) => {
 				intern::resolve(name_id).unwrap_or_else(|| format!("<interned:{name_id}>"))
 			},
 		}
@@ -1877,6 +1972,12 @@ pub fn type_getset_entries() -> [(&'static str, *mut PyObject); 4] {
 #[must_use]
 pub(crate) fn new_function_getset_descriptor(name_id: u32, objclass: *mut PyType) -> *mut PyObject {
 	new_getset_descriptor(objclass, GetSetPayload::FunctionAttr(name_id))
+}
+
+/// The descriptor of a numeric attribute of `int`, for classes derived from it.
+#[must_use]
+pub(crate) fn new_int_getset_descriptor(name_id: u32, objclass: *mut PyType) -> *mut PyObject {
+	new_getset_descriptor(objclass, GetSetPayload::IntAttr(name_id))
 }
 
 /// Stamps the runtime-init identities descriptors can't reach at
@@ -2082,6 +2183,12 @@ unsafe extern "C" fn getset_descr_get(
 			}
 			unsafe { crate::types::function::getset_slot_get(obj, name_id) }
 		},
+		GetSetPayload::IntAttr(name_id) => {
+			unsafe { crate::types::int::int_instance_attr(obj, name_id) }.unwrap_or_else(|| {
+				raise_type_status(unsafe { getset_receiver_mismatch(d, obj) });
+				ptr::null_mut()
+			})
+		},
 	}
 }
 
@@ -2128,6 +2235,20 @@ unsafe extern "C" fn getset_descr_set(
 				return raise_type_status(unsafe { getset_receiver_mismatch(d, obj) });
 			}
 			unsafe { crate::types::function::getset_slot_set(obj, name_id, value) }
+		},
+		GetSetPayload::IntAttr(_) => {
+			let message = unsafe {
+				format!(
+					"attribute '{}' of '{}' objects is not writable",
+					(*d).name(),
+					(*d).objclass_display()
+				)
+			};
+			let _ = crate::abi::exc::raise_kind_error_text(
+				crate::types::exc::ExceptionKind::AttributeError,
+				&message,
+			);
+			-1
 		},
 	}
 }

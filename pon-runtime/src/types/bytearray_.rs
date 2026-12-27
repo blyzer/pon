@@ -349,7 +349,7 @@ pub fn resize(array: &mut PyByteArray, size: usize) {
 /// Python `bytearray *= count`.
 pub fn repeat_in_place(array: &mut PyByteArray, count: isize) {
 	let len = array.bytes.len();
-	if count <= 0 {
+	if count <= 0 || len == 0 {
 		array.bytes.clear();
 		return;
 	}
@@ -381,7 +381,12 @@ pub fn set_slice(array: &mut PyByteArray, start: usize, end: usize, values: &[u8
 /// CPython-shaped `repr(bytearray(...))` for representative byte payloads.
 #[must_use]
 pub fn repr(bytes: &[u8]) -> String {
-	format!("bytearray({})", bytes_::repr(bytes))
+	let mut contents = bytes_::repr(bytes);
+	if contents.starts_with("b\"") {
+		// Unlike for `bytes`, single quotes are escaped even here.
+		contents = contents.replace('\'', "\\'");
+	}
+	format!("bytearray({contents})")
 }
 
 /// Formats a list of bytearrays like CPython's list repr.

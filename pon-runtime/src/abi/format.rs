@@ -147,6 +147,12 @@ pub(crate) fn format_object_with_spec(value: *mut PyObject, spec: &str) -> Resul
 		return Err(message);
 	}
 
+	// A subclass of `int`, `str` or `float` may define its own `__format__`.
+	if unsafe { crate::types::type_::is_payload_subclass_instance(value) }
+		&& let Some(text) = unsafe { call_custom_format(value, spec)? }
+	{
+		return Ok(text);
+	}
 	if let Some(text) = exact_str(value)? {
 		return format_str(&text, spec);
 	}
@@ -158,13 +164,18 @@ pub(crate) fn format_object_with_spec(value: *mut PyObject, spec: &str) -> Resul
 				"False".to_owned()
 			});
 		}
-		return format_int(&BigInt::from(i32::from(bool_value)), spec);
+		return format_int_named(&BigInt::from(i32::from(bool_value)), spec, "bool");
 	}
 	if let Some(integer) = unsafe { int_type::to_bigint(value) } {
 		return format_int(&integer, spec);
 	}
 	if let Some(float) = unsafe { float_type::to_f64(value) } {
 		return format_float(float, spec);
+	}
+	if !spec.is_empty()
+		&& let Some((real, imag)) = unsafe { crate::types::complex_::to_f64s(value) }
+	{
+		return format_complex(real, imag, spec);
 	}
 
 	if let Some(text) = unsafe { call_custom_format(value, spec)? } {
@@ -174,8 +185,17 @@ pub(crate) fn format_object_with_spec(value: *mut PyObject, spec: &str) -> Resul
 	if spec.is_empty() {
 		object_to_str(value)
 	} else {
-		Err(format!("unsupported format string passed to {}.__format__", type_name(value)))
+		Err(format!("TypeError: unsupported format string passed to {}.__format__", type_name(value)))
 	}
+}
+
+/// Raises the error a function of this module returned. Unless it is already
+/// raised, or names another type (`TypeError: …`), it is a `ValueError`.
+pub(crate) fn raise_format_error(message: &str) -> *mut PyObject {
+	if !super::exc::raise_prefixed_diagnostic_text(message) {
+		return unsafe { super::exc::pon_raise_value_error(message.as_ptr(), message.len()) };
+	}
+	ptr::null_mut()
 }
 
 /// Formats one f-string or `str.format` replacement value after an optional
@@ -217,9 +237,10 @@ pub(crate) unsafe fn format_template(
 	template: &str,
 	args: &[*mut PyObject],
 	mapping: Option<*mut PyObject>,
+	map_only: bool,
 ) -> Result<String, String> {
-	let mut state =
-		TemplateFormatState { args, mapping, auto_index: 0, numbering: NumberingMode::None };
+	let numbering = NumberingMode::None;
+	let mut state = TemplateFormatState { args, mapping, auto_index: 0, numbering, map_only };
 	unsafe { render_template(template, &mut state, MAX_TEMPLATE_DEPTH) }
 }
 
@@ -253,51 +274,60 @@ pub(crate) unsafe fn build_template_from_raw(
 }
 
 fn format_str(value: &str, spec: &str) -> Result<String, String> {
-	let parsed = ParsedFormatSpec::parse(spec)?;
+	let parsed = ParsedFormatSpec::parse(spec, "str")?;
 	if !matches!(parsed.ty, None | Some('s')) {
-		return Err(format!(
-			"unknown format code '{}' for object of type 'str'",
-			parsed.ty.unwrap_or('?')
-		));
+		return Err(parsed.unknown_code("str"));
 	}
-	if parsed.sign.is_some() || parsed.alternate || parsed.grouping.is_some() || parsed.z {
-		return Err("format specifier not allowed for strings".to_owned());
-	}
-	if matches!(parsed.align, Some(FormatAlign::SignAware)) {
-		return Err("'=' alignment not allowed in string format specifier".to_owned());
+	let not_allowed = match parsed.sign {
+		Some(FormatSign::Space) => Some("Space"),
+		Some(_) => Some("Sign"),
+		None if parsed.z => Some("Negative zero coercion (z)"),
+		None if parsed.alternate => Some("Alternate form (#)"),
+		None if parsed.align == Some(FormatAlign::SignAware) => Some("'=' alignment"),
+		None => None,
+	};
+	if let Some(what) = not_allowed {
+		return Err(format!("{what} not allowed in string format specifier"));
 	}
 	let text = if let Some(precision) = parsed.precision {
 		truncate_to_precision(value, precision)
 	} else {
 		value.to_owned()
 	};
-	apply_text_width(&text, &parsed)
+	Ok(apply_text_width(&text, &parsed, FormatAlign::Left))
 }
 
 pub(crate) fn format_int(value: &BigInt, spec: &str) -> Result<String, String> {
-	let parsed = ParsedFormatSpec::parse(spec)?;
+	format_int_named(value, spec, "int")
+}
+
+pub(crate) fn format_int_named(
+	value: &BigInt,
+	spec: &str,
+	type_name: &str,
+) -> Result<String, String> {
+	let parsed = ParsedFormatSpec::parse(spec, type_name)?;
 	let ty = parsed.ty.unwrap_or('d');
-	if parsed.z {
-		return Err("negative zero coercion is only allowed in float format specs".to_owned());
-	}
-	if parsed.precision.is_some() {
-		return Err("precision not allowed in integer format specifier".to_owned());
-	}
-	if ty == 'c' {
-		return format_char(value, &parsed);
+	if matches!(ty, 'e' | 'E' | 'f' | 'F' | 'g' | 'G' | '%') {
+		let value = value.to_f64().filter(|value| value.is_finite());
+		let value = value.ok_or("OverflowError: int too large to convert to float")?;
+		return format_float(value, spec);
 	}
 	let radix = match ty {
-		'd' | 'n' => 10,
+		'd' | 'n' | 'c' => 10,
 		'b' => 2,
 		'o' => 8,
 		'x' | 'X' => 16,
-		_ => return Err(format!("unknown format code '{ty}' for object of type 'int'")),
+		_ => return Err(parsed.unknown_code(type_name)),
 	};
-	if ty == 'n' && parsed.grouping.is_some() {
-		return Err(format!("Cannot specify '{}' with 'n'.", parsed.grouping.unwrap()));
+	if parsed.precision.is_some() {
+		return Err("Precision not allowed in integer format specifier".to_owned());
 	}
-	if parsed.grouping == Some(',') && radix != 10 {
-		return Err(format!("Cannot specify ',' with '{ty}'."));
+	if parsed.z {
+		return Err("Negative zero coercion (z) not allowed in integer format specifier".to_owned());
+	}
+	if ty == 'c' {
+		return format_char(value, &parsed);
 	}
 	let negative = value.sign() == Sign::Minus;
 	let mut digits = if radix == 10 {
@@ -308,80 +338,160 @@ pub(crate) fn format_int(value: &BigInt, spec: &str) -> Result<String, String> {
 	if ty == 'X' {
 		digits.make_ascii_uppercase();
 	}
-	if let Some(grouping) = parsed.grouping {
-		let group = if radix == 10 { 3 } else { 4 };
-		digits = group_digits(&digits, grouping, group);
-	}
-	let prefix = if parsed.alternate {
-		match ty {
-			'b' => "0b",
-			'o' => "0o",
-			'x' => "0x",
-			'X' => "0X",
-			_ => "",
-		}
-	} else {
-		""
+	let prefix = match ty {
+		'b' if parsed.alternate => "0b",
+		'o' if parsed.alternate => "0o",
+		'x' if parsed.alternate => "0x",
+		'X' if parsed.alternate => "0X",
+		_ => "",
 	};
 	let sign = sign_text(negative, parsed.sign);
-	apply_number_width(sign, prefix, &digits, "", &parsed)
+	let group = if radix == 10 { 3 } else { 4 };
+	Ok(apply_number_width(sign, prefix, &digits, "", group, &parsed))
 }
 
 fn format_char(value: &BigInt, spec: &ParsedFormatSpec) -> Result<String, String> {
-	if spec.sign.is_some() || spec.alternate || spec.grouping.is_some() || spec.zero {
-		return Err(
-			"sign, alternate form, grouping, and zero padding are not allowed with integer format \
-			 code 'c'"
-				.to_owned(),
-		);
+	let not_allowed = match spec.sign {
+		Some(_) => Some("Sign"),
+		None if spec.alternate => Some("Alternate form (#)"),
+		None => None,
+	};
+	if let Some(what) = not_allowed {
+		return Err(format!("{what} not allowed with integer format specifier 'c'"));
 	}
-	let Some(codepoint) = value.to_u32() else {
-		return Err("%c arg not in range(0x110000)".to_owned());
-	};
-	let Some(ch) = char::from_u32(codepoint) else {
-		return Err("%c arg not in range(0x110000)".to_owned());
-	};
-	apply_text_width(&ch.to_string(), spec)
+	let ch = value.to_u32().and_then(char::from_u32);
+	let ch = ch.ok_or("OverflowError: %c arg not in range(0x110000)")?;
+	Ok(apply_number_width("", "", "", &ch.to_string(), 3, spec))
 }
 
 fn format_float(value: f64, spec: &str) -> Result<String, String> {
-	let parsed = ParsedFormatSpec::parse(spec)?;
-	if matches!(parsed.ty, Some('n')) {
-		if let Some(grouping) = parsed.grouping {
-			return Err(format!("Cannot specify '{grouping}' with 'n'."));
-		}
-	}
+	let parsed = ParsedFormatSpec::parse(spec, "float")?;
 	let ty = parsed.ty.unwrap_or('\0');
 	if !matches!(ty, '\0' | 'e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'n' | '%') {
-		return Err(format!("unknown format code '{ty}' for object of type 'float'"));
+		return Err(parsed.unknown_code("float"));
 	}
-	if parsed.alternate && ty == '\0' {
-		return Err("alternate form (#) not allowed in float empty format".to_owned());
-	}
+	parsed.check_float_precision()?;
 
+	let suffix = if ty == '%' { "%" } else { "" };
+	let (sign, digits, mut rest) = float_parts(value, &parsed, false);
+	rest.push_str(suffix);
+	Ok(apply_number_width(sign, "", &digits, &rest, 3, &parsed))
+}
+
+fn format_complex(real: f64, imag: f64, spec: &str) -> Result<String, String> {
+	let parsed = ParsedFormatSpec::parse(spec, "complex")?;
+	if !matches!(parsed.ty, None | Some('e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'n')) {
+		return Err(parsed.unknown_code("complex"));
+	}
+	parsed.check_float_precision()?;
+	if parsed.fill == '0' {
+		return Err("Zero padding is not allowed in complex format specifier".to_owned());
+	}
+	if parsed.align == Some(FormatAlign::SignAware) {
+		return Err("'=' alignment flag is not allowed in complex format specifier".to_owned());
+	}
+	let part = |value: f64, parsed: &ParsedFormatSpec| {
+		let (sign, digits, rest) = float_parts(value, parsed, true);
+		let layout = ParsedFormatSpec { width: None, align: None, ..*parsed };
+		apply_number_width(sign, "", &digits, &rest, 3, &layout)
+	};
+	let imag_spec = |sign| ParsedFormatSpec { sign, ..parsed };
+	let text = if parsed.ty.is_some() {
+		format!("{}{}j", part(real, &parsed), part(imag, &imag_spec(Some(FormatSign::Plus))))
+	} else if real == 0.0 && real.is_sign_positive() {
+		format!("{}j", part(imag, &parsed))
+	} else {
+		format!("({}{}j)", part(real, &parsed), part(imag, &imag_spec(Some(FormatSign::Plus))))
+	};
+	Ok(apply_text_width(&text, &parsed, FormatAlign::Right))
+}
+
+/// The sign, the digits before the point and the rest of a formatted float.
+/// A part of a complex number has no `.0` when it is whole.
+fn float_parts(
+	value: f64,
+	parsed: &ParsedFormatSpec,
+	in_complex: bool,
+) -> (&'static str, String, String) {
+	let ty = parsed.ty.unwrap_or('\0');
 	let precision = parsed.precision.unwrap_or(6);
-	let mut negative = value.is_sign_negative();
+	let mut negative = value.is_sign_negative() && !value.is_nan();
 	let abs = value.abs();
-	let mut suffix = "";
-	let mut body = match ty {
-		'\0' => float_type::repr_f64(abs),
+	let body = match ty {
+		'\0' => {
+			let mut body = match parsed.precision {
+				None => {
+					let body = float_type::repr_f64(abs);
+					match body.strip_suffix(".0") {
+						Some(whole) if in_complex => whole.to_owned(),
+						_ => body,
+					}
+				},
+				Some(precision) if in_complex => {
+					format_float_general(abs, precision, parsed.alternate, false)
+				},
+				Some(precision) => format_float_default(abs, precision, parsed.alternate),
+			};
+			if parsed.alternate && abs.is_finite() {
+				ensure_float_decimal(&mut body);
+			}
+			body
+		},
 		'e' | 'E' => format_float_exp(abs, precision, ty == 'E', parsed.alternate),
 		'f' | 'F' => format_float_fixed(abs, precision, ty == 'F', parsed.alternate),
 		'g' | 'G' | 'n' => format_float_general(abs, precision, parsed.alternate, ty == 'G'),
-		'%' => {
-			suffix = "%";
-			format_float_fixed(abs * 100.0, precision, false, parsed.alternate)
-		},
+		'%' => format_float_fixed(abs * 100.0, precision, false, parsed.alternate),
 		_ => unreachable!(),
 	};
 	if parsed.z && negative && float_body_is_zero(&body) {
 		negative = false;
 	}
-	if let Some(grouping) = parsed.grouping {
-		body = group_float_body(&body, grouping);
-	}
 	let sign = sign_text(negative, parsed.sign);
-	apply_number_width(sign, "", &body, suffix, &parsed)
+	// Only the digits before the point are zero-padded and grouped.
+	let whole = body
+		.find(|ch: char| !ch.is_ascii_digit())
+		.unwrap_or(body.len());
+	let mut rest = body[whole..].to_owned();
+	if let Some(separator) = parsed.fraction_grouping
+		&& let Some(fraction) = rest.strip_prefix('.')
+	{
+		let len = fraction
+			.find(|ch: char| !ch.is_ascii_digit())
+			.unwrap_or(fraction.len());
+		let mut grouped = String::from(".");
+		for (index, digit) in fraction[..len].char_indices() {
+			if index != 0 && index.is_multiple_of(3) {
+				grouped.push(separator);
+			}
+			grouped.push(digit);
+		}
+		grouped.push_str(&fraction[len..]);
+		rest = grouped;
+	}
+	(sign, body[..whole].to_owned(), rest)
+}
+
+/// No float has more digits than this, so any after them are zeros. `format!`
+/// panics for a precision above 65535.
+const MAX_FLOAT_DIGITS: usize = 1100;
+
+/// `value` with `precision` digits after the point.
+fn fixed_digits(value: f64, precision: usize) -> String {
+	let shown = precision.min(MAX_FLOAT_DIGITS);
+	let mut text = format!("{value:.shown$}");
+	text.extend(std::iter::repeat_n('0', precision - shown));
+	text
+}
+
+/// Like [`fixed_digits`], in scientific notation.
+fn exp_digits(value: f64, precision: usize) -> String {
+	let shown = precision.min(MAX_FLOAT_DIGITS);
+	let mut text = format!("{value:.shown$e}");
+	if precision > shown {
+		let end = text.find('e').unwrap_or(text.len());
+		text.insert_str(end, &"0".repeat(precision - shown));
+	}
+	text
 }
 
 fn format_float_fixed(
@@ -404,7 +514,7 @@ fn format_float_fixed(
 			"inf".to_owned()
 		};
 	}
-	let mut text = format!("{value:.precision$}");
+	let mut text = fixed_digits(value, precision);
 	if alternate {
 		ensure_float_decimal(&mut text);
 	}
@@ -426,7 +536,7 @@ fn format_float_exp(value: f64, precision: usize, uppercase: bool, alternate: bo
 			"inf".to_owned()
 		};
 	}
-	let mut text = format!("{value:.precision$e}");
+	let mut text = exp_digits(value, precision);
 	if alternate {
 		ensure_float_decimal(&mut text);
 	}
@@ -449,19 +559,21 @@ fn format_float_general(value: f64, precision: usize, alternate: bool, uppercase
 			"inf".to_owned()
 		};
 	}
-	let precision = precision.max(1);
-	let exponent = if value == 0.0 {
-		0
+	// Zeros after the last digit are only kept in the alternate form.
+	let max = if alternate {
+		usize::MAX
 	} else {
-		value.log10().floor() as i32
+		MAX_FLOAT_DIGITS
 	};
+	let precision = precision.clamp(1, max);
+	let exponent = rounded_exponent(value, precision);
 	let use_exp = exponent < -4 || exponent >= precision as i32;
 	let mut text = if use_exp {
 		let frac = precision.saturating_sub(1);
-		format!("{value:.frac$e}")
+		exp_digits(value, frac)
 	} else {
 		let frac = (precision as i32 - exponent - 1).max(0) as usize;
-		format!("{value:.frac$}")
+		fixed_digits(value, frac)
 	};
 	if !alternate {
 		trim_float_zeros(&mut text);
@@ -472,6 +584,33 @@ fn format_float_general(value: f64, precision: usize, alternate: bool, uppercase
 		normalize_float_exponent(&mut text, 'e');
 	}
 	if uppercase { text.to_uppercase() } else { text }
+}
+
+/// The decimal exponent of `value` once rounded to `precision` digits.
+fn rounded_exponent(value: f64, precision: usize) -> i32 {
+	let text = format!("{value:.*e}", precision.min(MAX_FLOAT_DIGITS) - 1);
+	text
+		.split_once('e')
+		.and_then(|(_, exponent)| exponent.parse().ok())
+		.unwrap_or(0)
+}
+
+/// Format type "none" with a precision: like `g`, but it keeps a digit after
+/// the point and leaves the plain notation one digit earlier.
+fn format_float_default(value: f64, precision: usize, alternate: bool) -> String {
+	let digits = precision.max(1);
+	if value.is_finite() && rounded_exponent(value, digits) == digits as i32 - 1 {
+		let mut text = format_float_exp(value, digits - 1, false, alternate);
+		if !alternate {
+			trim_float_zeros(&mut text);
+		}
+		return text;
+	}
+	let mut text = format_float_general(value, precision, alternate, false);
+	if value.is_finite() && !text.contains(['.', 'e']) {
+		text.push_str(".0");
+	}
+	text
 }
 
 fn ensure_float_decimal(text: &mut String) {
@@ -547,27 +686,48 @@ enum FormatSign {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ParsedFormatSpec {
-	fill:      char,
-	align:     Option<FormatAlign>,
-	sign:      Option<FormatSign>,
-	z:         bool,
-	alternate: bool,
-	zero:      bool,
-	width:     Option<usize>,
-	grouping:  Option<char>,
-	precision: Option<usize>,
-	ty:        Option<char>,
+	fill:              char,
+	align:             Option<FormatAlign>,
+	sign:              Option<FormatSign>,
+	z:                 bool,
+	alternate:         bool,
+	width:             Option<usize>,
+	grouping:          Option<char>,
+	precision:         Option<usize>,
+	/// Separates the digits after the point.
+	fraction_grouping: Option<char>,
+	ty:                Option<char>,
 }
 
 impl ParsedFormatSpec {
-	fn parse(spec: &str) -> Result<Self, String> {
+	fn check_float_precision(&self) -> Result<(), String> {
+		match self.precision {
+			Some(precision) if precision > i32::MAX as usize => Err("precision too big".to_owned()),
+			_ => Ok(()),
+		}
+	}
+
+	fn unknown_code(&self, type_name: &str) -> String {
+		match self.ty.unwrap_or('?') {
+			ty @ '!'..='\x7f' => {
+				format!("Unknown format code '{ty}' for object of type '{type_name}'")
+			},
+			ty => {
+				format!("Unknown format code '\\x{:x}' for object of type '{type_name}'", ty as u32)
+			},
+		}
+	}
+
+	fn parse(spec: &str, type_name: &str) -> Result<Self, String> {
 		let mut chars = spec.chars().peekable();
 		let mut fill = ' ';
+		let mut fill_given = false;
 		let mut align = None;
 		let mut clone = chars.clone();
 		if let (Some(fill_ch), Some(align_ch)) = (clone.next(), clone.next()) {
 			if let Some(parsed) = parse_align(align_ch) {
 				fill = fill_ch;
+				fill_given = true;
 				align = Some(parsed);
 				chars.next();
 				chars.next();
@@ -606,32 +766,78 @@ impl ParsedFormatSpec {
 		} else {
 			false
 		};
-		let zero = if chars.peek() == Some(&'0') {
+		// With an explicit fill the 0 is just the width's first digit.
+		if !fill_given && chars.peek() == Some(&'0') {
 			chars.next();
 			fill = '0';
-			true
-		} else {
-			false
-		};
+			if align.is_none() && type_name != "str" {
+				align = Some(FormatAlign::SignAware);
+			}
+		}
 		let width = parse_digits(&mut chars)?;
-		let grouping = match chars.peek().copied() {
-			Some(ch @ (',' | '_')) => {
-				chars.next();
-				Some(ch)
-			},
-			_ => None,
-		};
-		let precision = if chars.peek() == Some(&'.') {
+		let grouping = parse_grouping(&mut chars)?;
+		let mut precision = None;
+		let mut fraction_grouping = None;
+		if chars.peek() == Some(&'.') {
 			chars.next();
-			Some(parse_digits(&mut chars)?.unwrap_or(0))
-		} else {
-			None
-		};
+			precision = parse_digits(&mut chars)?;
+			fraction_grouping = parse_grouping(&mut chars)?;
+			if precision.is_none() && fraction_grouping.is_none() {
+				return Err("Format specifier missing precision".to_owned());
+			}
+		}
 		let ty = chars.next();
 		if chars.next().is_some() {
-			return Err("Invalid format specifier".to_owned());
+			return Err(format!("Invalid format specifier '{spec}' for object of type '{type_name}'"));
 		}
-		Ok(Self { fill, align, sign, z, alternate, zero, width, grouping, precision, ty })
+		if let Some(separator) = fraction_grouping
+			&& grouping.is_none()
+			&& ty == Some('n')
+		{
+			return Err(cannot_specify(separator, 'n'));
+		}
+		if let Some(separator) = grouping {
+			let allowed = match ty.unwrap_or('d') {
+				'd' | 'e' | 'f' | 'g' | 'E' | 'G' | '%' | 'F' => ty.is_some() || type_name != "str",
+				'b' | 'o' | 'x' | 'X' => separator == '_',
+				_ => false,
+			};
+			if !allowed {
+				return Err(cannot_specify(separator, ty.unwrap_or('s')));
+			}
+		}
+		Ok(Self {
+			fill,
+			align,
+			sign,
+			z,
+			alternate,
+			width,
+			grouping,
+			precision,
+			fraction_grouping,
+			ty,
+		})
+	}
+}
+
+fn cannot_specify(separator: char, ty: char) -> String {
+	match ty {
+		'!'..='\x7f' => format!("Cannot specify '{separator}' with '{ty}'."),
+		_ => format!("Cannot specify '{separator}' with '\\x{:x}'.", ty as u32),
+	}
+}
+
+fn parse_grouping(
+	chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Result<Option<char>, String> {
+	let Some(separator) = chars.next_if(|ch| matches!(ch, ',' | '_')) else {
+		return Ok(None);
+	};
+	match chars.peek() {
+		Some(&next) if next == separator => Err(cannot_specify(separator, separator)),
+		Some(',' | '_') => Err("Cannot specify both ',' and '_'.".to_owned()),
+		_ => Ok(Some(separator)),
 	}
 }
 
@@ -659,7 +865,7 @@ fn parse_digits(
 		value = value
 			.checked_mul(10)
 			.and_then(|value| value.checked_add(digit))
-			.ok_or_else(|| "format width is too large".to_owned())?;
+			.ok_or_else(|| "Too many decimal digits in format string".to_owned())?;
 		chars.next();
 	}
 	Ok(saw_digit.then_some(value))
@@ -677,81 +883,56 @@ fn sign_text(negative: bool, sign: Option<FormatSign>) -> &'static str {
 	}
 }
 
+/// Lays out a number: `digits` are zero-padded and grouped, `rest` follows.
 fn apply_number_width(
 	sign: &str,
 	prefix: &str,
-	body: &str,
-	suffix: &str,
+	digits: &str,
+	rest: &str,
+	group: usize,
 	spec: &ParsedFormatSpec,
-) -> Result<String, String> {
-	let raw = format!("{sign}{prefix}{body}{suffix}");
-	let Some(width) = spec.width else {
-		return Ok(raw);
+) -> String {
+	let align = spec.align.unwrap_or(FormatAlign::Right);
+	let width = spec.width.unwrap_or(0);
+	let other = sign.len() + prefix.len() + str_type::codepoint_len(rest);
+	let zeros = spec.fill == '0' && align == FormatAlign::SignAware;
+	let digits = match spec.grouping {
+		Some(separator) if !digits.is_empty() => {
+			let min_width = if zeros {
+				width.saturating_sub(other)
+			} else {
+				0
+			};
+			group_digits(digits, separator, group, min_width)
+		},
+		_ => digits.to_owned(),
 	};
-	let len = str_type::codepoint_len(&raw);
-	let pad = width.saturating_sub(len);
-	if pad == 0 {
-		return Ok(raw);
-	}
-	let align = if spec.zero && spec.align.is_none() {
-		FormatAlign::SignAware
-	} else {
-		spec.align.unwrap_or(FormatAlign::Right)
-	};
+	let pad = width.saturating_sub(other + digits.len());
 	if align == FormatAlign::SignAware {
-		let mut out = String::with_capacity(raw.len() + pad * spec.fill.len_utf8());
-		out.push_str(sign);
-		out.push_str(prefix);
+		let mut out = format!("{sign}{prefix}");
 		push_fill(&mut out, spec.fill, pad);
-		out.push_str(body);
-		out.push_str(suffix);
-		return Ok(out);
+		out.push_str(&digits);
+		out.push_str(rest);
+		return out;
 	}
-	apply_width_with_align(&raw, spec.fill, align, pad)
+	apply_text_width(&format!("{sign}{prefix}{digits}{rest}"), spec, FormatAlign::Right)
 }
 
-fn apply_text_width(value: &str, spec: &ParsedFormatSpec) -> Result<String, String> {
-	let Some(width) = spec.width else {
-		return Ok(value.to_owned());
+fn apply_text_width(value: &str, spec: &ParsedFormatSpec, default: FormatAlign) -> String {
+	let pad = spec
+		.width
+		.unwrap_or(0)
+		.saturating_sub(str_type::codepoint_len(value));
+	let left = match spec.align.unwrap_or(default) {
+		FormatAlign::Left => 0,
+		FormatAlign::Center => pad / 2,
+		FormatAlign::Right | FormatAlign::SignAware => pad,
 	};
-	let len = str_type::codepoint_len(value);
-	let pad = width.saturating_sub(len);
-	if pad == 0 {
-		return Ok(value.to_owned());
-	}
-	let align = spec.align.unwrap_or(FormatAlign::Left);
-	if align == FormatAlign::SignAware {
-		return Err("'=' alignment not allowed in this format specifier".to_owned());
-	}
-	apply_width_with_align(value, spec.fill, align, pad)
-}
-
-fn apply_width_with_align(
-	value: &str,
-	fill: char,
-	align: FormatAlign,
-	pad: usize,
-) -> Result<String, String> {
-	let mut out = String::with_capacity(value.len() + pad * fill.len_utf8());
-	match align {
-		FormatAlign::Left => {
-			out.push_str(value);
-			push_fill(&mut out, fill, pad);
-		},
-		FormatAlign::Right => {
-			push_fill(&mut out, fill, pad);
-			out.push_str(value);
-		},
-		FormatAlign::Center => {
-			let left = pad / 2;
-			let right = pad - left;
-			push_fill(&mut out, fill, left);
-			out.push_str(value);
-			push_fill(&mut out, fill, right);
-		},
-		FormatAlign::SignAware => return Err("internal sign-aware alignment leak".to_owned()),
-	}
-	Ok(out)
+	let mut out = String::with_capacity(value.len() + pad * spec.fill.len_utf8());
+	push_fill(&mut out, spec.fill, left);
+	out.push_str(value);
+	push_fill(&mut out, spec.fill, pad - left);
+	out
 }
 
 fn push_fill(out: &mut String, fill: char, count: usize) {
@@ -764,32 +945,25 @@ fn truncate_to_precision(value: &str, precision: usize) -> String {
 	value.chars().take(precision).collect()
 }
 
-fn group_digits(digits: &str, sep: char, group: usize) -> String {
-	let len = digits.chars().count();
-	if len <= group {
-		return digits.to_owned();
-	}
-	let mut out = String::with_capacity(digits.len() + len / group);
-	for (index, ch) in digits.chars().enumerate() {
-		if index != 0 && (len - index).is_multiple_of(group) {
-			out.push(sep);
+/// Puts `separator` between groups of `group` digits, adding zeros in front
+/// while the result is shorter than `min_width`.
+fn group_digits(digits: &str, separator: char, group: usize, min_width: usize) -> String {
+	let mut reversed = String::with_capacity(digits.len() + digits.len() / group);
+	let mut left = digits.bytes().rev();
+	let mut in_group = 0;
+	loop {
+		let next = left.next();
+		if next.is_none() && reversed.len() >= min_width {
+			break;
 		}
-		out.push(ch);
+		if in_group == group {
+			reversed.push(separator);
+			in_group = 0;
+		}
+		reversed.push(char::from(next.unwrap_or(b'0')));
+		in_group += 1;
 	}
-	out
-}
-
-fn group_float_body(body: &str, sep: char) -> String {
-	let exp_pos = body.find(['e', 'E']).unwrap_or(body.len());
-	let head = &body[..exp_pos];
-	let tail = &body[exp_pos..];
-	let dot_pos = head.find('.').unwrap_or(head.len());
-	let grouped = group_digits(&head[..dot_pos], sep, 3);
-	let mut out = String::with_capacity(body.len() + grouped.len().saturating_sub(dot_pos));
-	out.push_str(&grouped);
-	out.push_str(&head[dot_pos..]);
-	out.push_str(tail);
-	out
+	reversed.chars().rev().collect()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -804,6 +978,8 @@ struct TemplateFormatState<'a> {
 	mapping:    Option<*mut PyObject>,
 	auto_index: usize,
 	numbering:  NumberingMode,
+	/// `format_map` has no positional arguments.
+	map_only:   bool,
 }
 
 /// Levels of `{...}` in a template, the format specs of its fields included.
@@ -830,9 +1006,12 @@ unsafe fn render_template(
 			out.push('}');
 			index += 2;
 		} else if rest.starts_with('{') {
-			let (field, next) = find_replacement_field(template, index + 1)?;
-			out.push_str(&unsafe { render_field(field, state, depth)? });
-			index = next;
+			if rest.len() == 1 {
+				return Err("Single '{' encountered in format string".to_owned());
+			}
+			let (field, len) = split_field(&rest[1..])?;
+			out.push_str(&unsafe { render_field(&field, state, depth)? });
+			index += 1 + len;
 		} else if rest.starts_with('}') {
 			return Err("Single '}' encountered in format string".to_owned());
 		} else {
@@ -844,72 +1023,83 @@ unsafe fn render_template(
 	Ok(out)
 }
 
-fn find_replacement_field(template: &str, mut index: usize) -> Result<(&str, usize), String> {
-	let start = index;
-	let mut nested = 0usize;
-	while index < template.len() {
-		let rest = &template[index..];
-		let ch = rest.chars().next().expect("index is in bounds");
-		match ch {
-			'{' => {
-				nested += 1;
-				index += ch.len_utf8();
-			},
-			'}' if nested == 0 => return Ok((&template[start..index], index + 1)),
-			'}' => {
-				nested -= 1;
-				index += ch.len_utf8();
-			},
-			_ => index += ch.len_utf8(),
-		}
-	}
-	Err("expected '}' before end of string".to_owned())
+/// A replacement field, `{name!conversion:spec}`.
+struct Field<'a> {
+	name:       &'a str,
+	conversion: Option<char>,
+	spec:       &'a str,
 }
 
 unsafe fn render_field(
-	field: &str,
+	field: &Field<'_>,
 	state: &mut TemplateFormatState<'_>,
 	depth: usize,
 ) -> Result<String, String> {
-	let (field_name, conversion, format_spec) = split_field(field)?;
-	let value = unsafe { resolve_field(field_name, state)? };
-	let spec = match format_spec {
-		// Only a spec with replacement fields counts as another level.
-		Some(spec) if spec.contains('{') => unsafe { render_template(spec, state, depth - 1)? },
-		Some(spec) => spec.to_owned(),
-		None => String::new(),
+	let value = unsafe { resolve_field(field.name, state)? };
+	let conversion = match field.conversion {
+		None => 0,
+		Some(conversion @ ('s' | 'r' | 'a')) => conversion as u8,
+		Some(conversion @ '!'..='~') => {
+			return Err(format!("Unknown conversion specifier {conversion}"));
+		},
+		Some(conversion) => {
+			return Err(format!("Unknown conversion specifier \\x{:x}", conversion as u32));
+		},
 	};
-	format_value_with_spec_text(value, conversion.unwrap_or(0), &spec, format_spec.is_some())
+	// Only a spec with replacement fields counts as another level.
+	let spec = if field.spec.contains('{') {
+		unsafe { render_template(field.spec, state, depth - 1)? }
+	} else {
+		field.spec.to_owned()
+	};
+	format_value_with_spec_text(value, conversion, &spec, !spec.is_empty())
 }
 
-fn split_field(field: &str) -> Result<(&str, Option<u8>, Option<&str>), String> {
-	let mut conversion_at = None;
-	let mut spec_at = None;
+/// Splits the field at the start of `text`, which follows a `{`. Also returns
+/// the length up to and including the field's `}`.
+fn split_field(text: &str) -> Result<(Field<'_>, usize), String> {
+	let mut chars = text.char_indices();
+	let mut in_brackets = false;
+	let (name_end, end) = loop {
+		match chars.next() {
+			None => return Err("expected '}' before end of string".to_owned()),
+			Some((_, ']')) if in_brackets => in_brackets = false,
+			Some(_) if in_brackets => {},
+			Some((_, '[')) => in_brackets = true,
+			Some((_, '{')) => return Err("unexpected '{' in field name".to_owned()),
+			Some((index, ch @ ('}' | ':' | '!'))) => break (index, ch),
+			Some(_) => {},
+		}
+	};
+	let name = &text[..name_end];
+	let mut conversion = None;
+	if end == '}' {
+		return Ok((Field { name, conversion, spec: "" }, name_end + 1));
+	}
+	if end == '!' {
+		let Some((_, ch)) = chars.next() else {
+			return Err("end of string while looking for conversion specifier".to_owned());
+		};
+		conversion = Some(ch);
+		match chars.next() {
+			Some((index, '}')) => return Ok((Field { name, conversion, spec: "" }, index + 1)),
+			None | Some((_, ':')) => {},
+			Some(_) => return Err("expected ':' after conversion specifier".to_owned()),
+		}
+	}
+	let start = chars.offset();
 	let mut nested = 0usize;
-	for (index, ch) in field.char_indices() {
+	for (index, ch) in chars {
 		match ch {
-			'[' => nested += 1,
-			']' if nested > 0 => nested -= 1,
-			'!' if nested == 0 && conversion_at.is_none() && spec_at.is_none() => {
-				conversion_at = Some(index)
+			'{' => nested += 1,
+			'}' if nested == 0 => {
+				return Ok((Field { name, conversion, spec: &text[start..index] }, index + 1));
 			},
-			':' if nested == 0 && spec_at.is_none() => spec_at = Some(index),
+			'}' => nested -= 1,
 			_ => {},
 		}
 	}
-	let name_end = conversion_at.or(spec_at).unwrap_or(field.len());
-	let conversion = if let Some(index) = conversion_at {
-		let end = spec_at.unwrap_or(field.len());
-		let conv = &field[index + 1..end];
-		match conv.as_bytes() {
-			[b's'] | [b'r'] | [b'a'] => Some(conv.as_bytes()[0]),
-			_ => return Err(format!("Unknown conversion specifier {conv}")),
-		}
-	} else {
-		None
-	};
-	let format_spec = spec_at.map(|index| &field[index + 1..]);
-	Ok((&field[..name_end], conversion, format_spec))
+	Err("unmatched '{' in format spec".to_owned())
 }
 
 unsafe fn resolve_field(
@@ -917,33 +1107,36 @@ unsafe fn resolve_field(
 	state: &mut TemplateFormatState<'_>,
 ) -> Result<*mut PyObject, String> {
 	let (head, mut rest) = split_field_head(field_name);
-	let mut value = if head.is_empty() {
-		if state.numbering == NumberingMode::Manual {
-			return Err(
-				"cannot switch from manual field specification to automatic field numbering".to_owned(),
-			);
+	let is_index = head.bytes().all(|byte| byte.is_ascii_digit());
+	let mut value = if is_index {
+		let index = if head.is_empty() {
+			if state.numbering == NumberingMode::Manual {
+				return Err(
+					"cannot switch from manual field specification to automatic field numbering"
+						.to_owned(),
+				);
+			}
+			state.numbering = NumberingMode::Auto;
+			state.auto_index += 1;
+			state.auto_index - 1
+		} else {
+			if state.numbering == NumberingMode::Auto {
+				return Err(
+					"cannot switch from automatic field numbering to manual field specification"
+						.to_owned(),
+				);
+			}
+			state.numbering = NumberingMode::Manual;
+			head
+				.parse::<isize>()
+				.map_err(|_| "Too many decimal digits in format string")? as usize
+		};
+		if state.map_only {
+			return Err("Format string contains positional fields".to_owned());
 		}
-		state.numbering = NumberingMode::Auto;
-		let index = state.auto_index;
-		state.auto_index = state.auto_index.saturating_add(1);
-		*state
-			.args
-			.get(index)
-			.ok_or_else(|| "Replacement index out of range".to_owned())?
-	} else if head.chars().all(|ch| ch.is_ascii_digit()) {
-		if state.numbering == NumberingMode::Auto {
-			return Err(
-				"cannot switch from automatic field numbering to manual field specification".to_owned(),
-			);
-		}
-		state.numbering = NumberingMode::Manual;
-		let index = head
-			.parse::<usize>()
-			.map_err(|_| "Replacement index out of range".to_owned())?;
-		*state
-			.args
-			.get(index)
-			.ok_or_else(|| "Replacement index out of range".to_owned())?
+		*state.args.get(index).ok_or_else(|| {
+			format!("IndexError: Replacement index {index} out of range for positional args tuple")
+		})?
 	} else {
 		let mapping = state.mapping.ok_or_else(|| format!("KeyError: {head}"))?;
 		unsafe { mapping_get(mapping, head)? }
@@ -963,10 +1156,13 @@ unsafe fn resolve_field(
 				return Err("Missing ']' in format string".to_owned());
 			};
 			let key = &after_bracket[..end];
+			if key.is_empty() {
+				return Err("Empty attribute in format string".to_owned());
+			}
 			value = unsafe { item_get(value, key)? };
 			rest = &after_bracket[end + 1..];
 		} else {
-			return Err("Only '.', '[' may follow ']' in format field specifier".to_owned());
+			return Err("Only '.' or '[' may follow ']' in format field specifier".to_owned());
 		}
 	}
 	Ok(value)
@@ -1008,7 +1204,7 @@ unsafe fn item_get(value: *mut PyObject, key: &str) -> Result<*mut PyObject, Str
 	let key_object = if key.chars().all(|ch| ch.is_ascii_digit()) {
 		let index = key
 			.parse::<i64>()
-			.map_err(|_| "format item index is too large".to_owned())?;
+			.map_err(|_| "Too many decimal digits in format string")?;
 		unsafe { super::pon_const_int(index) }
 	} else {
 		boxed_str(key)?
@@ -1038,7 +1234,13 @@ unsafe fn call_custom_format(value: *mut PyObject, spec: &str) -> Result<Option<
 		let message = pon_err_message().unwrap_or_else(|| "__format__ call failed".to_owned());
 		return Err(message);
 	}
-	Ok(Some(expect_str(result)?))
+	match unsafe { crate::types::type_::unicode_text(crate::tag::untag_arg(result)) } {
+		_ if super::surrogate::has(result) => {
+			Err("unsupported formatting with surrogate strings".to_owned())
+		},
+		Some(text) => Ok(Some(text.to_owned())),
+		None => Err(format!("TypeError: __format__ must return a str, not {}", type_name(result))),
+	}
 }
 
 unsafe fn concat_templates(
@@ -2405,7 +2607,10 @@ mod tests {
 			let first = boxed_str("alpha").unwrap();
 			let second = super::super::pon_const_int(42);
 			let args = [first, second];
-			assert_eq!(format_template("{0} {1:#x} {{ok}}", &args, None).unwrap(), "alpha 0x2a {ok}");
+			assert_eq!(
+				format_template("{0} {1:#x} {{ok}}", &args, None, false).unwrap(),
+				"alpha 0x2a {ok}"
+			);
 		}
 	}
 }

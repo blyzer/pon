@@ -1359,15 +1359,12 @@ fn dict_view_contains(view: *mut PyObject, item: *mut PyObject) -> Result<bool, 
 			if pair.len() != 2 {
 				return Ok(false);
 			}
-			let entries = unsafe { dict::dict_entries_snapshot(view_ref.dict)? };
-			for entry in entries {
-				if unsafe { dict::object_equal(entry.key, pair[0])? }
-					&& unsafe { dict::object_equal(entry.value, pair[1])? }
-				{
-					return Ok(true);
-				}
-			}
-			Ok(false)
+			let Some(value) = (unsafe { dict::dict_get_locked(view_ref.dict, pair[0])? }) else {
+				return Ok(false);
+			};
+			// The comparison may remove it from the dict.
+			let value = Rooted::from(vec![value]);
+			unsafe { dict::object_equal(value[0], pair[1]) }
 		},
 	}
 }
@@ -1444,6 +1441,24 @@ fn dict_view_set_op(
 	super::catch_object_helper(|| {
 		if unsafe { !dict::is_setlike_dict_view(view) } {
 			return unsafe { super::pon_not_implemented() };
+		}
+		let is_items = |object| unsafe { dict::type_name(object) } == Some("dict_items");
+		let direct = match op {
+			DictViewSetOp::Intersection => Some(dict_view_intersection(view, other)),
+			DictViewSetOp::SymmetricDifference if is_items(view) && is_items(other) => {
+				Some(dict_items_difference(view, other))
+			},
+			_ => None,
+		};
+		if let Some(entries) = direct {
+			let entries = match entries {
+				Ok(entries) => entries,
+				Err(message) => return null_error(message),
+			};
+			return super::with_runtime(|runtime| {
+				build_plain_set_from_entries(runtime, entries.into_vec())
+			})
+			.unwrap_or_else(|| null_error("runtime is not initialized"));
 		}
 		let (left_values, right_values) = if reflected {
 			let left = match set_argument_entries(other) {
@@ -1562,6 +1577,24 @@ fn dict_view_compare_rhs_entries(
 	}
 }
 
+fn view_or_set_contains(container: *mut PyObject, item: *mut PyObject) -> Result<bool, String> {
+	if unsafe { dict::is_setlike_dict_view(container) } {
+		return dict_view_contains(container, item);
+	}
+	let _guard = crate::sync::begin_critical_section(container);
+	unsafe { set_::set_contains(container, item) }
+}
+
+/// Whether a set or a set-like view of a dict contains all `items`.
+fn all_in_view_or_set(items: &[*mut PyObject], container: *mut PyObject) -> Result<bool, String> {
+	for &item in items {
+		if !view_or_set_contains(container, item)? {
+			return Ok(false);
+		}
+	}
+	Ok(true)
+}
+
 /// Rich comparison for `dict_keys`/`dict_items` views against set-like
 /// operands.
 pub unsafe extern "C" fn pon_dict_view_richcompare(
@@ -1588,62 +1621,142 @@ pub unsafe extern "C" fn pon_dict_view_richcompare(
 			Some(Err(message)) => return null_error(message),
 			None => return unsafe { super::pon_not_implemented() },
 		};
-		let left_values = match dict_view_set_entries(left) {
+		let left_entries = match dict_view_set_entries(left) {
 			Ok(entries) => entries,
 			Err(message) => return null_error(message),
 		};
-		let left_entries = match unsafe { frozenset::unique_entries(&left_values) } {
-			Ok(entries) => entries,
-			Err(message) => return null_error(message),
-		};
-		let right_entries = match unsafe { frozenset::unique_entries(&right_entries) } {
-			Ok(entries) => entries,
-			Err(message) => return null_error(message),
-		};
-		let result = match op {
+		let (left_len, right_len) = (left_entries.len(), right_entries.len());
+		let contained = match op {
 			RICH_EQ | RICH_NE => {
-				let equal = if left_entries.len() == right_entries.len() {
-					match unsafe { set_::entries_subset(&left_entries, &right_entries) } {
-						Ok(value) => value,
-						Err(message) => return null_error(message),
-					}
-				} else {
-					false
-				};
-				if op == RICH_EQ { equal } else { !equal }
+				(left_len == right_len).then(|| all_in_view_or_set(&left_entries, right))
 			},
-			RICH_LE => match unsafe { set_::entries_subset(&left_entries, &right_entries) } {
-				Ok(value) => value,
-				Err(message) => return null_error(message),
-			},
-			RICH_GE => match unsafe { set_::entries_subset(&right_entries, &left_entries) } {
-				Ok(value) => value,
-				Err(message) => return null_error(message),
-			},
-			RICH_LT => {
-				left_entries.len() < right_entries.len()
-					&& match unsafe { set_::entries_subset(&left_entries, &right_entries) } {
-						Ok(value) => value,
-						Err(message) => return null_error(message),
-					}
-			},
-			RICH_GT => {
-				right_entries.len() < left_entries.len()
-					&& match unsafe { set_::entries_subset(&right_entries, &left_entries) } {
-						Ok(value) => value,
-						Err(message) => return null_error(message),
-					}
-			},
-			_ => return unsafe { super::pon_not_implemented() },
+			RICH_LE => (left_len <= right_len).then(|| all_in_view_or_set(&left_entries, right)),
+			RICH_LT => (left_len < right_len).then(|| all_in_view_or_set(&left_entries, right)),
+			RICH_GE => (left_len >= right_len).then(|| all_in_view_or_set(&right_entries, left)),
+			_ => (left_len > right_len).then(|| all_in_view_or_set(&right_entries, left)),
 		};
+		let contained = match contained.unwrap_or(Ok(false)) {
+			Ok(contained) => contained,
+			Err(message) => return null_error(message),
+		};
+		let result = contained != (op == RICH_NE);
 		unsafe { super::number::pon_const_bool(c_int::from(result)) }
 	})
 }
 
 fn dict_view_is_disjoint(view: *mut PyObject, other: *mut PyObject) -> Result<bool, String> {
+	// As in CPython, the shorter one is searched for in the other.
+	if is_exact_set_or_view(other) {
+		let entries = dict_view_set_entries(view)?;
+		if set_binary_rhs_entries(other)?.len() > entries.len() {
+			for &item in entries.iter() {
+				if view_or_set_contains(other, item)? {
+					return Ok(false);
+				}
+			}
+			return Ok(true);
+		}
+	}
+	if is_ordered_keys(other) {
+		let entries = dict_view_set_entries(view)?;
+		let other_entries = set_argument_entries(other)?;
+		if other_entries.len() > entries.len() {
+			for &item in entries.iter() {
+				unsafe { set_::hash_set_element(item)? };
+				if unsafe { set_::find_element_index(&other_entries, item)? }.is_some() {
+					return Ok(false);
+				}
+			}
+			return Ok(true);
+		}
+	}
+	let mut disjoint = true;
+	visit_set_argument(other, &mut |item, _| {
+		disjoint = !dict_view_contains(view, item)?;
+		Ok(!disjoint)
+	})?;
+	Ok(disjoint)
+}
+
+/// Whether this is the view that `OrderedDict.keys()` returns.
+fn is_ordered_keys(object: *mut PyObject) -> bool {
+	let name = unsafe { dict::type_name(object) };
+	name == Some("_OrderedDictKeysView")
+}
+
+fn is_exact_set_or_view(object: *mut PyObject) -> bool {
+	matches!(
+		unsafe { dict::type_name(object) },
+		Some("set" | "frozenset" | "dict_keys" | "dict_items")
+	)
+}
+
+/// The entries of `view & other` in either order. The values of a dict may have
+/// no hash, so only the pairs that both have are hashed.
+fn dict_view_intersection(
+	view: *mut PyObject,
+	other: *mut PyObject,
+) -> Result<Rooted<*mut PyObject>, String> {
 	let view_entries = dict_view_set_entries(view)?;
-	let left_entries = unsafe { frozenset::unique_entries(&view_entries)? };
-	Ok(!argument_has_member(&left_entries, other, true)?)
+	let other_entries = set_argument_entries(other)?;
+	let is_set = unsafe { dict::type_name(other) } == Some("set");
+	let is_view = unsafe { dict::is_setlike_dict_view(other) };
+	if is_ordered_keys(other) && other_entries.len() > view_entries.len() {
+		// CPython searches for each entry of `view`, which must have a hash.
+		for &item in view_entries.iter() {
+			unsafe { set_::hash_set_element(item)? };
+		}
+	}
+	// As in CPython, the shorter one is searched for in the other.
+	let (items, container) = if is_set && other_entries.len() >= view_entries.len()
+		|| is_view && other_entries.len() > view_entries.len()
+	{
+		(view_entries, other)
+	} else {
+		(other_entries, view)
+	};
+	let mut found = Rooted::new();
+	for &item in items.iter() {
+		if view_or_set_contains(container, item)? {
+			found.push(item);
+		}
+	}
+	Ok(Rooted::from(unsafe { frozenset::unique_entries(&found)? }))
+}
+
+/// The entries of `left ^ right` for two views of items.
+fn dict_items_difference(
+	left: *mut PyObject,
+	right: *mut PyObject,
+) -> Result<Rooted<*mut PyObject>, String> {
+	// A comparison may change the dicts, so both are copied first.
+	let mut copies = Rooted::new();
+	for view in [left, right] {
+		let Some(view_ref) = (unsafe { dict::dict_view_ref(view) }) else {
+			return Err("expected dict view object".to_owned());
+		};
+		let mut args = [view_ref.dict];
+		let copy = unsafe { dict_copy_method_trampoline(args.as_mut_ptr(), 1) };
+		if copy.is_null() {
+			return Err("dict copy failed".to_owned());
+		}
+		copies.push(copy);
+		let view = dict_view_for_map(copy, dict::DictIterKind::Items);
+		if view.is_null() {
+			return Err("dict view failed".to_owned());
+		}
+		copies.push(view);
+	}
+	let (left, right) = (copies[1], copies[3]);
+	let mut found = Rooted::new();
+	for (view, other) in [(left, right), (right, left)] {
+		for &item in dict_view_set_entries(view)?.iter() {
+			if !dict_view_contains(other, item)? {
+				found.push(item);
+			}
+		}
+	}
+	Ok(Rooted::from(unsafe { frozenset::unique_entries(&found)? }))
 }
 
 unsafe extern "C" fn dict_view_isdisjoint_method_trampoline(
@@ -1949,6 +2062,9 @@ pub unsafe extern "C" fn pon_set_intersection(
 	right: *mut PyObject,
 ) -> *mut PyObject {
 	crate::untag_prelude!(left, right);
+	if unsafe { dict::is_setlike_dict_view(right) } {
+		return dict_view_set_op(right, left, DictViewSetOp::Intersection, true);
+	}
 	super::catch_object_helper(|| {
 		let _guard = crate::sync::begin_critical_section2(left, right);
 		let left_entries = match unsafe { set_::entries_snapshot(left) } {

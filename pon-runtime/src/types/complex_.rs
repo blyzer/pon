@@ -196,7 +196,11 @@ pub fn repr_complex(real: f64, imag: f64) -> String {
 	if real == 0.0 && !real.is_sign_negative() {
 		return format!("{}j", repr_part(imag));
 	}
-	let sign = if imag.is_sign_negative() { "-" } else { "+" };
+	let sign = if imag.is_sign_negative() && !imag.is_nan() {
+		"-"
+	} else {
+		"+"
+	};
 	format!("({}{sign}{}j)", repr_part(real), repr_part(imag.abs()))
 }
 
@@ -293,7 +297,7 @@ unsafe extern "C" fn nb_positive(object: *mut PyObject) -> *mut PyObject {
 
 unsafe extern "C" fn nb_absolute(object: *mut PyObject) -> *mut PyObject {
 	match unsafe { to_f64s(object) } {
-		Some((real, imag)) => crate::types::float::from_f64(real.hypot(imag)),
+		Some((real, imag)) => crate::abi::number::complex_absolute(real, imag),
 		None => raise_type_error("bad operand type for abs()"),
 	}
 }

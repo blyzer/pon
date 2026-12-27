@@ -121,6 +121,14 @@ Property tests ([proptest](https://docs.rs/proptest)) check the collector, dicts
 PROPTEST_CASES=20000 PROPTEST_RNG_SEED=42 cargo test -p pon-gc -p pon-runtime --lib -- properties marshal
 ```
 
+[`scripts/properties`](scripts/properties/test_against_cpython.py) runs random programs in pon and CPython 3.14 with [Hypothesis](https://hypothesis.readthedocs.io), which shrinks those that differ:
+
+```sh
+python3.14 -m pip install hypothesis
+cargo build -p pon
+PON=target/debug/pon python3.14 scripts/properties/test_against_cpython.py
+```
+
 The standing gate is `scripts/gate.sh`; only its output counts as a gate claim:
 
 ```sh

@@ -20,6 +20,8 @@ rustc-ice-*.txt
 # Python bytecode caches (host oracle runs over corpus/scratch trees)
 __pycache__/
 *.pyc
+# Examples that Hypothesis saves
+.hypothesis/
 
 # Local agent planning artifacts
 /plans/

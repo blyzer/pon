@@ -891,8 +891,8 @@ fn run_changes_buffers_in_place_without_invalidating_views() {
 	assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 	assert_eq!(
 		String::from_utf8_lossy(&output.stdout),
-		"True bytearray(b'abcabc')\nTrue bytearray(b'')\nTrue [1, 2, 3, 1, 2, 3]\nTrue []\n\
-		 b'13579bdfABCDEFGH'\ncan't concat int to bytes\ncan't concat str to bytearray\n"
+		"True bytearray(b'abcabc')\nTrue bytearray(b'')\nTrue [1, 2, 3, 1, 2, 3]\nTrue \
+		 []\nb'13579bdfABCDEFGH'\ncan't concat int to bytes\ncan't concat str to bytearray\n"
 	);
 }
 
@@ -3284,8 +3284,6 @@ gc.collect()
 	);
 }
 
-/// A signal handler could make a socket call go on with a descriptor that is
-/// another file's by then, or did not run before the call ended.
 #[test]
 fn ranges_and_slices_have_no_limits() {
 	assert_script_passes(
@@ -3309,6 +3307,194 @@ else: raise AssertionError('no OverflowError')
 	);
 }
 
+#[test]
+fn numbers_text_and_sequences_match_cpython_at_the_edges() {
+	assert_script_passes(
+		"pon-edge-cases",
+		r#"
+def raises(kind, call):
+    try: call()
+    except kind as error: return error
+    raise AssertionError(f'no {kind.__name__}')
+
+# Of two equally close shortest forms, the one with an even last digit.
+assert repr(1.00000762939453125) == '1.0000076293945312'
+assert repr(1000000.00048828125) == '1000000.0004882812'
+assert format(1234.5, '.70000') == '1234.5' and len(format(0.1, '.70000f')) == 70002
+assert len(format(0.1, '.70000e')) == 70006
+assert raises(OverflowError, lambda: 1e200 ** 2).args == (34, 'Numerical result out of range')
+raises(OverflowError, lambda: 10 ** 400 + 1j)
+raises(ValueError, lambda: format(0.1, '.3_n'))
+raises(ValueError, lambda: float('\x1c1'))
+assert bool(2 ** 64) and not 'a\u01c5'.islower() and not 'A\u01c5'.isupper()
+
+# Changes to an instance of a subclass are made in place.
+class Bytes(bytearray): pass
+data = same = Bytes(b'abc')
+data += b'd'
+data *= 2
+data[0] = 65
+data.reverse()
+assert data is same and bytes(data) == b'dcbadcbA'
+raises(TypeError, lambda: bytearray.copy(b'a'))
+assert b'abc'.hex(':', bytes_per_sep=2) == '61:6263' and b'ab'.hex(bytes_per_sep=1) == '6162'
+
+class Bad:
+    def __index__(self): raise KeyError
+class Times:
+    def __rmul__(self, other): return 'times'
+class List(list): pass
+raises(KeyError, lambda: [1].__imul__(Bad()))
+raises(KeyError, lambda: bytearray(b'a').__imul__(Bad()))
+raises(ValueError, lambda: [1][Bad():0:0])
+raises(TypeError, lambda: [1].__imul__(Times()))
+items = same = List([1])
+items *= 2
+items += [2]
+assert items is same and items == [1, 1, 2] and List([1]) * 2 == 2 * List([1]) == [1, 1]
+class Both(Times):
+    def __index__(self): return 2
+for start in [1], (1,), 'a', b'a', bytearray(b'a'), List([1]), Bytes(b'a'):
+    assert start * Both() == 'times'
+    start *= Both()
+    assert start == 'times'
+assert list(Bytes(b'ab')) == [97, 98]
+calls = []
+class Declines:
+    def __radd__(self, other): calls.append('radd'); return NotImplemented
+def add(target): target += Declines()
+raises(TypeError, lambda: add((1,)))
+assert calls == ['radd']
+class Broken:
+    def __index__(self): calls.append('index'); raise KeyError
+def repeat(target): target *= Broken()
+for target in [1], List([1]), bytearray(b'a'):
+    raises(KeyError, lambda: repeat(target))
+assert calls == ['radd'] + ['index'] * 3
+empty = bytearray()
+empty *= 2 ** 62
+assert empty == b''
+raises(TypeError, lambda: 1.5 & 10 ** 400)
+raises(TypeError, lambda: [1].index(1, None))
+raises(TypeError, lambda: b'ab'.hex(bytearray(b':')))
+raises(TypeError, lambda: bytearray.__iter__(5))
+raises(TypeError, lambda: type('Mixed', (list, dict), {}))
+raises(TypeError, lambda: type('Order', (list, List), {}))
+assert b'0ab'.title() == b'0Ab' and 0j ** float('nan') == 0
+class Money(int):
+    def __add__(self, other): return Money(int(self) + int(other) + 100)
+    def __rsub__(self, other): return 'rsub'
+    def __lt__(self, other): return 'lt'
+    def __eq__(self, other): return False
+    __hash__ = int.__hash__
+    def __neg__(self): return 'neg'
+    def __abs__(self): return 'abs'
+one = Money(1)
+assert int(one + one) == 102 and int(one + 1) == 102 and 1 + one == 2 and one * 3 == 3
+assert (1 - one, one < 5, 5 > one, -one, abs(one)) == ('rsub', 'lt', 'lt', 'neg', 'abs')
+assert not one == 1 and one <= 1 and [one] == [one] and Money(1) not in [1]
+class Loud(int):
+    def __sub__(self, other): return super().__sub__(other)
+    def __eq__(self, other): return super().__eq__(other)
+    def __lt__(self, other): return int(self) > int(other)
+    def __pow__(self, other, modulus=None): return super().__pow__(other, modulus)
+    __hash__ = int.__hash__
+assert Loud(5) - 2 == 3 and Loud(5) == Loud(5) and {Loud(5): 1}[5] == 1
+assert Loud(5) ** 2 == 25 and pow(Loud(5), 2, 7) == 4 and Loud(5).real == 5
+assert sorted(map(Loud, [1, 3, 2]), reverse=True) == [1, 2, 3]
+class Same(int):
+    def __eq__(self, other): return True
+    __hash__ = int.__hash__
+assert {Same(3)} | {6} == {3, 6} and not {Same(3)} <= {6} and {Same(3): []}.items() != {6: []}.items()
+class Mixin:
+    def __radd__(self, other): return 'mixin'
+    def __rmul__(self, other): return 'mixin'
+class Before(Mixin, int): pass
+class After(int, Mixin): pass
+assert 1 + Before(2) == 'mixin' and 1 + After(2) == 3 and [1] * After(2) == [1, 1]
+class Grid(list):
+    def __mul__(self, other): return 'mul'
+grid = Grid()
+grid *= range(2)
+assert grid == 'mul'
+grid = Grid()
+grid += range(2)
+assert grid == [0, 1]
+class Shares:
+    def __divmod__(self, other): return NotImplemented
+    def __rdivmod__(self, other): return 'rdivmod'
+assert divmod(100, 7.5) == (13.0, 2.5) and divmod(7, Shares()) == 'rdivmod'
+try: divmod(7, 'a')
+except TypeError: pass
+else: raise AssertionError('divmod')
+assert True.__and__(True) is True and bool.__or__(True, False) is True
+class Greater:
+    def __init__(self, value): self.value = value
+    def __gt__(self, other): return self.value > other.value
+assert [g.value for g in sorted(map(Greater, [1, 3, 2]), reverse=True)] == [3, 2, 1]
+class Word(str):
+    def __eq__(self, other): return True
+assert Word('a') != Shares() and Word('a') == Shares()
+class First:
+    def __eq__(self, other): return type(self).__name__
+class Second(First): pass
+assert (First() == Second()) == 'Second'
+class Pair(tuple): pass
+assert {Pair((1, 2))} <= {1: 2}.items() and {1: [2]}.items() == {1: [2]}.items()
+try: {1: [2]}.items() == {(1, 2)}
+except TypeError: pass
+else: raise AssertionError('unhashable')
+class Hashed:
+    def __init__(self, hash): self.hash = hash
+    def __hash__(self): return self.hash
+    def __eq__(self, other): return True
+left, right = {1: Hashed(1)}.items(), {1: Hashed(2)}.items()
+assert len(left & right) == 1 and left ^ right == set() and not left.isdisjoint(right)
+assert {1: [2]}.items() ^ {1: [2]}.items() == set()
+class Forwards:
+    def __getattr__(self, name): return getattr(2, name)
+class Refuses: __divmod__ = None
+class Fails:
+    def __divmod__(self, other): raise TypeError('mine')
+for left, right in ((7, Forwards()), (Refuses(), Shares()), (Fails(), Shares())):
+    try: divmod(left, right)
+    except TypeError: pass
+    else: raise AssertionError('divmod')
+assert '\u07c0'.isdigit() and '\u07c0'.isdecimal() and int('\u07c0') == 0
+assert '\u2460'.isdigit() and not '\u2460'.isdecimal() and '\u4e00'.isnumeric()
+class Clears:
+    act = None
+    def __hash__(self): return 1
+    def __eq__(self, other):
+        act, Clears.act = Clears.act, None
+        if act: act()
+        return True
+left, right = {Clears(): 1}, {Clears(): 1}
+Clears.act = left.clear
+assert left.items() ^ right.items() == set()
+assert (7.5).__divmod__(2) == (3.0, 1.5) and (7.5).__divmod__('a') is NotImplemented
+import array
+class Buffer(bytearray):
+    def __ne__(self, other): return super().__ne__(other)
+assert not Buffer(b'a') != array.array('B', b'a')
+class Key(str):
+    def __eq__(self, other): return super().__eq__(other) if type(self) is Sub else 'key'
+class Sub(Key): pass
+assert (Sub('a') == Key('b')) is False and (Sub('a') == Key('a')) is True
+raises(ValueError, lambda: format(1j, '.99999999999f'))
+raises(TypeError, lambda: bytes.hex(sep=':'))
+raises(TypeError, lambda: 10 ** 400 % 1j)
+
+class Dict(dict):
+    def __iter__(self): return iter(['custom'])
+assert list(reversed(Dict({'a': 1, 'b': 2}))) == ['b', 'a']
+assert list(reversed({'a': 1, 'b': 2}.items())) == [('b', 2), ('a', 1)]
+"#,
+	);
+}
+
+/// A signal handler could make a socket call go on with a descriptor that is
+/// another file's by then, or did not run before the call ended.
 #[cfg(unix)]
 #[test]
 fn interrupted_calls_behave_as_in_cpython() {

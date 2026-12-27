@@ -8159,7 +8159,7 @@ unsafe extern "C" fn data_type_dunder_str_native(
 /// subclasses (enum members copy `int.__format__` into their class dicts)
 /// format through the builtin path; spec errors are ValueError (CPython's
 /// "Unknown format code" kind).
-unsafe extern "C" fn data_type_dunder_format_native(
+pub(crate) unsafe extern "C" fn data_type_dunder_format_native(
 	argv: *mut *mut PyObject,
 	argc: usize,
 ) -> *mut PyObject {
@@ -8189,7 +8189,7 @@ unsafe extern "C" fn data_type_dunder_format_native(
 	let receiver = unsafe { type_::payload_subclass_value(receiver) }.unwrap_or(receiver);
 	match str_::format_object_with_spec(receiver, spec) {
 		Ok(text) => unsafe { pon_const_str(text.as_ptr(), text.len()) },
-		Err(message) => unsafe { exc::pon_raise_value_error(message.as_ptr(), message.len()) },
+		Err(message) => format::raise_format_error(&message),
 	}
 }
 
