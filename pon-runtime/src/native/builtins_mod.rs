@@ -25,7 +25,7 @@ use crate::{
 	},
 	rooted::Rooted,
 	thread_state::{pon_err_clear, pon_err_occurred, pon_err_set},
-	types::{bool_, exc::PyBaseException, property},
+	types::{bool_, exc::PyBaseException, property, set_::Elements},
 };
 
 fn stable_hash(text: &str) -> i64 {
@@ -2104,19 +2104,18 @@ unsafe fn set_flavor_constructor(
 	if args.len() > 1 {
 		return fail(format!("{name}() expected at most 1 argument, got {}", args.len()));
 	}
-	let mut items = if args.is_empty() {
-		Rooted::new()
-	} else {
-		match collect_iterable(args[0]) {
-			Ok(items) => items,
-			Err(message) => return fail(message),
+	let frozen = name == "frozenset";
+	let mut elements = Elements::default();
+	if let Some(&source) = args.first() {
+		if let Some(set) = abi::map::set_from_hashed(source, frozen) {
+			return set;
 		}
-	};
-	if name == "frozenset" {
-		unsafe { abi::map::pon_build_frozenset(items.as_mut_ptr(), items.len()) }
-	} else {
-		unsafe { abi::map::pon_build_set(items.as_mut_ptr(), items.len()) }
+		// Each item is hashed as it is read.
+		if let Err(message) = visit_iterable(source, |item| unsafe { elements.insert_item(item) }) {
+			return abi::map::null_error(message);
+		}
 	}
+	abi::map::build_set(frozen, elements)
 }
 
 pub unsafe extern "C" fn builtin_slice(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
@@ -3282,11 +3281,33 @@ fn collect_iterable(object: *mut PyObject) -> Result<Rooted<*mut PyObject>, Stri
 	if let Some(entries) = super::collections::whole_entries(object) {
 		return Ok(entries);
 	}
+	let mut items = Rooted::new();
+	visit_items(object, |item| {
+		items.push(item);
+		Ok(())
+	})?;
+	Ok(items)
+}
+
+/// Passes each item of an iterable to `visit` as it is read.
+fn visit_iterable(
+	object: *mut PyObject,
+	mut visit: impl FnMut(*mut PyObject) -> Result<(), String>,
+) -> Result<(), String> {
+	if let Some(entries) = super::collections::whole_entries(object) {
+		return entries.iter().try_for_each(|&item| visit(item));
+	}
+	visit_items(object, visit)
+}
+
+fn visit_items(
+	object: *mut PyObject,
+	mut visit: impl FnMut(*mut PyObject) -> Result<(), String>,
+) -> Result<(), String> {
 	let iter = unsafe { pon_get_iter(object, ptr::null_mut()) };
 	if iter.is_null() {
 		return Err("object is not iterable".to_owned());
 	}
-	let mut items = Rooted::new();
 	let _stop_guard = abi::exc::suppress_stop_iteration_traceback();
 	loop {
 		let value = unsafe { pon_iter_next(iter, ptr::null_mut()) };
@@ -3303,9 +3324,9 @@ fn collect_iterable(object: *mut PyObject) -> Result<Rooted<*mut PyObject>, Stri
 			}
 			break;
 		}
-		items.push(value);
+		visit(value)?;
 	}
-	Ok(items)
+	Ok(())
 }
 
 unsafe fn call_function(function: *mut PyObject, args: &mut [*mut PyObject]) -> *mut PyObject {

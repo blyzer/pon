@@ -14,7 +14,10 @@ use crate::{
 	object::{PyObject, PyType, as_object_ptr},
 	rooted::Rooted,
 	thread_state::pon_err_set,
-	types::{dict, frozenset, method, set_},
+	types::{
+		dict, frozenset, method,
+		set_::{self, Elements},
+	},
 };
 
 /// Mapping/set status helpers return `0` on success and `-1` on error.
@@ -196,67 +199,59 @@ fn alloc_set_iter(runtime: &super::Runtime, source: *mut PyObject, len: usize) -
 	as_object_ptr(object)
 }
 
-fn alloc_frozenset(runtime: &super::Runtime, entries: Vec<*mut PyObject>) -> *mut PyObject {
+fn alloc_frozenset(runtime: &super::Runtime, elements: Elements) -> *mut PyObject {
 	register_map_types(runtime);
 	let object = runtime
 		.heap
 		.alloc(mem::size_of::<frozenset::PyFrozenSet>(), TYPE_ID_FROZENSET)
 		.cast::<frozenset::PyFrozenSet>();
 	unsafe {
-		frozenset::init_frozenset(object, frozenset::frozenset_type(runtime._type_type), entries)
+		frozenset::init_frozenset(object, frozenset::frozenset_type(runtime._type_type), elements)
 	};
 	as_object_ptr(object)
 }
 
 /// A frozenset with the elements of `set`, all from one moment.
 pub(crate) fn frozen_copy(set: *mut PyObject) -> *mut PyObject {
-	let entries = match unsafe { set_::entries_snapshot(set) } {
-		Ok(entries) => entries,
+	let elements = match unsafe { Elements::of_set(set) } {
+		Ok(elements) => elements,
 		Err(_) => return set,
 	};
-	super::with_runtime(|runtime| alloc_frozenset(runtime, entries.to_vec())).unwrap_or(set)
+	super::with_runtime(|runtime| alloc_frozenset(runtime, elements)).unwrap_or(set)
+}
+
+/// `set(source)` or, if `frozen`, `frozenset(source)` for a set, a frozenset or
+/// an exact dict. Returns `None` for anything else.
+pub(crate) fn set_from_hashed(source: *mut PyObject, frozen: bool) -> Option<*mut PyObject> {
+	Some(match hashed_elements(source)? {
+		Ok(elements) => build_set(frozen, elements),
+		Err(message) => null_error(message),
+	})
+}
+
+fn copy_set(source: *mut PyObject, frozen: bool) -> *mut PyObject {
+	match unsafe { Elements::of_set(source) } {
+		Ok(elements) => build_set(frozen, elements),
+		Err(message) => null_error(message),
+	}
 }
 
 fn none_object(runtime: &super::Runtime) -> *mut PyObject {
 	as_object_ptr(runtime.none)
 }
 
-fn build_set_from_entries(
-	runtime: &super::Runtime,
-	left: *mut PyObject,
-	entries: Vec<*mut PyObject>,
-) -> *mut PyObject {
-	if unsafe { frozenset::is_frozenset(left) } {
-		alloc_frozenset(runtime, entries)
-	} else {
-		let result = alloc_set(runtime, entries.len());
+/// A new frozenset if `frozen`, otherwise a new set.
+pub(crate) fn build_set(frozen: bool, elements: Elements) -> *mut PyObject {
+	super::with_runtime(|runtime| {
+		if frozen {
+			return alloc_frozenset(runtime, elements);
+		}
+		let set = alloc_set(runtime, 0);
 		// SAFETY: The freshly allocated object is an exact set.
-		unsafe { set_::set_mut(result).expect("fresh set").entries = entries };
-		result
-	}
-}
-
-fn build_plain_set_from_entries(
-	runtime: &super::Runtime,
-	entries: Vec<*mut PyObject>,
-) -> *mut PyObject {
-	let result = alloc_set(runtime, entries.len());
-	// SAFETY: The freshly allocated object is an exact set.
-	unsafe { set_::set_mut(result).expect("fresh set").entries = entries };
-	result
-}
-
-fn build_set_binary_result(
-	runtime: &super::Runtime,
-	left: *mut PyObject,
-	right: *mut PyObject,
-	entries: Vec<*mut PyObject>,
-) -> *mut PyObject {
-	if unsafe { dict::is_setlike_dict_view(right) } {
-		build_plain_set_from_entries(runtime, entries)
-	} else {
-		build_set_from_entries(runtime, left, entries)
-	}
+		unsafe { set_::replace_elements(set, elements).expect("fresh set") };
+		set
+	})
+	.unwrap_or_else(|| null_error("runtime is not initialized"))
 }
 
 unsafe fn object_array<'a>(
@@ -335,21 +330,9 @@ pub unsafe extern "C" fn pon_build_set(items: *mut *mut PyObject, count: usize) 
 			Err(message) => return null_error(message),
 		};
 		let _values_guard = super::scoped_roots(&values as *const _);
-		let mut elements: Vec<(*mut PyObject, isize)> = Vec::with_capacity(count);
-		for value in values {
-			if let Err(message) = unsafe { set_::collect_prehashed_element(&mut elements, *value) } {
-				return null_error(message);
-			}
-		}
-		let result: Option<Result<*mut PyObject, String>> = super::with_runtime(|runtime| {
-			let set_obj = alloc_set(runtime, elements.len());
-			unsafe { set_::set_fill_prehashed(set_obj, &elements)? };
-			Ok(set_obj)
-		});
-		match result {
-			Some(Ok(object)) => object,
-			Some(Err(message)) => null_error(message),
-			None => null_error("runtime is not initialized"),
+		match unsafe { Elements::distinct(values) } {
+			Ok(elements) => build_set(false, elements),
+			Err(message) => null_error(message),
 		}
 	})
 }
@@ -369,13 +352,9 @@ pub unsafe extern "C" fn pon_build_frozenset(
 			Err(message) => return null_error(message),
 		};
 		let _values_guard = super::scoped_roots(&values as *const _);
-		let entries = match unsafe { frozenset::unique_entries(values) } {
-			Ok(entries) => entries,
-			Err(message) => return null_error(message),
-		};
-		match super::with_runtime(|runtime| alloc_frozenset(runtime, entries)) {
-			Some(object) => object,
-			None => null_error("runtime is not initialized"),
+		match unsafe { Elements::distinct(values) } {
+			Ok(elements) => build_set(true, elements),
+			Err(message) => null_error(message),
 		}
 	})
 }
@@ -1410,50 +1389,184 @@ enum DictViewSetOp {
 	SymmetricDifference,
 }
 
-fn set_op_entries(
-	left: &[*mut PyObject],
-	right: &[*mut PyObject],
+/// What a set operation looks elements up in.
+enum Operand {
+	/// A set or frozenset, which is searched in place.
+	Set(*mut PyObject),
+	Elements(Elements),
+}
+
+impl Operand {
+	fn len(&self) -> Result<usize, String> {
+		match self {
+			Self::Set(set) => unsafe { set_::set_len(*set) },
+			Self::Elements(elements) => Ok(elements.len()),
+		}
+	}
+
+	fn contains(&mut self, item: *mut PyObject, hash: isize) -> Result<bool, String> {
+		match self {
+			Self::Set(set) => unsafe { set_::set_contains_hashed(*set, item, hash) },
+			Self::Elements(elements) => unsafe { elements.contains(item, hash) },
+		}
+	}
+
+	fn into_elements(self) -> Result<Elements, String> {
+		match self {
+			Self::Set(set) => unsafe { Elements::of_set(set) },
+			Self::Elements(elements) => Ok(elements),
+		}
+	}
+}
+
+/// The set or frozenset that a method argument is, if any.
+fn set_argument(object: *mut PyObject) -> Option<*mut PyObject> {
+	let set = crate::tag::untag_arg(object);
+	unsafe { set_::is_any_set(set) }.then_some(set)
+}
+
+fn is_exact_dict(object: *mut PyObject) -> bool {
+	unsafe { dict::is_dict(object) && !set_::is_class_instance(object) }
+}
+
+/// The elements of a set, frozenset or exact dict, whose hashes are known.
+fn hashed_elements(object: *mut PyObject) -> Option<Result<Elements, String>> {
+	if let Some(set) = set_argument(object) {
+		return Some(unsafe { Elements::of_set(set) });
+	}
+	is_exact_dict(object).then(|| unsafe { Elements::of_dict(object) })
+}
+
+/// Hashes the elements of a set-method argument that is no set, and passes them
+/// to `add`. With `whole`, the entries of a dict view all come from one moment.
+fn hash_argument(
+	object: *mut PyObject,
+	whole: bool,
+	add: &mut dyn FnMut(*mut PyObject, isize) -> Result<(), String>,
+) -> Result<(), String> {
+	let mut visit = |item| {
+		add(item, unsafe { set_::hash_set_element(item)? })?;
+		Ok(false)
+	};
+	if whole && unsafe { dict::is_setlike_dict_view(object) } {
+		for &item in &dict_view_set_entries(object)? {
+			visit(item)?;
+		}
+		return Ok(());
+	}
+	visit_set_argument(object, &mut visit)
+}
+
+/// The distinct elements of a method argument.
+fn distinct_argument(object: *mut PyObject, whole: bool) -> Result<Elements, String> {
+	if let Some(elements) = hashed_elements(object) {
+		return elements;
+	}
+	let mut elements = Elements::default();
+	hash_argument(object, whole, &mut |item, hash| unsafe { elements.insert(item, hash) })?;
+	Ok(elements)
+}
+
+/// The result of any operation but an intersection. `view` tells whether an
+/// operand of an operator is a dict view.
+///
+/// Which operand is looked up in which decides whose `__eq__` runs. It is the
+/// same one as in CPython, where a dict view is first copied to a set that is
+/// then updated.
+fn combine(
+	mut left: Elements,
+	right: *mut PyObject,
 	op: DictViewSetOp,
-) -> Result<Rooted<*mut PyObject>, String> {
+	view: bool,
+) -> Result<Elements, String> {
 	match op {
-		DictViewSetOp::Difference => {
-			let mut entries = Rooted::new();
-			for item in left {
-				if unsafe { set_::find_element_index(right, *item)? }.is_none() {
-					entries.push(*item);
-				}
-			}
-			Ok(entries)
-		},
-		DictViewSetOp::Intersection => {
-			let mut entries = Rooted::new();
-			for item in left {
-				if unsafe { set_::find_element_index(right, *item)? }.is_some() {
-					entries.push(*item);
-				}
-			}
-			Ok(entries)
-		},
 		DictViewSetOp::Union => {
-			let mut entries = Rooted::from(left.to_vec());
-			unsafe { set_::insert_unique_entries(&mut entries, right)? };
-			Ok(entries)
+			if let Some(right) = hashed_elements(right) {
+				for (item, hash) in right?.iter() {
+					unsafe { left.insert(item, hash)? };
+				}
+			} else {
+				hash_argument(right, view, &mut |item, hash| unsafe { left.insert(item, hash) })?;
+			}
+			Ok(left)
+		},
+		DictViewSetOp::Difference => {
+			if let Some(set) = set_argument(right) {
+				return subtract_set(left, set, view);
+			}
+			if !view && is_exact_dict(right) {
+				let mut keys = unsafe { Elements::of_dict(right)? };
+				if left.len() / 4 <= keys.len() {
+					return left.filter(|item, hash| Ok(!unsafe { keys.contains(item, hash)? }));
+				}
+			}
+			let mut items = Elements::default();
+			hash_argument(right, view, &mut |item, hash| {
+				items.push(item, hash);
+				Ok(())
+			})?;
+			Ok(unsafe { left.split(&items)? }.0)
 		},
 		DictViewSetOp::SymmetricDifference => {
-			let mut entries = Rooted::new();
-			for item in left {
-				if unsafe { set_::find_element_index(right, *item)? }.is_none() {
-					entries.push(*item);
-				}
-			}
-			for item in right {
-				if unsafe { set_::find_element_index(left, *item)? }.is_none() {
-					entries.push(*item);
-				}
-			}
-			Ok(entries)
+			let mut right = distinct_argument(right, view)?;
+			let (rest, missing) = if view {
+				unsafe { left.split(&right)? }
+			} else {
+				let (missing, rest) = unsafe { right.split(&left)? };
+				(rest, missing)
+			};
+			Ok(rest.append(&missing))
 		},
+		DictViewSetOp::Intersection => Err("an intersection has its own function".to_owned()),
 	}
+}
+
+/// `left` without the elements of a set. In an update of `left`, as opposed to
+/// a new set, a much larger set is needed to be searched itself.
+fn subtract_set(mut left: Elements, set: *mut PyObject, update: bool) -> Result<Elements, String> {
+	let _guard = crate::sync::begin_critical_section(set);
+	let len = unsafe { set_::set_len(set)? };
+	let search_set = if update {
+		len / 8 > left.len()
+	} else {
+		left.len() / 4 <= len
+	};
+	if search_set {
+		left.filter(|item, hash| Ok(!unsafe { set_::set_contains_hashed(set, item, hash)? }))
+	} else {
+		Ok(unsafe { left.split(&Elements::of_set(set)?)? }.0)
+	}
+}
+
+/// The elements that are in both `left` and the method argument `other`. As in
+/// CPython, they come from the shorter one of two sets, and from `other` if it
+/// is as short or no set. An iterable is only read until all are found.
+fn intersect(mut left: Operand, other: *mut PyObject) -> Result<Elements, String> {
+	if let Some(set) = set_argument(other) {
+		let _guard = match left {
+			Operand::Set(left) => crate::sync::begin_critical_section2(left, set),
+			Operand::Elements(_) => crate::sync::begin_critical_section(set),
+		};
+		let right = Operand::Set(set);
+		let (items, mut container) = if right.len()? > left.len()? {
+			(left, right)
+		} else {
+			(right, left)
+		};
+		return items
+			.into_elements()?
+			.filter(|item, hash| container.contains(item, hash));
+	}
+	let mut found = Elements::default();
+	visit_set_argument(other, &mut |item| {
+		let hash = unsafe { dict::hash_object(item)? };
+		if !left.contains(item, hash)? {
+			return Ok(false);
+		}
+		unsafe { found.insert(item, hash)? };
+		Ok(found.len() == left.len()?)
+	})?;
+	Ok(found)
 }
 
 fn dict_view_set_op(
@@ -1474,53 +1587,17 @@ fn dict_view_set_op(
 			},
 			_ => None,
 		};
-		if let Some(entries) = direct {
-			let entries = match entries {
-				Ok(entries) => entries,
-				Err(message) => return null_error(message),
+		let elements = direct.unwrap_or_else(|| {
+			let (left, right) = if reflected {
+				(other, view)
+			} else {
+				(view, other)
 			};
-			return super::with_runtime(|runtime| {
-				build_plain_set_from_entries(runtime, entries.into_vec())
-			})
-			.unwrap_or_else(|| null_error("runtime is not initialized"));
-		}
-		let (left_values, right_values) = if reflected {
-			let left = match set_argument_entries(other) {
-				Ok(entries) => entries,
-				Err(message) => return null_error(message),
-			};
-			let right = match dict_view_set_entries(view) {
-				Ok(entries) => entries,
-				Err(message) => return null_error(message),
-			};
-			(left, right)
-		} else {
-			let left = match dict_view_set_entries(view) {
-				Ok(entries) => entries,
-				Err(message) => return null_error(message),
-			};
-			let right = match set_argument_entries(other) {
-				Ok(entries) => entries,
-				Err(message) => return null_error(message),
-			};
-			(left, right)
-		};
-		let left_entries = match unsafe { frozenset::unique_entries(&left_values) } {
-			Ok(entries) => entries,
-			Err(message) => return null_error(message),
-		};
-		let right_entries = match unsafe { frozenset::unique_entries(&right_values) } {
-			Ok(entries) => entries,
-			Err(message) => return null_error(message),
-		};
-		let entries = match set_op_entries(&left_entries, &right_entries, op) {
-			Ok(entries) => entries,
-			Err(message) => return null_error(message),
-		};
-		match super::with_runtime(|runtime| build_plain_set_from_entries(runtime, entries.into_vec()))
-		{
-			Some(object) => object,
-			None => null_error("runtime is not initialized"),
+			combine(distinct_argument(left, true)?, right, op, true)
+		});
+		match elements {
+			Ok(elements) => build_set(false, elements),
+			Err(message) => null_error(message),
 		}
 	})
 }
@@ -1685,9 +1762,10 @@ fn dict_view_is_disjoint(view: *mut PyObject, other: *mut PyObject) -> Result<bo
 		let entries = dict_view_set_entries(view)?;
 		let other_entries = set_argument_entries(other)?;
 		if other_entries.len() > entries.len() {
+			let mut other_entries = unsafe { Elements::distinct(&other_entries)? };
 			for &item in entries.iter() {
-				unsafe { set_::hash_set_element(item)? };
-				if unsafe { set_::find_element_index(&other_entries, item)? }.is_some() {
+				let hash = unsafe { set_::hash_set_element(item)? };
+				if unsafe { other_entries.contains(item, hash)? } {
 					return Ok(false);
 				}
 			}
@@ -1695,7 +1773,7 @@ fn dict_view_is_disjoint(view: *mut PyObject, other: *mut PyObject) -> Result<bo
 		}
 	}
 	let mut disjoint = true;
-	visit_set_argument(other, &mut |item, _| {
+	visit_set_argument(other, &mut |item| {
 		disjoint = !dict_view_contains(view, item)?;
 		Ok(!disjoint)
 	})?;
@@ -1717,14 +1795,21 @@ fn is_exact_set_or_view(object: *mut PyObject) -> bool {
 
 /// The entries of `view & other` in either order. The values of a dict may have
 /// no hash, so only the pairs that both have are hashed.
-fn dict_view_intersection(
-	view: *mut PyObject,
-	other: *mut PyObject,
-) -> Result<Rooted<*mut PyObject>, String> {
+fn dict_view_intersection(view: *mut PyObject, other: *mut PyObject) -> Result<Elements, String> {
+	let is_view = unsafe { dict::is_setlike_dict_view(other) };
+	if !is_view && !is_ordered_keys(other) && set_argument(other).is_none() {
+		let mut found = Elements::default();
+		visit_set_argument(other, &mut |item| {
+			if dict_view_contains(view, item)? {
+				unsafe { found.insert_item(item)? };
+			}
+			Ok(false)
+		})?;
+		return Ok(found);
+	}
 	let view_entries = dict_view_set_entries(view)?;
 	let other_entries = set_argument_entries(other)?;
 	let is_set = unsafe { dict::type_name(other) } == Some("set");
-	let is_view = unsafe { dict::is_setlike_dict_view(other) };
 	if is_ordered_keys(other) && other_entries.len() > view_entries.len() {
 		// CPython searches for each entry of `view`, which must have a hash.
 		for &item in view_entries.iter() {
@@ -1745,14 +1830,11 @@ fn dict_view_intersection(
 			found.push(item);
 		}
 	}
-	Ok(Rooted::from(unsafe { frozenset::unique_entries(&found)? }))
+	unsafe { Elements::distinct(&found) }
 }
 
 /// The entries of `left ^ right` for two views of items.
-fn dict_items_difference(
-	left: *mut PyObject,
-	right: *mut PyObject,
-) -> Result<Rooted<*mut PyObject>, String> {
+fn dict_items_difference(left: *mut PyObject, right: *mut PyObject) -> Result<Elements, String> {
 	// A comparison may change the dicts, so both are copied first.
 	let mut copies = Rooted::new();
 	for view in [left, right] {
@@ -1780,7 +1862,7 @@ fn dict_items_difference(
 			}
 		}
 	}
-	Ok(Rooted::from(unsafe { frozenset::unique_entries(&found)? }))
+	unsafe { Elements::distinct(&found) }
 }
 
 unsafe extern "C" fn dict_view_isdisjoint_method_trampoline(
@@ -2104,31 +2186,28 @@ pub(crate) unsafe fn set_inplace_operator(
 	set
 }
 
+fn set_binary_op(left: *mut PyObject, right: *mut PyObject, op: DictViewSetOp) -> *mut PyObject {
+	super::catch_object_helper(|| {
+		let _guard = crate::sync::begin_critical_section2(left, right);
+		let view = unsafe { dict::is_setlike_dict_view(right) };
+		let elements = if matches!(op, DictViewSetOp::Intersection) {
+			intersect(Operand::Set(left), right)
+		} else {
+			unsafe { Elements::of_set(left) }.and_then(|elements| combine(elements, right, op, view))
+		};
+		let frozen = unsafe { frozenset::is_frozenset(left) } && !view;
+		match elements {
+			Ok(elements) => build_set(frozen, elements),
+			Err(message) => null_error(message),
+		}
+	})
+}
+
 /// Returns `left | right` for set/frozenset operands.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pon_set_union(left: *mut PyObject, right: *mut PyObject) -> *mut PyObject {
 	crate::untag_prelude!(left, right);
-	super::catch_object_helper(|| {
-		let _guard = crate::sync::begin_critical_section2(left, right);
-		let left_entries = match unsafe { set_::entries_snapshot(left) } {
-			Ok(entries) => entries,
-			Err(message) => return null_error(message),
-		};
-		let right_entries = match set_binary_rhs_entries(right) {
-			Ok(entries) => entries,
-			Err(message) => return null_error(message),
-		};
-		let mut entries = left_entries;
-		if let Err(message) = unsafe { set_::insert_unique_entries(&mut entries, &right_entries) } {
-			return null_error(message);
-		}
-		match super::with_runtime(|runtime| {
-			build_set_binary_result(runtime, left, right, entries.into_vec())
-		}) {
-			Some(object) => object,
-			None => null_error("runtime is not initialized"),
-		}
-	})
+	set_binary_op(left, right, DictViewSetOp::Union)
 }
 
 /// Returns `left & right` for set/frozenset operands.
@@ -2141,31 +2220,7 @@ pub unsafe extern "C" fn pon_set_intersection(
 	if unsafe { dict::is_setlike_dict_view(right) } {
 		return dict_view_set_op(right, left, DictViewSetOp::Intersection, true);
 	}
-	super::catch_object_helper(|| {
-		let _guard = crate::sync::begin_critical_section2(left, right);
-		let left_entries = match unsafe { set_::entries_snapshot(left) } {
-			Ok(entries) => entries,
-			Err(message) => return null_error(message),
-		};
-		let right_entries = match set_binary_rhs_entries(right) {
-			Ok(entries) => entries,
-			Err(message) => return null_error(message),
-		};
-		let mut entries = Rooted::new();
-		for item in left_entries {
-			match unsafe { set_::find_element_index(&right_entries, item) } {
-				Ok(Some(_)) => entries.push(item),
-				Ok(None) => {},
-				Err(message) => return null_error(message),
-			}
-		}
-		match super::with_runtime(|runtime| {
-			build_set_binary_result(runtime, left, right, entries.into_vec())
-		}) {
-			Some(object) => object,
-			None => null_error("runtime is not initialized"),
-		}
-	})
+	set_binary_op(left, right, DictViewSetOp::Intersection)
 }
 
 /// Returns `left - right` for set/frozenset operands.
@@ -2175,50 +2230,7 @@ pub unsafe extern "C" fn pon_set_difference(
 	right: *mut PyObject,
 ) -> *mut PyObject {
 	crate::untag_prelude!(left, right);
-	super::catch_object_helper(|| {
-		let _guard = crate::sync::begin_critical_section2(left, right);
-		let left_entries = match unsafe { set_::entries_snapshot(left) } {
-			Ok(entries) => entries,
-			Err(message) => return null_error(message),
-		};
-		let right_entries = match set_binary_rhs_entries(right) {
-			Ok(entries) => entries,
-			Err(message) => return null_error(message),
-		};
-		let mut entries = Rooted::new();
-		for item in left_entries {
-			match unsafe { set_::find_element_index(&right_entries, item) } {
-				Ok(Some(_)) => {},
-				Ok(None) => entries.push(item),
-				Err(message) => return null_error(message),
-			}
-		}
-		match super::with_runtime(|runtime| {
-			build_set_binary_result(runtime, left, right, entries.into_vec())
-		}) {
-			Some(object) => object,
-			None => null_error("runtime is not initialized"),
-		}
-	})
-}
-
-unsafe fn symmetric_difference_entries(
-	left_entries: &[*mut PyObject],
-	right_values: &[*mut PyObject],
-) -> Result<Rooted<*mut PyObject>, String> {
-	let right_entries = unsafe { frozenset::unique_entries(right_values)? };
-	let mut entries = Rooted::new();
-	for item in left_entries {
-		if unsafe { set_::find_element_index(&right_entries, *item)? }.is_none() {
-			entries.push(*item);
-		}
-	}
-	for item in &right_entries {
-		if unsafe { set_::find_element_index(left_entries, *item)? }.is_none() {
-			entries.push(*item);
-		}
-	}
-	Ok(entries)
+	set_binary_op(left, right, DictViewSetOp::Difference)
 }
 
 /// Returns `left ^ right` for set/frozenset operands.
@@ -2228,37 +2240,16 @@ pub unsafe extern "C" fn pon_set_symmetric_difference(
 	right: *mut PyObject,
 ) -> *mut PyObject {
 	crate::untag_prelude!(left, right);
-	super::catch_object_helper(|| {
-		let _guard = crate::sync::begin_critical_section2(left, right);
-		let left_entries = match unsafe { set_::entries_snapshot(left) } {
-			Ok(entries) => entries,
-			Err(message) => return null_error(message),
-		};
-		let right_entries = match set_binary_rhs_entries(right) {
-			Ok(entries) => entries,
-			Err(message) => return null_error(message),
-		};
-		let entries = match unsafe { symmetric_difference_entries(&left_entries, &right_entries) } {
-			Ok(entries) => entries,
-			Err(message) => return null_error(message),
-		};
-		match super::with_runtime(|runtime| {
-			build_set_binary_result(runtime, left, right, entries.into_vec())
-		}) {
-			Some(object) => object,
-			None => null_error("runtime is not initialized"),
-		}
-	})
+	set_binary_op(left, right, DictViewSetOp::SymmetricDifference)
 }
 
 /// Passes the elements of a set-method argument to `visit` until it returns
 /// `true`: set flavors from a snapshot, any other iterable as it advances
 /// (CPython coerces arbitrary iterables, `str` included, and reads no further
-/// than the answer needs). The second argument tells whether the element comes
-/// from an iterable and may be unhashable.
+/// than the answer needs).
 fn visit_set_argument(
 	object: *mut PyObject,
-	visit: &mut dyn FnMut(*mut PyObject, bool) -> Result<bool, String>,
+	visit: &mut dyn FnMut(*mut PyObject) -> Result<bool, String>,
 ) -> Result<(), String> {
 	let snapshot = unsafe { set_::entries_snapshot(object) };
 	let object = if snapshot.is_ok() {
@@ -2266,7 +2257,6 @@ fn visit_set_argument(
 	} else {
 		crate::native::collections::stable_iterable(object)
 	};
-	let from_iterable = snapshot.is_err();
 	let entries = match snapshot {
 		Ok(entries) => entries,
 		Err(_) => {
@@ -2281,7 +2271,7 @@ fn visit_set_argument(
 							Err("iteration raised an exception".to_owned())
 						};
 					}
-					if visit(item, true)? {
+					if visit(item)? {
 						return Ok(());
 					}
 				}
@@ -2295,7 +2285,7 @@ fn visit_set_argument(
 		},
 	};
 	for &item in &entries {
-		if visit(item, from_iterable)? {
+		if visit(item)? {
 			break;
 		}
 	}
@@ -2306,115 +2296,24 @@ fn visit_set_argument(
 /// registered as a root, because advancing an iterator can re-enter pon.
 fn set_argument_entries(object: *mut PyObject) -> Result<Rooted<*mut PyObject>, String> {
 	let mut entries = Rooted::new();
-	visit_set_argument(object, &mut |item, _| {
+	visit_set_argument(object, &mut |item| {
 		entries.push(item);
 		Ok(false)
 	})?;
 	Ok(entries)
 }
 
-/// Position in `entries` of an element read from a set-method argument.
-fn argument_position(
-	entries: &[*mut PyObject],
-	item: *mut PyObject,
-	from_iterable: bool,
-) -> Result<Option<usize>, String> {
-	if from_iterable {
-		unsafe { set_::hash_set_element(item)? };
-	}
-	unsafe { set_::find_element_index(entries, item) }
-}
-
-/// Whether Python code decides the hash of `object`, or of something in it.
-unsafe fn hash_may_change(object: *mut PyObject) -> bool {
-	if !crate::tag::is_heap(object) {
-		return false;
-	}
-	if unsafe { set_::is_class_instance(object) }
-		&& unsafe { crate::descr::class_defines((*object).ob_type.cast_mut(), &["__hash__"]) }
-	{
-		return true;
-	}
-	if let Some(items) = unsafe { super::seq::tuple_storage_slice(object) } {
-		return items.iter().any(|&item| unsafe { hash_may_change(item) });
-	}
-	!matches!(
-		unsafe { dict::type_name(object) },
-		Some("str" | "bytes" | "int" | "float" | "complex" | "bool" | "NoneType")
-	) && !unsafe { set_::is_class_instance(object) }
-}
-
-/// Marks which of the distinct `entries` occur in a set-method argument.
-fn members_in_argument(
-	entries: &[*mut PyObject],
-	object: *mut PyObject,
-) -> Result<Vec<bool>, String> {
-	// The argument may run code that drops the receiver's elements.
-	let _guard = super::scoped_roots(&entries as *const _);
-	let set = crate::tag::untag_arg(object);
-	if unsafe { set_::is_any_set(set) } {
-		// Look each entry up instead of comparing every pair. One that is in both
-		// sets is found even if its hash has changed since.
-		let mut shared: Option<std::collections::HashSet<_>> = None;
-		return entries
-			.iter()
-			.map(|&entry| {
-				let found = {
-					let _guard = crate::sync::begin_critical_section(set);
-					unsafe { set_::set_contains(set, entry) }?
-				};
-				if found || !unsafe { hash_may_change(entry) } {
-					return Ok(found);
-				}
-				if shared.is_none() {
-					let members = unsafe { set_::entries_snapshot(set) }?;
-					shared = Some(members.iter().copied().collect());
-				}
-				Ok(shared
-					.as_ref()
-					.is_some_and(|members| members.contains(&entry)))
-			})
-			.collect();
-	}
-	let mut found = vec![false; entries.len()];
-	let mut missing = entries.len();
-	visit_set_argument(object, &mut |item, from_iterable| {
-		let Some(index) = argument_position(entries, item, from_iterable)? else {
-			return Ok(false);
-		};
-		if !std::mem::replace(&mut found[index], true) {
-			missing -= 1;
-		}
-		Ok(missing == 0)
-	})?;
-	Ok(found)
-}
-
-/// Whether some element of a set-method argument is (`present`) or is not
-/// among `entries`.
-fn argument_has_member(
-	entries: &[*mut PyObject],
-	object: *mut PyObject,
-	present: bool,
-) -> Result<bool, String> {
-	let _guard = super::scoped_roots(&entries as *const _);
-	let mut decided = false;
-	visit_set_argument(object, &mut |item, from_iterable| {
-		decided = argument_position(entries, item, from_iterable)?.is_some() == present;
-		Ok(decided)
-	})?;
-	Ok(decided)
-}
-
 fn set_is_subset(left: *mut PyObject, right: *mut PyObject) -> *mut PyObject {
 	// `right` may be any iterable (CPython `set.issubset` coerces its
 	// argument): every receiver element must appear in the argument.
+	let other = crate::tag::untag_arg(right);
 	let result = unsafe {
-		set_::entries_snapshot(left).and_then(|left_entries| {
-			Ok(members_in_argument(&left_entries, right)?
-				.into_iter()
-				.all(|found| found))
-		})
+		if set_::is_any_set(other) {
+			set_::set_is_subset(left, other)
+		} else {
+			intersect(Operand::Set(left), right)
+				.and_then(|both| Ok(both.len() == set_::set_len(left)?))
+		}
 	};
 	match result {
 		Ok(value) => unsafe { super::number::pon_const_bool(c_int::from(value)) },
@@ -2422,13 +2321,31 @@ fn set_is_subset(left: *mut PyObject, right: *mut PyObject) -> *mut PyObject {
 	}
 }
 
+/// Whether some element of the method argument `other` is (`present`) or is not
+/// in `set`.
+fn argument_has_member(
+	set: *mut PyObject,
+	other: *mut PyObject,
+	present: bool,
+) -> Result<bool, String> {
+	let mut decided = false;
+	visit_set_argument(other, &mut |item| {
+		let hash = unsafe { set_::hash_set_element(item)? };
+		decided = unsafe { set_::set_contains_hashed(set, item, hash)? } == present;
+		Ok(decided)
+	})?;
+	Ok(decided)
+}
+
 /// Dual of `set_is_subset`: every argument element must appear in the
 /// receiver.  `ipaddress._parse_hextet` guards hex digits with
 /// `_HEX_DIGITS.issuperset(hextet_str)` during `_IPv6Constants` module exec.
 fn set_is_superset(left: *mut PyObject, right: *mut PyObject) -> *mut PyObject {
-	let result = unsafe {
-		set_::entries_snapshot(left)
-			.and_then(|left_entries| Ok(!argument_has_member(&left_entries, right, false)?))
+	let other = crate::tag::untag_arg(right);
+	let result = if unsafe { set_::is_any_set(other) } {
+		unsafe { set_::set_is_subset(other, left) }
+	} else {
+		argument_has_member(left, right, false).map(|found| !found)
 	};
 	match result {
 		Ok(value) => unsafe { super::number::pon_const_bool(c_int::from(value)) },
@@ -2437,14 +2354,31 @@ fn set_is_superset(left: *mut PyObject, right: *mut PyObject) -> *mut PyObject {
 }
 
 fn set_is_disjoint(left: *mut PyObject, right: *mut PyObject) -> *mut PyObject {
-	let result = unsafe {
-		set_::entries_snapshot(left)
-			.and_then(|left_entries| Ok(!argument_has_member(&left_entries, right, true)?))
+	let other = crate::tag::untag_arg(right);
+	let result = if unsafe { set_::is_any_set(other) } {
+		sets_are_disjoint(left, other)
+	} else {
+		argument_has_member(left, right, true).map(|found| !found)
 	};
 	match result {
 		Ok(value) => unsafe { super::number::pon_const_bool(c_int::from(value)) },
 		Err(message) => null_error(message),
 	}
+}
+
+fn sets_are_disjoint(left: *mut PyObject, right: *mut PyObject) -> Result<bool, String> {
+	let _guard = crate::sync::begin_critical_section2(left, right);
+	let (shorter, longer) = if unsafe { set_::set_len(right)? > set_::set_len(left)? } {
+		(left, right)
+	} else {
+		(right, left)
+	};
+	for (item, hash) in unsafe { Elements::of_set(shorter)? }.iter() {
+		if unsafe { set_::set_contains_hashed(longer, item, hash)? } {
+			return Ok(false);
+		}
+	}
+	Ok(true)
 }
 
 unsafe extern "C" fn set_contains_method_trampoline(
@@ -2505,29 +2439,6 @@ unsafe extern "C" fn set_discard_method_trampoline(
 
 /// Folds one set operation over every `others` operand, starting from the
 /// receiver's elements (CPython's variadic `union(*others)` family).
-fn fold_set_op_entries(
-	receiver: *mut PyObject,
-	others: &[*mut PyObject],
-	op: DictViewSetOp,
-) -> Result<Rooted<*mut PyObject>, String> {
-	let mut entries = unsafe { set_::entries_snapshot(receiver) }?;
-	for other in others {
-		if matches!(op, DictViewSetOp::Intersection) {
-			let mut found = members_in_argument(&entries, *other)?.into_iter();
-			entries.retain(|_| found.next() == Some(true));
-			continue;
-		}
-		let right_values = set_argument_entries(*other)?;
-		let right_entries = if unsafe { set_::is_any_set(crate::tag::untag_arg(*other)) } {
-			right_values
-		} else {
-			unsafe { frozenset::unique_entries(&right_values) }?.into()
-		};
-		entries = set_op_entries(&entries, &right_entries, op)?;
-	}
-	Ok(entries)
-}
-
 /// A new set holding the fold of `op` over the receiver and every operand;
 /// zero operands yield a shallow copy (CPython `s.union()`).
 fn set_method_folded_result(
@@ -2535,15 +2446,24 @@ fn set_method_folded_result(
 	others: &[*mut PyObject],
 	op: DictViewSetOp,
 ) -> *mut PyObject {
-	let entries = match fold_set_op_entries(receiver, others, op) {
-		Ok(entries) => entries,
-		Err(message) => return null_error(message),
+	let elements = if matches!(op, DictViewSetOp::Intersection) {
+		others
+			.iter()
+			.try_fold(Operand::Set(receiver), |left, &other| {
+				Ok(Operand::Elements(intersect(left, other)?))
+			})
+			.and_then(Operand::into_elements)
+	} else {
+		others
+			.iter()
+			.try_fold(unsafe { Elements::of_set(receiver) }, |left, &other| {
+				Ok(combine(left?, other, op, false))
+			})
+			.and_then(|elements| elements)
 	};
-	match super::with_runtime(|runtime| {
-		build_set_from_entries(runtime, receiver, entries.into_vec())
-	}) {
-		Some(object) => object,
-		None => null_error("runtime is not initialized"),
+	match elements {
+		Ok(elements) => build_set(unsafe { frozenset::is_frozenset(receiver) }, elements),
+		Err(message) => null_error(message),
 	}
 }
 
@@ -2589,37 +2509,112 @@ unsafe extern "C" fn set_difference_method_trampoline(
 	set_method_folded_result(args[0], &args[1..], DictViewSetOp::Difference)
 }
 
+/// Gives `set` the elements `new`, unless it has changed since `version`.
+fn replace_unchanged(
+	set: *mut PyObject,
+	version: u64,
+	new: Elements,
+) -> Result<Option<Elements>, String> {
+	let _guard = crate::sync::begin_critical_section(set);
+	if unsafe { set_::set_ref(set)? }.version != version {
+		return Ok(Some(new));
+	}
+	unsafe { set_::replace_elements(set, new)? };
+	Ok(None)
+}
+
+fn remove_elements(set: *mut PyObject, elements: &Elements) -> Result<(), String> {
+	for (item, hash) in elements.iter() {
+		let _guard = crate::sync::begin_critical_section(set);
+		unsafe { set_::set_remove_hashed(set, item, hash)? };
+	}
+	Ok(())
+}
+
+/// Removing one element moves all the elements after it, so more than this many
+/// are removed by storing the other ones anew.
+const REMOVE_SINGLY: usize = 8;
+
 /// Keeps the elements of `set` that are in all of `others`, and those that are
 /// added meanwhile.
 unsafe fn set_intersection_update(
 	set: *mut PyObject,
 	others: &[*mut PyObject],
 ) -> Result<(), String> {
-	let (mut entries, version) = {
-		let _guard = crate::sync::begin_critical_section(set);
-		let storage = unsafe { set_::set_ref(set) }?;
-		(Rooted::from(storage.entries.clone()), storage.version)
-	};
-	let mut dropped = Rooted::new();
-	for other in others {
-		let mut found = members_in_argument(&entries, *other)?.into_iter();
-		entries.retain(|&entry| {
-			let keep = found.next() == Some(true);
-			if !keep {
-				dropped.push(entry);
-			}
-			keep
-		});
+	let (before, version) = unsafe { Elements::of_set_version(set)? };
+	let kept = others
+		.iter()
+		.try_fold(Operand::Elements(before.clone()), |left, &other| {
+			Ok::<_, String>(Operand::Elements(intersect(left, other)?))
+		})?
+		.into_elements()?;
+	if let Some(mut kept) = replace_unchanged(set, version, kept)? {
+		let dropped = before.filter(|item, hash| Ok(!unsafe { kept.contains(item, hash)? }))?;
+		remove_elements(set, &dropped)?;
 	}
-	{
-		let _guard = crate::sync::begin_critical_section(set);
-		if unsafe { set_::set_ref(set) }?.version == version {
-			return unsafe { set_::replace_entries(set, entries.into_vec()) };
+	Ok(())
+}
+
+/// Removes the elements of a set or of `items`, and keeps those that are added
+/// meanwhile.
+fn set_difference_update(set: *mut PyObject, other: &Operand) -> Result<(), String> {
+	if other.len()? > REMOVE_SINGLY {
+		let (mut before, version) = unsafe { Elements::of_set_version(set)? };
+		let len = before.len();
+		let kept = match other {
+			Operand::Set(other) => subtract_set(before, *other, true)?,
+			Operand::Elements(items) => unsafe { before.split(items)? }.0,
+		};
+		if kept.len() == len || replace_unchanged(set, version, kept)?.is_none() {
+			return Ok(());
 		}
 	}
-	for &entry in &dropped {
+	match other {
+		Operand::Set(other) => remove_elements(set, &unsafe { Elements::of_set(*other)? }),
+		Operand::Elements(items) => remove_elements(set, items),
+	}
+}
+
+/// `set -= iterable`. If reading the iterable fails, the elements read before
+/// are removed all the same, as in CPython.
+fn set_difference_update_iterable(
+	set: *mut PyObject,
+	iterable: *mut PyObject,
+) -> Result<(), String> {
+	let mut items = Elements::default();
+	let read = hash_argument(iterable, false, &mut |item, hash| {
+		items.push(item, hash);
+		Ok(())
+	});
+	let items = Operand::Elements(items);
+	let Err(message) = read else {
+		return set_difference_update(set, &items);
+	};
+	// Comparisons must not run with the exception pending.
+	let exception = super::exc::pending_exception_object();
+	crate::thread_state::pon_err_clear();
+	set_difference_update(set, &items)?;
+	if let Some(exception) = exception {
+		super::exc::restore_exception(exception);
+	}
+	Err(message)
+}
+
+/// Keeps the elements that are in only one of `set` and `other`, and applies
+/// the change to what `set` is by then.
+fn set_symmetric_difference_update(set: *mut PyObject, other: &Elements) -> Result<(), String> {
+	if other.len() > REMOVE_SINGLY {
+		let (mut before, version) = unsafe { Elements::of_set_version(set)? };
+		let (rest, missing) = unsafe { before.split(other)? };
+		if replace_unchanged(set, version, rest.append(&missing))?.is_none() {
+			return Ok(());
+		}
+	}
+	for (item, hash) in other.iter() {
 		let _guard = crate::sync::begin_critical_section(set);
-		unsafe { set_::set_remove(set, entry) }?;
+		if !unsafe { set_::set_remove_hashed(set, item, hash)? } {
+			unsafe { set_::set_add_hashed(set, item, hash)? };
+		}
 	}
 	Ok(())
 }
@@ -2655,17 +2650,13 @@ unsafe extern "C" fn set_difference_update_method_trampoline(
 			"set.difference_update() expected at least 1 argument".to_owned(),
 		);
 	}
-	// One element at a time, so changes made meanwhile are kept.
 	for &other in &args[1..] {
-		let values = match set_argument_entries(other) {
-			Ok(values) => values,
-			Err(message) => return null_error(message),
+		let result = match set_argument(other) {
+			Some(other) => set_difference_update(args[0], &Operand::Set(other)),
+			None => set_difference_update_iterable(args[0], other),
 		};
-		for &value in &values {
-			let _guard = crate::sync::begin_critical_section(args[0]);
-			if let Err(message) = unsafe { set_::set_remove(args[0], value) } {
-				return null_error(message);
-			}
+		if let Err(message) = result {
+			return null_error(message);
 		}
 	}
 	map_none()
@@ -2685,22 +2676,14 @@ unsafe extern "C" fn set_symmetric_difference_method_trampoline(
 			args.len().saturating_sub(1)
 		));
 	}
-	let left_entries = match unsafe { set_::entries_snapshot(args[0]) } {
-		Ok(entries) => entries,
-		Err(message) => return null_error(message),
-	};
-	let right_values = match set_argument_entries(args[1]) {
-		Ok(entries) => entries,
-		Err(message) => return null_error(message),
-	};
-	let entries = match unsafe { symmetric_difference_entries(&left_entries, &right_values) } {
-		Ok(entries) => entries,
-		Err(message) => return null_error(message),
-	};
-	match super::with_runtime(|runtime| build_set_from_entries(runtime, args[0], entries.into_vec()))
-	{
-		Some(object) => object,
-		None => null_error("runtime is not initialized"),
+	// The argument is read before the receiver, which that may change.
+	let elements = distinct_argument(args[1], false).and_then(|mut other| unsafe {
+		let (missing, rest) = other.split(&Elements::of_set(args[0])?)?;
+		Ok(rest.append(&missing))
+	});
+	match elements {
+		Ok(elements) => build_set(unsafe { frozenset::is_frozenset(args[0]) }, elements),
+		Err(message) => null_error(message),
 	}
 }
 
@@ -2718,17 +2701,8 @@ unsafe extern "C" fn set_symmetric_difference_update_method_trampoline(
 			args.len().saturating_sub(1)
 		));
 	}
-	let result = set_argument_entries(args[1]).and_then(|values| {
-		let values = Rooted::from(unsafe { frozenset::unique_entries(&values)? });
-		// One element at a time, so changes made meanwhile are kept.
-		for &value in &values {
-			let _guard = crate::sync::begin_critical_section(args[0]);
-			if !unsafe { set_::set_remove(args[0], value)? } {
-				unsafe { set_::set_add(args[0], value)? };
-			}
-		}
-		Ok(())
-	});
+	let result = distinct_argument(args[1], false)
+		.and_then(|other| set_symmetric_difference_update(args[0], &other));
 	if let Err(message) = result {
 		return null_error(message);
 	}
@@ -2747,16 +2721,17 @@ unsafe extern "C" fn set_update_method_trampoline(
 		return raise_map_type_error("set.update() expected at least 1 argument".to_owned());
 	}
 	for iterable in &args[1..] {
-		if unsafe { set_::is_any_set(crate::tag::untag_arg(*iterable)) } {
+		if let Some(elements) = hashed_elements(*iterable) {
 			// All elements that it has now, even if some are removed meanwhile.
-			let values = match set_argument_entries(*iterable) {
-				Ok(values) => values,
-				Err(message) => return null_error(message),
-			};
-			for &value in &values {
-				if unsafe { pon_set_add(args[0], value) }.is_null() {
-					return ptr::null_mut();
+			let result = elements.and_then(|elements| {
+				for (item, hash) in elements.iter() {
+					let _guard = crate::sync::begin_critical_section(args[0]);
+					unsafe { set_::set_add_hashed(args[0], item, hash)? };
 				}
+				Ok(())
+			});
+			if let Err(message) = result {
+				return null_error(message);
 			}
 			continue;
 		}
@@ -2893,17 +2868,7 @@ unsafe extern "C" fn set_copy_method_trampoline(
 	if unsafe { frozenset::is_frozenset(receiver) } {
 		return receiver;
 	}
-	let _guard = crate::sync::begin_critical_section(receiver);
-	let entries = match unsafe { set_::entries_snapshot(receiver) } {
-		Ok(entries) => entries,
-		Err(message) => return null_error(message),
-	};
-	match super::with_runtime(|runtime| {
-		build_set_from_entries(runtime, receiver, entries.into_vec())
-	}) {
-		Some(object) => object,
-		None => null_error("runtime is not initialized"),
-	}
+	copy_set(receiver, false)
 }
 
 /// Explicit `s.__iter__()` lookup (configparser-style direct dunder calls);

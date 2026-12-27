@@ -2799,6 +2799,248 @@ else:
 
 #[cfg(unix)]
 #[test]
+fn set_operations_use_the_stored_hashes() {
+	assert_script_passes(
+		"set-operations",
+		r##"import operator, time
+
+log = []
+
+class Key:
+    def __init__(self, value):
+        self.value = value
+    def __hash__(self):
+        log.append("hash")
+        return hash(self.value)
+    def __eq__(self, other):
+        log.append("eq")
+        return isinstance(other, Key) and self.value == other.value
+
+# Elements are hashed when they are added, and never again.
+a, b = {Key(1), Key(2)}, {Key(2), Key(3)}
+frozen = frozenset(a)
+sizes = {"and_": 1, "or_": 3, "sub": 1, "xor": 2, "iand": 1, "ior": 3, "isub": 1, "ixor": 2}
+methods = "intersection union difference symmetric_difference issubset issuperset isdisjoint".split()
+log.clear()
+for left in (a, frozen):
+    for name, size in sizes.items():
+        assert len(getattr(operator, name)(left.copy(), b)) == size, name
+        assert len(getattr(operator, name)(type(left)(left), frozenset(b))) == size, name
+    for name in "eq ne le lt ge gt".split():
+        assert getattr(operator, name)(left, b) is (name == "ne"), name
+    for name in methods:
+        getattr(left, name)(b)
+    assert left == a and left <= a and left >= a
+hash(frozen)
+for name in ("update", "intersection_update", "difference_update", "symmetric_difference_update"):
+    getattr(set(a), name)(b)
+assert "hash" not in log, log
+
+# An element whose hash has changed since is still the same element.
+key = Key(5)
+s = {key}
+t = set(s)
+key.value = 6
+assert s == t and s <= t and s & t == s and not s - t and not s ^ t and len(s | t) == 1
+s -= t
+assert not s
+
+# The result has the elements of the shorter set, or of the right one.
+assert repr({1} & {1.0}) == "{1.0}" and repr({1} & {1.0, 2.0}) == "{1}"
+assert repr({1, 2} & {1.0}) == "{1.0}" and repr({1, 2}.intersection([1.0])) == "{1.0}"
+assert repr({1} | {1.0}) == "{1}" and repr({1, 2} - {2.0}) == "{1}"
+
+# An iterable is read only as far as needed, also up to an error.
+def read(*items):
+    for item in items:
+        seen.append(item)
+        yield item
+
+for method, items, count, result in [
+    ("issubset", (2, 1, 3), 2, True),
+    ("intersection", (2, 1, 3), 2, {1}),
+    ("issuperset", (1, 2, 3), 2, False),
+    ("isdisjoint", (2, 1, 3), 2, False),
+]:
+    seen = []
+    assert getattr({1}, method)(read(*items)) == result, method
+    assert len(seen) == count, (method, seen)
+for method, left in [("difference_update", {2}), ("intersection_update", {1, 2}),
+                     ("symmetric_difference_update", {1, 2})]:
+    s, seen = {1, 2}, []
+    try:
+        getattr(s, method)(read(1, [], 2))
+    except TypeError:
+        pass
+    else:
+        raise AssertionError(method)
+    assert s == left and len(seen) == 2, (method, s, seen)
+
+# The first removal compares after an error, which must not disturb it.
+class Failing(Exception):
+    pass
+
+def fail():
+    yield Key(1)
+    raise Failing
+
+s = {Key(1), Key(2)}
+try:
+    s.difference_update(fail())
+except Failing:
+    pass
+assert [key.value for key in s] == [2]
+
+# The items of an iterable are not compared with each other, only looked up.
+class Same(Key):
+    __hash__ = Key.__hash__
+    def __eq__(self, other):
+        raise Failing
+
+s = {7}
+s.difference_update([Same(5), Same(5), 7])
+assert not s and {7}.difference(read(Same(5), Same(5), 7)) == set()
+assert not {7: 1}.keys() - [Same(5), Same(5), 7]
+
+# The operand whose `__eq__` runs does not depend on the sizes.
+class Always(Key):
+    __hash__ = Key.__hash__
+    def __eq__(self, other):
+        return True
+
+class Never(Key):
+    __hash__ = Key.__hash__
+    def __eq__(self, other):
+        return False
+
+for extra in (0, 20):
+    more = set(range(100, 100 + extra))
+    for first, second in ((Always, Never), (Never, Always)):
+        equal = first is Always
+        left, right = {first(1)} | more, {second(1)} | more
+        for op in (operator.isub, operator.ixor):
+            result = op(left.copy(), right)
+            assert not any(isinstance(x, first) for x in result) is equal, (extra, op, first)
+        assert len(left.difference(list(right))) == (not equal)
+        view = dict.fromkeys(right).keys()
+        assert len(left - view) == (not equal)
+        assert len(dict.fromkeys(left).keys() - right) == (not equal)
+        assert len(left ^ view) == 2 * (not equal)
+        assert len(dict.fromkeys(left).keys() ^ right) == 2 * (not equal)
+
+# The argument is read before the receiver is, which that may change.
+def changing():
+    yield 3
+    s.add(9)
+
+s = {3, 5}
+assert s.symmetric_difference(changing()) == {5, 9}
+
+# Items are hashed as they are read, but the keys of a dict are not hashed again.
+for call in (set, frozenset, set().union, lambda x: {1: 1}.keys() & x, lambda x: {1: 1}.keys() - x):
+    seen = []
+    try:
+        call(read(1, [], 2, 3))
+    except TypeError:
+        pass
+    else:
+        raise AssertionError(call)
+    assert len(seen) == 2, (call, seen)
+d = {Key(1): 1}
+log.clear()
+for call in (set, frozenset, set().union, set().update, set().symmetric_difference, {1}.difference):
+    call(d)
+assert "hash" not in log, log
+
+# A set finds the frozenset that is equal to it.
+s = {frozenset([1, 2]), 5}
+assert {2, 1} in s and {1} not in s and {1, 2} in frozenset(s)
+s.discard({1, 2})
+assert s == {5}
+
+# Elements that a comparison adds meanwhile are kept.
+class Adding(Key):
+    __hash__ = Key.__hash__
+    def __eq__(self, other):
+        target.add("new")
+        return Key.__eq__(self, other)
+
+for name in ("difference_update", "symmetric_difference_update"):
+    target = {Adding(value) for value in range(20)}
+    getattr(target, name)({Adding(value) for value in range(10, 30)})
+    assert "new" in target, name
+
+# A set that another thread changes is seen in one state: it always has 0 or 1.
+import threading
+
+shared, done = {0, *range(10, 40)}, False
+def swap():
+    while not done:
+        shared.add(1); shared.discard(0)
+        shared.add(0); shared.discard(1)
+
+thread = threading.Thread(target=swap)
+thread.start()
+try:
+    both, neither = {0, 1}, set(range(10, 40))
+    keys = dict.fromkeys(both).keys()
+    end = time.perf_counter() + 1
+    while time.perf_counter() < end:
+        assert len(both.difference(shared)) < 2 and both.intersection(shared)
+        assert len(both - shared) < 2 and len(keys - shared) < 2
+        assert shared != neither and not shared <= neither and not neither.issuperset(shared)
+        assert not both.isdisjoint(shared) and not shared.isdisjoint(both)
+        copy = set(both)
+        copy -= shared
+        assert len(copy) < 2
+        copy = {0, 1, 2}
+        copy &= shared
+        assert copy
+finally:
+    done = True
+    thread.join()
+
+# An element that another thread removes and adds again meanwhile is not lost.
+other = set(range(300))
+for _ in range(200):
+    shared, started = set(range(300)), threading.Event()
+    def readd():
+        started.set()
+        for _ in range(5):
+            shared.discard(7); shared.add(7)
+    thread = threading.Thread(target=readd)
+    thread.start()
+    started.wait()
+    shared &= other
+    thread.join()
+    assert 7 in shared
+
+# Large sets: comparing every pair would take minutes.
+n = 100_000
+a, b, items = set(range(n)), set(range(n // 2, n + n // 2)), list(range(n // 2, n + n // 2))
+start = time.perf_counter()
+for right in (b, items, frozenset(b)):
+    assert len(a.intersection(right)) == n // 2
+    assert len(a.difference(right)) == n // 2
+    assert len(a.union(right)) == n + n // 2
+    assert len(a.symmetric_difference(right)) == n
+    assert not a.issubset(right) and not a.isdisjoint(right)
+    for name, size in [("intersection_update", n // 2), ("difference_update", n // 2),
+                       ("symmetric_difference_update", n)]:
+        s = a.copy()
+        getattr(s, name)(right)
+        assert len(s) == size
+assert a == set(range(n)) and a <= a | b and a.issuperset(range(n))
+d, e = dict.fromkeys(range(5000)), dict.fromkeys(range(2500, 7500))
+assert [len(x) for x in (d.keys() & e, d.keys() | e, d.keys() - e, d.keys() ^ e)] == [2500, 7500, 2500, 5000]
+elapsed = time.perf_counter() - start
+assert elapsed < 60, elapsed
+print("ok")
+"##,
+	);
+}
+
+#[test]
 fn cyclic_reprs_end_and_sets_survive_failing_hashes() {
 	assert_script_passes(
 		"pon-cycles-and-sets",
