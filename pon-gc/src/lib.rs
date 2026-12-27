@@ -262,6 +262,28 @@ pub struct CodeFinalizer {
 	pub releases: bool,
 }
 
+/// Steps for weak references, which marking does not follow.
+///
+/// User code that runs in a collection (`__del__`, a callback) could get a dead
+/// object from one, and the object would then be released while in use. So all
+/// weak references to dead objects are cleared first, before any code runs.
+/// `keep` and `clear` are called with the heap locked, so they must not
+/// allocate or run user code.
+#[derive(Clone, Copy)]
+pub struct WeakReferences {
+	/// Reports to `keep` what must outlive this cycle, with all it holds,
+	/// because it is unreached but new: this cycle does not release it, and
+	/// code can still get it. `unreached` tells whether an unreached object is
+	/// new, and gives `None` for a reached one.
+	pub keep:   fn(unreached: &dyn Fn(*mut u8) -> Option<bool>, keep: &mut dyn FnMut(*mut u8)),
+	/// Clears every weak reference to, or owned by, an object that is `dead`:
+	/// this cycle releases it, and no pending user code reaches it.
+	pub clear:  fn(dead: &dyn Fn(*mut u8) -> bool),
+	/// Runs the callbacks of the references that `clear` cleared, with the heap
+	/// unlocked, after the pending user code and before anything is released.
+	pub notify: fn(),
+}
+
 /// Compatibility name for the Phase-A object layout contract.
 pub type TypeInfo = GcTypeInfo;
 
@@ -588,6 +610,11 @@ impl Heap {
 		state.code_finalizers[slot] = Some(finalizer);
 	}
 
+	/// Registers how to clear weak references.
+	pub fn register_weak_references(&self, steps: WeakReferences) {
+		self.lock_state().weak_references = Some(steps);
+	}
+
 	/// Bytes allocated since the last collection (lock-free).
 	///
 	/// Consumed by the runtime's allocation-pressure trigger; reset by
@@ -767,12 +794,25 @@ impl Heap {
 		// [`CodeFinalizer`]). Age-gated ones are marked as well: their code
 		// runs in a later cycle, and what they hold may be old enough to be
 		// finalized in this one.
+		let weak_references = state.weak_references;
+		if let Some(steps) = weak_references {
+			let mut kept = Vec::new();
+			(steps.keep)(&|object| state.unreached(object), &mut |object| kept.push(object));
+			for object in kept {
+				mark_pointer(&mut state, object);
+			}
+			drain_marks(&mut state);
+		}
 		let mut pending = state.collect_pending_finalizers(true);
 		for entry in &pending {
 			mark_pointer(&mut state, entry.start.as_ptr());
 		}
 		drain_marks(&mut state);
 		pending.retain(|entry| !entry.young);
+		if let Some(steps) = weak_references {
+			(steps.clear)(&|object| state.unreached(object) == Some(false));
+		}
+		let code = pending.len();
 		pending.append(&mut state.collect_pending_finalizers(false));
 		if !pending.is_empty() {
 			for entry in &pending {
@@ -800,13 +840,23 @@ impl Heap {
 		// returns, so a nested collection cannot free memory an in-flight
 		// finalizer still touches; the finalized bit suppresses a second
 		// callback.
-		for entry in &pending {
+		for (index, entry) in pending.iter().enumerate() {
+			if index == code
+				&& let Some(steps) = weak_references
+			{
+				(steps.notify)();
+			}
 			// SAFETY: The object survived this cycle's sweep and remains
 			// allocated; its finalized bit was set under the lock so the
 			// callback runs at most once process-wide.
 			unsafe {
 				(entry.finalize)(entry.start.as_ptr());
 			}
+		}
+		if code == pending.len()
+			&& let Some(steps) = weak_references
+		{
+			(steps.notify)();
 		}
 		if !pending.is_empty() {
 			let mut state = self.lock_state();
@@ -1003,6 +1053,7 @@ struct HeapState {
 	types:                   Vec<Option<GcTypeInfo>>,
 	/// User-code teardown steps, indexed like `types`.
 	code_finalizers:         Vec<Option<CodeFinalizer>>,
+	weak_references:         Option<WeakReferences>,
 	/// Slot arena of spans; freed entries become `None` and their indices are
 	/// recycled, so span indices stay stable across sweeps.
 	spans:                   Vec<Option<Span>>,
@@ -1037,6 +1088,7 @@ impl HeapState {
 		Self {
 			types:                   Vec::new(),
 			code_finalizers:         Vec::new(),
+			weak_references:         None,
 			spans:                   Vec::new(),
 			span_slots_free:         Vec::new(),
 			span_base_index:         Vec::new(),
@@ -1219,6 +1271,31 @@ impl HeapState {
 		let &(start, large_index) = self.large_index[..position].last()?;
 		let large = self.large.get(large_index as usize)?;
 		(address - start < large.size).then_some(large.start.as_ptr())
+	}
+
+	/// Whether marking missed the object at `start`, and if so whether it is
+	/// too new to be released. `None` for a reached object or a foreign one.
+	/// Needs [`Self::prepare_large_index`].
+	fn unreached(&self, start: *mut u8) -> Option<bool> {
+		let address = start.addr();
+		let base = address & !(SPAN_BYTES - 1);
+		if let Ok(position) = self
+			.span_base_index
+			.binary_search_by_key(&base, |&(existing, _)| existing)
+		{
+			let span = self.spans[self.span_base_index[position].1 as usize].as_ref()?;
+			let slot = ((address - base) as u32) / span.elem_size;
+			let unreached = slot < span.nelems
+				&& bit_get(&span.alloc_bits, slot)
+				&& !bit_get(&span.mark_bits, slot);
+			return unreached.then(|| bit_get(&span.young_bits, slot));
+		}
+		let position = self
+			.large_index
+			.binary_search_by_key(&address, |&(existing, _)| existing)
+			.ok()?;
+		let large = &self.large[self.large_index[position].1 as usize];
+		(!large.color.is_reached()).then_some(large.young)
 	}
 
 	/// Finalizer that is due for the dead object at `start`, and whether it is
@@ -2201,6 +2278,62 @@ mod tests {
 		heap.collect(&mut Roots(Vec::new()));
 		assert_eq!(RELEASED.load(Ordering::SeqCst), 2);
 		assert_eq!(SEEN.load(Ordering::SeqCst), 0);
+		heap.collect(&mut Roots(Vec::new()));
+		assert_eq!(heap.lock_state().live_object_count(), 0);
+	}
+
+	#[test]
+	fn weak_references_are_cleared_before_user_code_runs() {
+		let _marking = reset_write_barrier_for_test();
+		const HOLDER: TypeId = TypeId(2);
+		const PAYLOAD: TypeId = TypeId(3);
+		static REFERENTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+		static STEPS: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+
+		unsafe extern "C" fn trace(object: *mut u8, visitor: &mut dyn FnMut(*mut u8)) {
+			visitor(unsafe { *object.cast::<*mut u8>() });
+		}
+		unsafe extern "C" fn release(_object: *mut u8) {
+			STEPS.lock().unwrap().push("release");
+		}
+		fn keep(unreached: &dyn Fn(*mut u8) -> Option<bool>, keep: &mut dyn FnMut(*mut u8)) {
+			for &referent in REFERENTS.lock().unwrap().iter() {
+				if unreached(referent as *mut u8) == Some(true) {
+					keep(referent as *mut u8);
+				}
+			}
+		}
+		fn clear(dead: &dyn Fn(*mut u8) -> bool) {
+			REFERENTS.lock().unwrap().retain(|&referent| {
+				let dead = dead(referent as *mut u8);
+				if dead {
+					STEPS.lock().unwrap().push("clear");
+				}
+				!dead
+			});
+		}
+		fn notify() {
+			STEPS.lock().unwrap().push("notify");
+		}
+		let take = || std::mem::take(&mut *STEPS.lock().unwrap());
+
+		let heap = Heap::new();
+		heap.register_type(HOLDER, GcTypeInfo { size: 8, trace, finalize: None });
+		heap.register_type(PAYLOAD, type_info(8, Some(release)));
+		heap.register_weak_references(WeakReferences { keep, clear, notify });
+		let payload = heap.alloc(8, PAYLOAD);
+		heap.collect(&mut Roots(vec![payload]));
+		assert_eq!(take(), ["notify"]);
+
+		// The referent is unreached but new: what it holds stays with it.
+		let holder = heap.alloc(8, HOLDER);
+		unsafe { *holder.cast::<*mut u8>() = payload };
+		REFERENTS.lock().unwrap().push(holder.addr());
+		heap.collect(&mut Roots(Vec::new()));
+		assert_eq!(take(), ["notify"]);
+
+		heap.collect(&mut Roots(Vec::new()));
+		assert_eq!(take(), ["clear", "notify", "release"]);
 		heap.collect(&mut Roots(Vec::new()));
 		assert_eq!(heap.lock_state().live_object_count(), 0);
 	}
