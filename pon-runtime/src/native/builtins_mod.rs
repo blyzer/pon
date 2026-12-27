@@ -1446,7 +1446,10 @@ pub unsafe extern "C" fn builtin_id(argv: *mut *mut PyObject, argc: usize) -> *m
 /// `hash()`-builtin value domain, shared by the boxed entry point and the
 /// weakref delegation (which must recurse on values to cache them).
 unsafe fn builtin_hash_value(object: *mut PyObject) -> Result<i64, String> {
-	let value = if let Some(value) = unsafe { bool_::to_bool(object) } {
+	let value = if unsafe { crate::abstract_op::is_number_instance(object) } {
+		// The class may have a `__hash__` of its own.
+		unsafe { crate::types::dict::hash_object(object)? as i64 }
+	} else if let Some(value) = unsafe { bool_::to_bool(object) } {
 		i64::from(value)
 	} else if let Some(value) = unsafe { crate::types::int::to_bigint(object) } {
 		crate::types::int::hash_bigint(&value) as i64
@@ -3276,7 +3279,7 @@ unsafe fn truth(object: *mut PyObject) -> Result<bool, String> {
 
 fn collect_iterable(object: *mut PyObject) -> Result<Rooted<*mut PyObject>, String> {
 	// `list(d)` must work while other threads change `d`.
-	if let Some(entries) = super::collections::deque_entries(object) {
+	if let Some(entries) = super::collections::whole_entries(object) {
 		return Ok(entries);
 	}
 	let iter = unsafe { pon_get_iter(object, ptr::null_mut()) };
@@ -3403,6 +3406,16 @@ unsafe fn numeric_constructor(argv: *mut *mut PyObject, argc: usize, name: &str)
 		0 if name == "float" => crate::types::float::from_f64(0.0),
 		0 => unsafe { abi::pon_const_int(0) },
 		1 if name == "float" => {
+			let object = args[0];
+			if unsafe {
+				crate::abstract_op::is_number_instance(object)
+					&& crate::descr::class_defines((*object).ob_type.cast_mut(), &["__float__"])
+			} {
+				return match unsafe { crate::native::math::call_dunder_float(object) } {
+					Some(Ok(value)) => crate::types::float::from_f64(value),
+					_ => ptr::null_mut(),
+				};
+			}
 			if let Some(value) = object_to_f64(args[0]) {
 				crate::types::float::from_f64(value)
 			} else if let Some(text) = object_to_string(args[0]) {
@@ -3438,7 +3451,10 @@ unsafe fn numeric_constructor(argv: *mut *mut PyObject, argc: usize, name: &str)
 				fail(format!("{name}() expected int, float, or str argument"))
 			}
 		},
-		_ => fail(format!("{name}() expected at most 1 argument, got {}", args.len())),
+		len => abi::exc::raise_kind_error_text(
+			crate::types::exc::ExceptionKind::TypeError,
+			&format!("{name} expected at most 1 argument, got {len}"),
+		),
 	}
 }
 

@@ -40,7 +40,7 @@ use crate::{
 	object::{PyObject, PyObjectHeader, PySequenceMethods, PyType},
 	rooted::Rooted,
 	thread_state::pon_err_clear,
-	types::{exc::ExceptionKind, type_::unicode_text},
+	types::{exc::ExceptionKind, set_, type_::unicode_text},
 };
 
 type BuiltinFn = unsafe extern "C" fn(*mut *mut PyObject, usize) -> *mut PyObject;
@@ -147,16 +147,25 @@ impl<'a> Snapshot<'a> {
 	}
 }
 
-/// The entries of `object`, all from one moment, if it is a deque.
-pub(crate) fn deque_entries(object: *mut PyObject) -> Option<Rooted<*mut PyObject>> {
+/// The entries of `object`, all from one moment, if it is a deque or a set.
+pub(crate) fn whole_entries(object: *mut PyObject) -> Option<Rooted<*mut PyObject>> {
 	// SAFETY: Callers pass a live object.
+	if unsafe { set_::is_any_set(object) } {
+		return unsafe { set_::entries_snapshot(object) }.ok();
+	}
+	// SAFETY: As above.
 	let deque = unsafe { as_deque(object) }?;
 	Some(deque.lock().entries.iter().copied().collect())
 }
 
-/// A private copy of `object` if it is a deque, otherwise `object`: for code
-/// that reads a whole iterable in one step while other threads may change it.
+/// A private copy of `object` if it is a deque or a set, otherwise `object`:
+/// for code that reads a whole iterable in one step while other threads may
+/// change it.
 pub(crate) fn stable_iterable(object: *mut PyObject) -> *mut PyObject {
+	// SAFETY: Callers pass a live object.
+	if unsafe { set_::is_set(object) } {
+		return abi::map::frozen_copy(object);
+	}
 	// SAFETY: Callers pass a live object.
 	match unsafe { as_deque(object) } {
 		Some(deque) => copy_deque(deque),
@@ -470,6 +479,7 @@ fn extend_deque(deque: &PyDeque, iterable: *mut PyObject, left: bool) -> Result<
 		}
 		return Ok(());
 	}
+	let iterable = stable_iterable(iterable);
 	// SAFETY: Iterator helpers follow the NULL-sentinel error contract.
 	let iterator = unsafe { abi::pon_get_iter(iterable, ptr::null_mut()) };
 	if iterator.is_null() {

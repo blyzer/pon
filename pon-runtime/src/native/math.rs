@@ -238,25 +238,34 @@ pub(crate) unsafe fn coerce_f64(object: *mut PyObject) -> Result<f64, *mut PyObj
 		}
 		return Ok(converted);
 	}
-	// SAFETY: `try_get_attr` clears the miss diagnostic; `pon_call` reports its own
-	// errors.
-	if let Some(method) = unsafe { try_get_attr(object, "__float__") } {
-		// SAFETY: Bound method invoked with zero arguments.
-		let result = untag(unsafe { pon_call(method, ptr::null_mut(), 0) });
-		if result.is_null() {
-			return Err(ptr::null_mut());
-		}
-		// SAFETY: Result probe tolerates any live object.
-		if let Some(value) = unsafe { to_f64(result) } {
-			return Ok(value);
-		}
-		return Err(raise_type(&format!(
-			"{}.__float__ returned non-float (type {})",
-			type_name(object),
-			type_name(result)
-		)));
+	// SAFETY: Same contract as above.
+	if let Some(result) = unsafe { call_dunder_float(object) } {
+		return result;
 	}
 	Err(raise_type(&format!("must be real number, not {}", type_name(object))))
+}
+
+/// The result of `object.__float__()`, if there is such a method.
+pub(crate) unsafe fn call_dunder_float(
+	object: *mut PyObject,
+) -> Option<Result<f64, *mut PyObject>> {
+	// SAFETY: `try_get_attr` clears the miss diagnostic; `pon_call` reports its own
+	// errors.
+	let method = unsafe { try_get_attr(object, "__float__") }?;
+	// SAFETY: Bound method invoked with zero arguments.
+	let result = untag(unsafe { pon_call(method, ptr::null_mut(), 0) });
+	if result.is_null() {
+		return Some(Err(ptr::null_mut()));
+	}
+	// SAFETY: Result probe tolerates any live object.
+	if let Some(value) = unsafe { to_f64(result) } {
+		return Some(Ok(value));
+	}
+	Some(Err(raise_type(&format!(
+		"{}.__float__ returned non-float (type {})",
+		type_name(object),
+		type_name(result)
+	))))
 }
 
 /// CPython `_PyNumber_Index` shape: exact ints and bools convert directly,
@@ -1053,7 +1062,9 @@ unsafe fn floor_ceil(
 		Err(error) => return error,
 	};
 	// SAFETY: Type probes tolerate any live object.
-	if let Some(value) = unsafe { to_f64(arg) } {
+	if let Some(value) =
+		unsafe { to_f64(arg) }.filter(|_| !unsafe { crate::abstract_op::is_number_instance(arg) })
+	{
 		return float_to_exact_int(f(value));
 	}
 	// int.__floor__ / int.__ceil__ return self; bools stay bool in CPython
@@ -1095,7 +1106,9 @@ unsafe extern "C" fn math_trunc(argv: *mut *mut PyObject, argc: usize) -> *mut P
 		Err(error) => return error,
 	};
 	// SAFETY: Type probes tolerate any live object.
-	if let Some(value) = unsafe { to_f64(arg) } {
+	if let Some(value) =
+		unsafe { to_f64(arg) }.filter(|_| !unsafe { crate::abstract_op::is_number_instance(arg) })
+	{
 		return float_to_exact_int(value.trunc());
 	}
 	// SAFETY: Same contract as above.
@@ -1758,6 +1771,10 @@ enum Operand {
 }
 
 unsafe fn classify_operand(object: *mut PyObject) -> Operand {
+	// The class may have operators of its own.
+	if unsafe { crate::abstract_op::is_number_instance(object) } {
+		return Operand::Other;
+	}
 	// SAFETY: Type probes tolerate any live object.
 	if let Some(value) = unsafe { to_f64(object) } {
 		return Operand::Float(value);

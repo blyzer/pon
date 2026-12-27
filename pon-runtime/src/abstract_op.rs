@@ -133,6 +133,10 @@ pub(crate) unsafe fn binary_op_flavored(
 		}
 	}
 
+	// Not every caller goes through `binary_op_with_flavor`, which asks as well.
+	if let Some(result) = unsafe { class_number_operator(op, inplace, a, b) } {
+		return result;
+	}
 	if let Some(result) = unsafe { class_sequence_operator(op, inplace, a, b) } {
 		return result;
 	}
@@ -506,7 +510,7 @@ pub(crate) unsafe fn plain_values_equal(a: *mut PyObject, b: *mut PyObject) -> O
 			});
 		}
 	}
-	if unsafe { is_int_instance(a) || is_int_instance(b) } {
+	if unsafe { is_number_instance(a) || is_number_instance(b) } {
 		// Its class may have an `__eq__` of its own.
 		return None;
 	}
@@ -524,7 +528,7 @@ pub(crate) unsafe fn plain_values_equal(a: *mut PyObject, b: *mut PyObject) -> O
 	})
 }
 
-unsafe fn rich_compare_numeric(
+pub(crate) unsafe fn rich_compare_numeric(
 	op: u8,
 	a: *mut PyObject,
 	b: *mut PyObject,
@@ -1795,9 +1799,21 @@ unsafe fn class_sequence_operator(
 	Some(unsafe { raise_binary_unsupported(op, a, b, inplace) })
 }
 
-/// Whether `object` is an instance of a class derived from `int`.
-unsafe fn is_int_instance(object: *mut PyObject) -> bool {
-	unsafe { type_::payload_subclass_value(object) }.is_some_and(|value| unsafe { is_int(value) })
+/// Whether `object` is an instance of a class derived from `int` or `float`.
+pub(crate) unsafe fn is_number_instance(object: *mut PyObject) -> bool {
+	unsafe { type_::payload_subclass_value(object) }
+		.is_some_and(|value| unsafe { is_int(value) || crate::types::float::is_exact_float(value) })
+}
+
+/// Whether the built-in operators of the number `receiver` accept `other`.
+/// Those of `int` take only integers, and those of `float` no complex number.
+pub(crate) unsafe fn number_accepts(receiver: *mut PyObject, other: *mut PyObject) -> bool {
+	unsafe {
+		is_int(other)
+			|| !is_int(receiver)
+				&& (crate::types::float::to_f64(other).is_some()
+					|| crate::types::float::to_f64(receiver).is_none())
+	}
 }
 
 /// Whether `object` is an integer, a bool or an instance of a class derived
@@ -1819,7 +1835,7 @@ unsafe fn is_number(object: *mut PyObject) -> bool {
 }
 
 /// A binary operator of two numbers, at least one of them an instance of a
-/// class derived from `int` that defines the operator. As with
+/// class derived from `int` or `float` that defines the operator. As with
 /// [`class_sequence_operator`], the result is final; `None` means that the
 /// operands are not of that kind.
 pub(crate) unsafe fn class_number_operator(
@@ -1828,7 +1844,7 @@ pub(crate) unsafe fn class_number_operator(
 	a: *mut PyObject,
 	b: *mut PyObject,
 ) -> Option<*mut PyObject> {
-	if !unsafe { is_int_instance(a) || is_int_instance(b) }
+	if !unsafe { is_number_instance(a) || is_number_instance(b) }
 		|| !unsafe { is_number(a) && is_number(b) }
 	{
 		return None;
@@ -1852,14 +1868,18 @@ pub(crate) unsafe fn class_number_operator(
 		let result = unsafe { abi::number::pon_binary_numeric_slot(op, a, b) };
 		slot_result(result, "numeric operator returned NULL without setting an exception")
 	};
-	// A method that the class inherits from `int` takes only integers.
-	let call = |ty, name, receiver, other| unsafe {
-		if class_defines(ty, &[name]) {
-			call_binary_dunder(ty, name, receiver, other)
-		} else if is_int(other) {
+	let inherited = |receiver, other| {
+		if unsafe { number_accepts(receiver, other) } {
 			compute()
 		} else {
 			SlotOutcome::NotImplemented
+		}
+	};
+	let call = |ty, name, receiver, other| unsafe {
+		if class_defines(ty, &[name]) {
+			call_binary_dunder(ty, name, receiver, other)
+		} else {
+			inherited(receiver, other)
 		}
 	};
 	let right_first = try_reflected
@@ -1871,13 +1891,13 @@ pub(crate) unsafe fn class_number_operator(
 	if left_defines {
 		return_result!(call(left, forward, a, b));
 	} else {
-		return_result!(compute());
+		return_result!(inherited(a, b));
 	}
 	if try_reflected {
 		return_result!(call(right, reflected, b, a));
 	}
 	if left_defines && !right_defines {
-		return_result!(compute());
+		return_result!(inherited(b, a));
 	}
 	Some(unsafe { raise_binary_unsupported(op, a, b, inplace) })
 }
@@ -1888,7 +1908,7 @@ unsafe fn class_number_comparison(
 	a: *mut PyObject,
 	b: *mut PyObject,
 ) -> Option<*mut PyObject> {
-	if !unsafe { is_int_instance(a) || is_int_instance(b) }
+	if !unsafe { is_number_instance(a) || is_number_instance(b) }
 		|| !unsafe { is_number(a) && is_number(b) }
 	{
 		return None;
@@ -1905,7 +1925,7 @@ unsafe fn class_number_comparison(
 	let compare = |ty, op, receiver, other| unsafe {
 		if rich_dunder_name(op).is_some_and(|name| class_defines(ty, &[name])) {
 			call_rich_dunder(rich_dunder(ty, op), receiver, other, ty)
-		} else if is_int(other) || !is_int(receiver) {
+		} else if number_accepts(receiver, other) {
 			rich_compare_numeric(op, receiver, other).map_or(SlotOutcome::Missing, SlotOutcome::Value)
 		} else {
 			SlotOutcome::NotImplemented
@@ -2276,7 +2296,7 @@ pub(crate) unsafe fn is_not_implemented(object: *mut PyObject) -> bool {
 	unsafe { (*ty).name() == "NotImplementedType" }
 }
 
-unsafe fn is_subtype(candidate: *mut PyType, base: *mut PyType) -> bool {
+pub(crate) unsafe fn is_subtype(candidate: *mut PyType, base: *mut PyType) -> bool {
 	let mut current = candidate;
 	while !current.is_null() {
 		if current == base {

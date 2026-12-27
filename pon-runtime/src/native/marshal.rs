@@ -763,7 +763,9 @@ fn object_to_value_inner(
 			.map(MarshalValue::Int)
 			.ok_or_else(|| "could not read integer for marshal".to_owned());
 	}
-	if let Some(value) = unsafe { float::to_f64(object) } {
+	if unsafe { float::is_exact_float(object) }
+		&& let Some(value) = unsafe { float::to_f64(object) }
+	{
 		return Ok(MarshalValue::Float(value));
 	}
 	if let Some((real, imag)) = unsafe { complex_::to_f64s(object) } {

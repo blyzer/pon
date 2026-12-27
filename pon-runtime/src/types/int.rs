@@ -301,11 +301,23 @@ pub fn bigint_from_f64_trunc(value: f64) -> Option<BigInt> {
 	Some(value)
 }
 
+/// The integer part of `value` as an `int`, or NULL with an exception set.
+pub(crate) fn from_f64_trunc(value: f64) -> *mut PyObject {
+	if value.is_nan() {
+		return raise_value_error("cannot convert float NaN to integer");
+	}
+	match bigint_from_f64_trunc(value) {
+		Some(value) => from_bigint(value),
+		None => abi::number::raise_too_large_for_float("cannot convert float infinity to integer"),
+	}
+}
+
 unsafe fn construct_one(object: *mut PyObject) -> *mut PyObject {
 	let payload = unsafe { crate::types::type_::payload_subclass_value(object) };
 	if let Some(value) = payload
-		&& unsafe { to_bigint_including_bool(value) }.is_some()
-		&& let Some(result) = unsafe { int_conversion_method(object, "__int__") }
+		&& unsafe {
+			to_bigint_including_bool(value).is_some() || crate::types::float::is_exact_float(value)
+		} && let Some(result) = unsafe { int_conversion_method(object, "__int__") }
 	{
 		return result;
 	}
@@ -317,16 +329,7 @@ unsafe fn construct_one(object: *mut PyObject) -> *mut PyObject {
 		return from_bigint(value);
 	}
 	if let Some(value) = unsafe { crate::types::float::to_f64(object) } {
-		if value.is_nan() {
-			return raise_value_error("cannot convert float NaN to integer");
-		}
-		if value.is_infinite() {
-			return raise_value_error("cannot convert float infinity to integer");
-		}
-		return match bigint_from_f64_trunc(value) {
-			Some(value) => from_bigint(value),
-			None => raise_value_error("cannot convert float infinity to integer"),
-		};
+		return from_f64_trunc(value);
 	}
 	if let Some(text) = unsafe { crate::types::type_::unicode_text(object) } {
 		return match parse_int_text(text, 10) {
@@ -683,7 +686,7 @@ pub unsafe fn int_instance_attr(object: *mut PyObject, name: u32) -> Option<*mut
 	}
 }
 
-type Entry = unsafe extern "C" fn(*mut *mut PyObject, usize) -> *mut PyObject;
+pub(crate) type Entry = unsafe extern "C" fn(*mut *mut PyObject, usize) -> *mut PyObject;
 
 /// The methods of `int` for operators, which classes derived from it reach
 /// with `super()`.
@@ -724,6 +727,7 @@ const INT_OPERATORS: &[(&str, Entry)] = &[
 	("__invert__", int_unary::<UNARY_INVERT>),
 	("__abs__", int_abs),
 	("__float__", int_float),
+	("__hash__", int_hash),
 ];
 
 /// The methods that `bool` has besides those of `int`.
@@ -878,6 +882,13 @@ unsafe extern "C" fn int_abs(argv: *mut *mut PyObject, argc: usize) -> *mut PyOb
 	}
 }
 
+unsafe extern "C" fn int_hash(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	match unsafe { int_operands(argv, argc, 0..=0) } {
+		Ok((value, _)) => from_bigint(BigInt::from(hash_bigint(&value))),
+		Err(raised) => raised,
+	}
+}
+
 unsafe extern "C" fn int_float(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
 	match unsafe { int_operands(argv, argc, 0..=0) } {
 		Ok((value, _)) => abi::number::int_as_f64(&value).map_or_else(
@@ -906,7 +917,7 @@ fn bound_int_method(
 }
 
 /// Adds the methods that `namespace` lacks.
-fn install_native_methods(
+pub(crate) fn install_native_methods(
 	namespace: *mut crate::types::type_::PyClassDict,
 	natives: &[(&str, Entry)],
 ) {
@@ -1002,7 +1013,7 @@ pub(crate) fn ensure_int_type_methods_installed(ty: *mut PyType) {
 	for name in ["real", "imag", "numerator", "denominator"] {
 		let interned = crate::intern::intern(name);
 		if unsafe { (&*namespace).get(interned) }.is_none() {
-			let descriptor = crate::descr::new_int_getset_descriptor(interned, ty);
+			let descriptor = crate::descr::new_number_getset_descriptor(interned, ty);
 			unsafe { (&mut *namespace).set(interned, descriptor) };
 		}
 	}

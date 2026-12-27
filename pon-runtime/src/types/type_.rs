@@ -3,7 +3,7 @@
 use core::{ffi::c_int, mem, ptr};
 use std::{
 	collections::{HashMap, HashSet},
-	sync::LazyLock,
+	sync::{LazyLock, Mutex},
 };
 
 use pon_gc::{GcTypeInfo, TypeId};
@@ -544,14 +544,14 @@ pub const TYPE_ID_PAYLOAD_SUBCLASS_INSTANCE: TypeId = TypeId(108);
 pub struct PyPayloadSubclassInstance {
 	/// Generic heap-instance prefix; must remain first.
 	pub base:  PyHeapInstance,
-	/// Canonical builtin payload: heap `str`, `bytes`, `bytearray`, or a
-	/// tagged/heap `int`.
+	/// Canonical builtin payload: heap `str`, `bytes`, `bytearray`, `float`, or
+	/// a tagged/heap `int`.
 	pub value: *mut PyObject,
 }
 
 /// Names of builtin data types whose Python subclasses embed a canonical
 /// payload ([`PyPayloadSubclassInstance`] layout).
-const PAYLOAD_BASE_NAMES: [&str; 4] = ["str", "int", "bytes", "bytearray"];
+const PAYLOAD_BASE_NAMES: [&str; 5] = ["str", "int", "float", "bytes", "bytearray"];
 
 /// Returns whether `ty` is a heap class using the payload-subclass layout.
 #[must_use]
@@ -573,8 +573,8 @@ pub unsafe fn is_payload_subclass_instance(object: *mut PyObject) -> bool {
 		&& unsafe { type_is_payload_subclass((*object).ob_type.cast_mut()) }
 }
 
-/// Embedded canonical payload of a `str`/`int`/`bytes`/`bytearray`-subclass
-/// instance, when set.
+/// Embedded canonical payload of a
+/// `str`/`int`/`float`/`bytes`/`bytearray`-subclass instance, when set.
 #[must_use]
 pub unsafe fn payload_subclass_value(object: *mut PyObject) -> Option<*mut PyObject> {
 	if unsafe { !is_payload_subclass_instance(object) } {
@@ -585,7 +585,7 @@ pub unsafe fn payload_subclass_value(object: *mut PyObject) -> Option<*mut PyObj
 }
 
 /// Returns whether a class built over `bases` embeds a builtin data-type
-/// payload: some base linearizes over `str`, `int`, `bytes`, or `bytearray`.
+/// payload: some base linearizes over one of [`PAYLOAD_BASE_NAMES`].
 /// Mirrors `dict::class_bases_embed_dict` (non-heap name match).
 #[must_use]
 pub unsafe fn class_bases_embed_payload(bases: &[*mut PyType]) -> bool {
@@ -938,6 +938,23 @@ fn slot_spec_from_namespace(namespace: &PyClassDict) -> Result<SlotSpec, String>
 		}
 	}
 	Ok(spec)
+}
+
+/// What code in the class `class_name` calls its slot `slot`: private names are
+/// changed there (CPython `_Py_Mangle`).
+fn mangled_slot_name(class_name: &str, slot: u32) -> u32 {
+	let class_name = class_name.trim_start_matches('_');
+	match intern::resolve(slot) {
+		Some(name)
+			if name.starts_with("__")
+				&& !name.ends_with("__")
+				&& !name.contains('.')
+				&& !class_name.is_empty() =>
+		{
+			intern::intern(&format!("_{class_name}{name}"))
+		},
+		_ => slot,
+	}
 }
 
 fn add_slot_name(spec: &mut SlotSpec, seen: &mut HashSet<u32>, text: &str) -> Result<(), String> {
@@ -1970,10 +1987,13 @@ unsafe fn construct_class(
 		let message = "type 'bool' is not an acceptable base type";
 		return unsafe { abi::exc::pon_raise_type_error(message.as_ptr(), message.len()) };
 	}
-	let slot_spec = match slot_spec_from_namespace(unsafe { &*namespace }) {
+	let mut slot_spec = match slot_spec_from_namespace(unsafe { &*namespace }) {
 		Ok(spec) => spec,
 		Err(message) => return raise_object(message),
 	};
+	for slot in &mut slot_spec.names {
+		*slot = mangled_slot_name(name, *slot);
+	}
 	if unsafe { !validate_slot_layout(&*namespace, base_types, &slot_spec) } {
 		return ptr::null_mut();
 	}
@@ -2208,6 +2228,12 @@ fn member_descriptor_type() -> *mut PyType {
 fn install_slot_descriptors(ty: *mut PyType, namespace: *mut PyClassDict, spec: &SlotSpec) {
 	if namespace.is_null() {
 		return;
+	}
+	if !spec.names.is_empty() {
+		let mut classes = CLASS_SLOTS
+			.lock()
+			.unwrap_or_else(|poison| poison.into_inner());
+		classes.insert(ty as usize, spec.names.clone());
 	}
 	for slot in &spec.names {
 		let descr = Box::into_raw(Box::new(PyMemberDescriptor {
@@ -2489,6 +2515,24 @@ pub unsafe extern "C" fn type_new(
 		},
 		Err(message) => raise_object(message),
 	}
+}
+
+/// The slot names of each class that has any, as of the class statement.
+/// Classes are never freed.
+static CLASS_SLOTS: LazyLock<Mutex<HashMap<usize, Vec<u32>>>> = LazyLock::new(Default::default);
+
+/// The names of the slots of `cls` and its bases, even if `__slots__` or the
+/// class attribute of a slot has been replaced since.
+pub(crate) fn declared_slots(cls: *mut PyType) -> std::collections::BTreeSet<u32> {
+	let classes = CLASS_SLOTS
+		.lock()
+		.unwrap_or_else(|poison| poison.into_inner());
+	unsafe { mro::mro_entries(cls) }
+		.iter()
+		.filter_map(|&ty| classes.get(&(ty as usize)))
+		.flatten()
+		.copied()
+		.collect()
 }
 
 pub(crate) fn slot_storage(cls: *mut PyType) -> Vec<PySlotValue> {

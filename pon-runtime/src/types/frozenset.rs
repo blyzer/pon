@@ -136,6 +136,7 @@ unsafe fn ensure_frozenset_buckets(object: *mut PyObject) -> Result<(), String> 
 #[must_use]
 pub unsafe fn is_frozenset(object: *mut PyObject) -> bool {
 	(unsafe { type_name(object) }) == Some("frozenset")
+		&& !unsafe { crate::types::set_::is_class_instance(object) }
 }
 
 /// Borrows an exact frozenset immutably.
@@ -295,28 +296,30 @@ unsafe extern "C" fn frozenset_union_slot(
 	left: *mut PyObject,
 	right: *mut PyObject,
 ) -> *mut PyObject {
-	unsafe { crate::abi::map::pon_set_union(left, right) }
+	unsafe { crate::abi::map::set_operator(crate::abi::map::pon_set_union, left, right) }
 }
 
 unsafe extern "C" fn frozenset_intersection_slot(
 	left: *mut PyObject,
 	right: *mut PyObject,
 ) -> *mut PyObject {
-	unsafe { crate::abi::map::pon_set_intersection(left, right) }
+	unsafe { crate::abi::map::set_operator(crate::abi::map::pon_set_intersection, left, right) }
 }
 
 unsafe extern "C" fn frozenset_difference_slot(
 	left: *mut PyObject,
 	right: *mut PyObject,
 ) -> *mut PyObject {
-	unsafe { crate::abi::map::pon_set_difference(left, right) }
+	unsafe { crate::abi::map::set_operator(crate::abi::map::pon_set_difference, left, right) }
 }
 
 unsafe extern "C" fn frozenset_symmetric_difference_slot(
 	left: *mut PyObject,
 	right: *mut PyObject,
 ) -> *mut PyObject {
-	unsafe { crate::abi::map::pon_set_symmetric_difference(left, right) }
+	unsafe {
+		crate::abi::map::set_operator(crate::abi::map::pon_set_symmetric_difference, left, right)
+	}
 }
 
 fn build_buckets(entries: &[*mut PyObject]) -> Result<Vec<Option<usize>>, String> {

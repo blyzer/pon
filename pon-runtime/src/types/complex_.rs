@@ -93,9 +93,10 @@ unsafe fn construct_one(object: *mut PyObject) -> *mut PyObject {
 			Err(message) => raise_value_error(message),
 		};
 	}
-	match unsafe { object_to_complex_parts(object) } {
-		Some((real, imag)) => from_f64s(real, imag),
-		None => raise_type_error("complex() first argument must be a number"),
+	match unsafe { object_to_complex_parts(object, Argument::Only) } {
+		Err(raised) => raised,
+		Ok(Some((real, imag))) => from_f64s(real, imag),
+		Ok(None) => raise_type_error("complex() first argument must be a number"),
 	}
 }
 
@@ -106,12 +107,18 @@ unsafe fn construct_two(real_object: *mut PyObject, imag_object: *mut PyObject) 
 	if unsafe { crate::types::type_::unicode_text(imag_object).is_some() } {
 		return raise_type_error("complex() argument 'imag' must be a real number, not str");
 	}
-	let Some((real_real, real_imag)) = (unsafe { object_to_complex_parts(real_object) }) else {
-		return raise_type_error("complex() first argument must be a number");
-	};
-	let Some((imag_real, imag_imag)) = (unsafe { object_to_complex_parts(imag_object) }) else {
-		return raise_type_error("complex() second argument must be a real number");
-	};
+	let (real_real, real_imag) =
+		match unsafe { object_to_complex_parts(real_object, Argument::Real) } {
+			Err(raised) => return raised,
+			Ok(Some(parts)) => parts,
+			Ok(None) => return raise_type_error("complex() first argument must be a number"),
+		};
+	let (imag_real, imag_imag) =
+		match unsafe { object_to_complex_parts(imag_object, Argument::Imaginary) } {
+			Err(raised) => return raised,
+			Ok(Some(parts)) => parts,
+			Ok(None) => return raise_type_error("complex() second argument must be a real number"),
+		};
 	let imag = real_imag + imag_real;
 	let imag = if imag == 0.0 && real_imag == 0.0 {
 		imag_real
@@ -121,15 +128,56 @@ unsafe fn construct_two(real_object: *mut PyObject, imag_object: *mut PyObject) 
 	from_f64s(real_real - imag_imag, imag)
 }
 
-unsafe fn object_to_complex_parts(object: *mut PyObject) -> Option<(f64, f64)> {
+/// An argument of `complex()`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Argument {
+	Only,
+	Real,
+	Imaginary,
+}
+
+/// The value of a number, or what the `__complex__` or `__float__` of the
+/// object's class returns.
+unsafe fn object_to_complex_parts(
+	object: *mut PyObject,
+	argument: Argument,
+) -> Result<Option<(f64, f64)>, *mut PyObject> {
+	let defines = |name| {
+		!object.is_null()
+			&& crate::tag::is_heap(object)
+			&& unsafe { crate::descr::class_defines((*object).ob_type.cast_mut(), &[name]) }
+	};
+	if argument != Argument::Imaginary
+		&& defines("__complex__")
+		&& let Some(method) =
+			unsafe { crate::native::builtins_batch::try_get_attr(object, "__complex__") }
+	{
+		let result = unsafe { crate::abi::pon_call(method, ptr::null_mut(), 0) };
+		if result.is_null() {
+			return Err(result);
+		}
+		return unsafe { to_f64s(result) }.map(Some).ok_or_else(|| {
+			let kind = unsafe { crate::types::dict::type_name(result) }.unwrap_or("object");
+			raise_type_error(&format!("__complex__() must return a complex number, not {kind}"))
+		});
+	}
+	// Like CPython, `complex(x)` takes the value of a `float` subclass as it is.
+	if !(argument == Argument::Only && unsafe { crate::types::float::to_f64(object).is_some() })
+		&& defines("__float__")
+		&& let Some(value) = unsafe { crate::native::math::call_dunder_float(object) }
+	{
+		return value.map(|value| Some((value, 0.0)));
+	}
 	if let Some(value) = unsafe { to_f64s(object) } {
-		return Some(value);
+		return Ok(Some(value));
 	}
 	if let Some(value) = unsafe { crate::types::float::to_f64(object) } {
-		return Some((value, 0.0));
+		return Ok(Some((value, 0.0)));
 	}
-	let value = unsafe { crate::types::int::to_bigint_including_bool(object)? };
-	value.to_f64().map(|value| (value, 0.0))
+	let value = unsafe { crate::types::int::to_bigint_including_bool(object) };
+	Ok(value
+		.and_then(|value| value.to_f64())
+		.map(|value| (value, 0.0)))
 }
 
 fn parse_complex_text(text: &str) -> Result<(f64, f64), &'static str> {
