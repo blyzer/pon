@@ -8,12 +8,12 @@ AoT builds do not run the tier-up driver. Sources:
 
 ## Tiers and triggers
 
-- Tier 1 is off by default, because it still miscompiles some ordinary code.
-  The tier-up hook is installed only if `PON_OPTIMIZE` is set to something
+- Tier 1 is off by default until it has seen more use. The tier-up hook is installed only if `PON_OPTIMIZE` is set to something
   other than `0`. The rest of this contract applies when it is.
-- Tier 0 is the broad-coverage compiled path and semantic fallback. Tier 1 is
-  an optimizing typed compilation; its feedback is advisory, and generated
-  guards/fallbacks—not the profile—preserve runtime semantics.
+- Tier 0 is the broad-coverage compiled path. Tier 1 is the same lowering with
+  inline paths for small ints: each one tests its operands and calls tier 0's
+  helper if they do not fit. Values have the same forms in both tiers, so
+  nothing is ever transferred back to tier 0.
 - The runtime increments a saturating function-entry counter and probes tier-up
   at 16 calls. It increments a loop-backedge counter and probes at 10,000
   backedges. These are current implementation constants, not tuning guarantees
@@ -23,7 +23,8 @@ AoT builds do not run the tier-up driver. Sources:
   disables the runtime tier-up hook. A non-empty `PON_SYNC_TIERUP` selects
   synchronous compilation; otherwise each `TierUpDriver` uses one background
   compiler thread.
-- After repeated tier-1 deoptimization, 64 fast-to-cold transfers in an epoch
+- Compiled code does not deoptimize at present. The runtime keeps the
+  accounting (`pon_deopt_note`): after repeated tier-1 deoptimization, 64 fast-to-cold transfers in an epoch
   reset dispatch to tier 0 and defer another attempt. The retry thresholds are
   multiplied by `2^min(epoch, 6)`; after the configured epoch limit (8), the
   function is disabled from further tier-up. These constants describe current
@@ -34,20 +35,18 @@ AoT builds do not run the tier-up driver. Sources:
 The runtime owns counters, function state, and the dispatch cell; `pon-jit`
 owns compilation and executable-code lifetime. A queued request snapshots
 feedback, pins the function so GC cannot collect it, and identifies the
-registered IR. The compiler works on a clone of the registered module, runs
-type inference/planning, and builds tier-1 code off the executing path by
-default. The finalized code owner is retained for the driver's lifetime.
+registered IR. The compiler builds tier-1 code from the registered module off
+the executing path by default. The finalized code owner is retained for the driver's lifetime.
 
 Installation succeeds only if the function is still queued. The tier-1 entry
 and optional OSR entry are published through their atomic dispatch fields. If
 the function is no longer queued, the request is abandoned. If compilation
-fails, no optimizing plan is available, or no usable tier-1 code is produced,
-the function remains on its tier-0 entry and tier-up is disabled for that
+fails, or the function has nothing that tier 1 lowers differently
+(`can_optimize`), the function remains on its tier-0 entry and tier-up is disabled for that
 function. Compilation failure is not a Python program failure.
 
-Tier-1 guards must transfer to the correct cold/baseline behavior when their
-assumptions fail. A stale or contended feedback observation may cause a less
-useful compilation or a guard miss; it must not decide Python semantics.
+An inline path must give exactly what the helper would, including the class of
+the result, or call the helper. Feedback must not decide Python semantics.
 
 ## OSR entry
 
@@ -68,8 +67,10 @@ coordinated runtime/JIT/codegen updates.
 
 ## Validation boundary
 
-- `pon-jit/src/tierup.rs` tests cover cloned-IR inference, loop-backedge OSR
+- `pon-jit/src/tierup.rs` tests cover loop-backedge OSR
   publication, failed-tier-up behavior, and deoptimization backoff.
+- `pon-codegen/src/baseline/small_int.rs` holds the inline paths. `run_cli`
+  runs the same programs with and without tier 1.
 - `pon-codegen/src/baseline/control.rs` owns OSR live-state transfer emission;
   runtime callbacks and the tier-up state live in `pon-runtime/src/abi.rs` and
   `pon-runtime/src/object.rs`.

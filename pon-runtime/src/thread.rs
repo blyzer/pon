@@ -126,8 +126,30 @@ pub(crate) fn fork_registered(fork: impl FnOnce() -> libc::pid_t) -> libc::pid_t
 		threads.retain(|record| ptr::eq(record.state, current));
 		crate::native::thread::after_fork_in_child();
 		crate::sys::stdio_after_fork_in_child();
+		crate::abi::tierup_after_fork_in_child();
 	}
 	pid
+}
+
+/// Starts a thread that takes no signals sent to the process, so that they go
+/// to the threads of the program, or wait if those block them. `start` spawns
+/// it. `SIGSEGV` and `SIGBUS` are exceptions.
+pub fn start_without_signals<T>(start: impl FnOnce() -> T) -> T {
+	let mut blocked = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+	let mut previous = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+	// SAFETY: `sigfillset` initializes the set, and `pthread_sigmask` the other
+	// one. A new thread has the mask of the one that starts it.
+	unsafe {
+		libc::sigfillset(blocked.as_mut_ptr());
+		// Rust reports a stack overflow of the thread itself through these two.
+		for fault in [libc::SIGSEGV, libc::SIGBUS] {
+			libc::sigdelset(blocked.as_mut_ptr(), fault);
+		}
+		libc::pthread_sigmask(libc::SIG_SETMASK, blocked.as_ptr(), previous.as_mut_ptr());
+	}
+	let result = start();
+	unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, previous.as_ptr(), std::ptr::null_mut()) };
+	result
 }
 
 /// Returns the process registry for attached runtime threads.

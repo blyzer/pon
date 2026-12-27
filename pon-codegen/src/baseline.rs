@@ -11,6 +11,7 @@ pub(crate) mod mapping;
 pub(crate) mod match_;
 pub(crate) mod name;
 pub(crate) mod number;
+mod small_int;
 pub(crate) mod spill;
 pub(crate) mod strings;
 
@@ -30,8 +31,7 @@ use cranelift_codegen::{
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module, ModuleError};
 use pon_ir::ir::{
-	Block as IrBlock, BlockId, Function, InstKind, Module as IrModule, PyConst, Terminator,
-	Value as IrValue,
+	BlockId, Function, InstKind, Module as IrModule, PyConst, Terminator, Value as IrValue,
 };
 
 use crate::helpers::HelperRefs;
@@ -165,6 +165,7 @@ pub(crate) struct HelperFuncRefs {
 	pub(crate) number_binary:         FuncRef,
 	pub(crate) number_inplace:        FuncRef,
 	pub(crate) is_true:               FuncRef,
+	pub(crate) small_int:             FuncRef,
 	pub(crate) contains:              FuncRef,
 	pub(crate) call:                  FuncRef,
 	pub(crate) call_ex:               FuncRef,
@@ -253,7 +254,6 @@ pub(crate) struct HelperFuncRefs {
 	pub(crate) store_global:          FuncRef,
 	pub(crate) none:                  FuncRef,
 	pub(crate) osr_poll:              FuncRef,
-	pub(crate) deopt_note:            FuncRef,
 	pub(crate) safepoint_poll:        FuncRef,
 	pub(crate) loop_poll:             FuncRef,
 	pub(crate) gc_write_barrier:      FuncRef,
@@ -289,6 +289,21 @@ pub(crate) struct LowerState {
 	/// Present exactly while lowering a resumable generator body (pin J0.1):
 	/// carries the frame pointer for suspend spills and the gen epilogues.
 	pub(crate) gen_ctx:       Option<r#gen::GenBodyCtx>,
+	/// Whether to test for small ints before calling a runtime helper.
+	pub(crate) inline_ints:   bool,
+	/// Whether loops can go on in optimized code.
+	pub(crate) osr_polls:     bool,
+	/// Constants that are not ints, so that `is` can skip looking for one.
+	pub(crate) never_int:     HashSet<IrValue>,
+	/// The values that may be tagged ints where the baseline has boxed ones.
+	pub(crate) number_values: HashSet<IrValue>,
+	/// Whether the instruction being lowered makes one of `number_values`.
+	pub(crate) number_value:  bool,
+	/// The locals that this function assigns to.
+	pub(crate) stored_locals: HashSet<u32>,
+	/// The comparison that only decides this block's branch, and whether it
+	/// held.  It has no boxed value.
+	pub(crate) branch_truth:  Option<(IrValue, ir::Value)>,
 }
 
 impl LowerState {
@@ -303,7 +318,27 @@ impl LowerState {
 			next_cell_id:  0,
 			last_value:    None,
 			gen_ctx:       None,
+			inline_ints:   false,
+			osr_polls:     false,
+			never_int:     HashSet::new(),
+			number_values: HashSet::new(),
+			number_value:  false,
+			stored_locals: HashSet::new(),
+			branch_truth:  None,
 		}
+	}
+
+	/// Lowers with inline paths for small ints from now on.
+	fn inline_ints(&mut self, function: &Function) {
+		self.inline_ints = true;
+		self.number_values = small_int::number_values(function);
+		let insts = function.blocks.iter().flat_map(|block| &block.insts);
+		self.stored_locals = insts
+			.filter_map(|inst| match inst.kind {
+				InstKind::StoreLocal(slot, _) => Some(slot.0),
+				_ => None,
+			})
+			.collect();
 	}
 
 	/// Declares the SSA variable and shadow frame slot for every local.
@@ -355,52 +390,6 @@ impl LowerState {
 	}
 }
 
-/// Lower a contiguous boxed IR sub-region with the baseline instruction
-/// lowering.
-///
-/// Phase-D optimizing codegen uses this as the cold-twin escape hatch: the fast
-/// path can speculate on unboxed values, while guard failures and unsupported
-/// typed operations jump to a cold copy that reuses the existing boxed lowering
-/// instead of duplicating baseline semantics.
-#[allow(
-	dead_code,
-	clippy::too_many_arguments,
-	reason = "Phase-D cold-twin hook is reserved until the optimizing entry point lands"
-)]
-pub(crate) fn lower_boxed_subregion<M: Module>(
-	module: &mut M,
-	builder: &mut FunctionBuilder<'_>,
-	helpers: &HelperFuncRefs,
-	func_ids: &[FuncId],
-	names: &NameMap,
-	state: &mut LowerState,
-	ptr_ty: ir::Type,
-	ptr_bytes: usize,
-	exception_exit: ir::Block,
-	blocks: &[&IrBlock],
-) -> Result<(), CodegenError> {
-	for block in blocks {
-		for inst in &block.insts {
-			let value = lower_inst(
-				module,
-				builder,
-				helpers,
-				func_ids,
-				&[],
-				names,
-				state,
-				ptr_ty,
-				ptr_bytes,
-				exception_exit,
-				&inst.kind,
-				None,
-			)?;
-			state.define_value(inst.result, value);
-		}
-	}
-	Ok(())
-}
-
 /// Lower one IR function into the supplied Cranelift [`Context`].
 ///
 /// The emitted function ABI is always
@@ -412,7 +401,7 @@ pub(crate) fn lower_boxed_subregion<M: Module>(
 ///
 /// `names` must be built with [`NameMap::from_ir_module`] for the enclosing IR
 /// module; raw source-local IR ids must never be passed directly to runtime
-/// helpers.
+/// helpers. `kind` selects the tier, and whether loops ask for optimized code.
 pub fn compile_function<M: Module>(
 	module: &mut M,
 	helpers: &HelperRefs,
@@ -424,6 +413,7 @@ pub fn compile_function<M: Module>(
 	ctx: &mut Context,
 	fctx: &mut FunctionBuilderContext,
 	stack_maps: bool,
+	kind: CodeKind,
 ) -> Result<(), CodegenError> {
 	if ir.is_generator {
 		// Pin J0.1 two-function scheme: allocation stub at the declared
@@ -472,6 +462,11 @@ pub fn compile_function<M: Module>(
 	let _argc = builder.func.dfg.block_params(entry)[1];
 
 	let mut state = LowerState::new(ir.n_locals);
+	match kind {
+		CodeKind::Module => {},
+		CodeKind::Function => state.osr_polls = true,
+		CodeKind::Optimized => state.inline_ints(ir),
+	}
 	state.declare_local_storage(&mut builder, ptr_ty);
 	let unbound = builder.ins().iconst(ptr_ty, 0);
 	for slot in 0..ir.n_locals {
@@ -531,7 +526,7 @@ pub fn compile_function<M: Module>(
 	Ok(())
 }
 
-/// Lower a baseline OSR entry that resumes `ir` at `header` from an
+/// Lower an optimizing-tier OSR entry that resumes `ir` at `header` from an
 /// `OsrTransferBuffer`.
 #[allow(clippy::too_many_arguments)]
 pub fn compile_osr_function<M: Module>(
@@ -549,6 +544,10 @@ pub fn compile_osr_function<M: Module>(
 	module.clear_context(ctx);
 	let ptr_ty = module.target_config().pointer_type();
 	let ptr_bytes = ptr_ty.bytes() as usize;
+	if makes_cells(ir) {
+		// The buffer has no cells, and the code that makes them has run already.
+		return Err(CodegenError::Unsupported("OSR with cells of its own"));
+	}
 	let live_count = ir.n_locals.saturating_add(live_values.len());
 	if live_count > 16 {
 		return Err(CodegenError::Unsupported("OSR live set exceeds transfer buffer"));
@@ -574,6 +573,7 @@ pub fn compile_osr_function<M: Module>(
 	let buffer = builder.func.dfg.block_params(entry)[0];
 
 	let mut state = LowerState::new(ir.n_locals);
+	state.inline_ints(ir);
 	state.declare_local_storage(&mut builder, ptr_ty);
 	for slot in 0..ir.n_locals {
 		let value =
@@ -649,6 +649,40 @@ pub(crate) fn declare_gc_values(builder: &mut FunctionBuilder<'_>, ptr_ty: ir::T
 		}
 	}
 }
+
+fn makes_cells(function: &Function) -> bool {
+	function
+		.blocks
+		.iter()
+		.flat_map(|block| &block.insts)
+		.any(|inst| matches!(inst.kind, InstKind::MakeCell(_)))
+}
+
+/// What [`compile_function`] compiles a function as.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CodeKind {
+	/// The body of a module. No function object runs it, so its loops must not
+	/// ask for optimized code: they would get that of the function that imports
+	/// the module.
+	Module,
+	/// The baseline.
+	Function,
+	/// The optimizing tier: see [`crate::optimizing`].
+	Optimized,
+}
+
+impl CodeKind {
+	/// What the baseline compiles the function at `index` as.
+	#[must_use]
+	pub fn baseline(module: &IrModule, index: usize) -> Self {
+		if index == module.main.0 as usize {
+			Self::Module
+		} else {
+			Self::Function
+		}
+	}
+}
+
 type ExceptionTargetStack = Vec<BlockId>;
 
 fn merge_exception_entry_stack(
@@ -787,6 +821,8 @@ pub(crate) fn lower_function_blocks<M: Module>(
 			exception_exit,
 			"exception handler target block",
 		)?;
+		let branch_compare = small_int::branch_compare(ir, block, state.inline_ints);
+		state.branch_truth = None;
 		let mut last_line = 0u32;
 		for (inst_index, inst) in block.insts.iter().enumerate() {
 			if let Some(plan) = &temp_spill {
@@ -812,6 +848,13 @@ pub(crate) fn lower_function_blocks<M: Module>(
 				},
 				_ => None,
 			};
+			state.number_value = state.number_values.contains(&inst.result);
+			if matches!(
+				inst.kind,
+				InstKind::Const(PyConst::None | PyConst::Bool(_) | PyConst::Str(_) | PyConst::Ellipsis)
+			) {
+				state.never_int.insert(inst.result);
+			}
 			let value = match &inst.kind {
 				InstKind::PushExcInfo { target, stack_depth, kind } => {
 					let value = exc::lower_push_exc_info(
@@ -848,6 +891,21 @@ pub(crate) fn lower_function_blocks<M: Module>(
 					)?;
 					current_exception_exit = previous_exception_exit;
 					value
+				},
+				InstKind::Compare { op, lhs, rhs } if branch_compare == Some(inst.result) => {
+					let truth = small_int::lower_compare_truth(
+						builder,
+						helper_refs,
+						state,
+						*op,
+						*lhs,
+						*rhs,
+						ptr_ty,
+						current_exception_exit,
+					)?;
+					state.branch_truth = Some((inst.result, truth));
+					// Only the branch reads this value, and it uses the truth.
+					builder.ins().iconst(ptr_ty, 0)
 				},
 				_ => lower_inst(
 					module,
@@ -889,7 +947,7 @@ pub(crate) fn lower_function_blocks<M: Module>(
 				ir,
 				block.id,
 				&block.term,
-				true,
+				state.osr_polls,
 			)?;
 		}
 	}
@@ -936,6 +994,8 @@ fn lower_function_blocks_subset<M: Module>(
 			exception_exit,
 			"OSR exception handler target block",
 		)?;
+		let branch_compare = small_int::branch_compare(ir, block, state.inline_ints);
+		state.branch_truth = None;
 		let mut last_line = 0u32;
 		for (inst_index, inst) in block.insts.iter().enumerate() {
 			if let Some(plan) = &temp_spill {
@@ -957,6 +1017,13 @@ fn lower_function_blocks_subset<M: Module>(
 				},
 				_ => None,
 			};
+			state.number_value = state.number_values.contains(&inst.result);
+			if matches!(
+				inst.kind,
+				InstKind::Const(PyConst::None | PyConst::Bool(_) | PyConst::Str(_) | PyConst::Ellipsis)
+			) {
+				state.never_int.insert(inst.result);
+			}
 			let value = match &inst.kind {
 				InstKind::PushExcInfo { target, stack_depth, kind } => {
 					let value = exc::lower_push_exc_info(
@@ -993,6 +1060,21 @@ fn lower_function_blocks_subset<M: Module>(
 					)?;
 					current_exception_exit = previous_exception_exit;
 					value
+				},
+				InstKind::Compare { op, lhs, rhs } if branch_compare == Some(inst.result) => {
+					let truth = small_int::lower_compare_truth(
+						builder,
+						helper_refs,
+						state,
+						*op,
+						*lhs,
+						*rhs,
+						ptr_ty,
+						current_exception_exit,
+					)?;
+					state.branch_truth = Some((inst.result, truth));
+					// Only the branch reads this value, and it uses the truth.
+					builder.ins().iconst(ptr_ty, 0)
 				},
 				_ => lower_inst(
 					module,
@@ -1047,6 +1129,7 @@ pub(crate) fn declare_helper_refs<M: Module>(
 		number_binary: module.declare_func_in_func(helpers.number_binary, func),
 		number_inplace: module.declare_func_in_func(helpers.number_inplace, func),
 		is_true: module.declare_func_in_func(helpers.is_true, func),
+		small_int: module.declare_func_in_func(helpers.small_int, func),
 		contains: module.declare_func_in_func(helpers.contains, func),
 		call: module.declare_func_in_func(helpers.call, func),
 		call_ex: module.declare_func_in_func(helpers.call_ex, func),
@@ -1134,7 +1217,6 @@ pub(crate) fn declare_helper_refs<M: Module>(
 		store_global: module.declare_func_in_func(helpers.store_global, func),
 		none: module.declare_func_in_func(helpers.none, func),
 		osr_poll: module.declare_func_in_func(helpers.osr_poll, func),
-		deopt_note: module.declare_func_in_func(helpers.deopt_note, func),
 		safepoint_poll: module.declare_func_in_func(helpers.safepoint_poll, func),
 		loop_poll: module.declare_func_in_func(helpers.loop_poll, func),
 		gc_write_barrier: module.declare_func_in_func(helpers.gc_write_barrier, func),
@@ -1499,11 +1581,46 @@ pub(crate) fn lower_inst<M: Module>(
 		InstKind::LoadBuiltin(name_id) => {
 			name::lower_load_builtin(builder, helpers, names, name_id.0, ptr_ty, exception_exit)
 		},
+		InstKind::BinaryOp { op, lhs, rhs } if state.inline_ints => small_int::lower_binary(
+			builder,
+			helpers,
+			state,
+			*op,
+			*lhs,
+			*rhs,
+			ptr_ty,
+			exception_exit,
+			|builder| number::lower_binary_op(builder, helpers, state, *op, *lhs, *rhs, ptr_ty, exception_exit),
+		),
 		InstKind::BinaryOp { op, lhs, rhs } => {
 			number::lower_binary_op(builder, helpers, state, *op, *lhs, *rhs, ptr_ty, exception_exit)
 		},
+		InstKind::InplaceOp { op, lhs, rhs } if state.inline_ints => small_int::lower_binary(
+			builder,
+			helpers,
+			state,
+			*op,
+			*lhs,
+			*rhs,
+			ptr_ty,
+			exception_exit,
+			|builder| number::lower_inplace_op(builder, helpers, state, *op, *lhs, *rhs, ptr_ty, exception_exit),
+		),
 		InstKind::InplaceOp { op, lhs, rhs } => {
 			number::lower_inplace_op(builder, helpers, state, *op, *lhs, *rhs, ptr_ty, exception_exit)
+		},
+		InstKind::UnaryOp { op, operand } if state.inline_ints => {
+			small_int::lower_unary(builder, helpers, state, *op, *operand, ptr_ty, exception_exit, |builder| {
+				number::lower_unary_op(
+					builder,
+					helpers.number_unary,
+					state,
+					*op,
+					*operand,
+					ptr_ty,
+					exception_exit,
+				)
+			})
 		},
 		InstKind::UnaryOp { op, operand } => number::lower_unary_op(
 			builder,
@@ -1514,6 +1631,9 @@ pub(crate) fn lower_inst<M: Module>(
 			ptr_ty,
 			exception_exit,
 		),
+		InstKind::Compare { op, lhs, rhs } if state.inline_ints => {
+			small_int::lower_compare(builder, helpers, state, *op, *lhs, *rhs, ptr_ty, exception_exit)
+		},
 		InstKind::Compare { op, lhs, rhs } => compare::lower_compare_op(
 			builder,
 			helpers.rich_compare,
@@ -1535,16 +1655,9 @@ pub(crate) fn lower_inst<M: Module>(
 			ptr_ty,
 			exception_exit,
 		),
-		InstKind::Is { lhs, rhs, negate } => compare::lower_is_op(
-			builder,
-			helpers.const_bool,
-			state,
-			*lhs,
-			*rhs,
-			*negate,
-			ptr_ty,
-			exception_exit,
-		),
+		InstKind::Is { lhs, rhs, negate } => {
+			compare::lower_is_op(builder, helpers, state, *lhs, *rhs, *negate, ptr_ty, exception_exit)
+		},
 		InstKind::BoolTest { val } => compare::lower_bool_test_op(
 			builder,
 			helpers.is_true,
@@ -2290,14 +2403,14 @@ pub fn osr_live_values(function: &Function, header: BlockId) -> Vec<IrValue> {
 		let mut block_gen = HashSet::new();
 		let mut block_kill = HashSet::new();
 		for inst in &block.insts {
-			for operand in crate::region::inst_operands(&inst.kind) {
+			for operand in crate::operands::inst_operands(&inst.kind) {
 				if !block_kill.contains(&operand) {
 					block_gen.insert(operand);
 				}
 			}
 			block_kill.insert(inst.result);
 		}
-		for operand in crate::region::terminator_operands(&block.term) {
+		for operand in crate::operands::terminator_operands(&block.term) {
 			if !block_kill.contains(&operand) {
 				block_gen.insert(operand);
 			}
@@ -2460,6 +2573,7 @@ mod tests {
 				&mut ctx,
 				&mut fctx,
 				false,
+				CodeKind::Function,
 			)
 			.expect("function compiles");
 
@@ -2515,6 +2629,7 @@ mod tests {
 			&mut ctx,
 			&mut fctx,
 			false,
+			CodeKind::Function,
 		)
 		.expect_err("unsupported IR returns typed error")
 	}

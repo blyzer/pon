@@ -8,7 +8,7 @@ use pon_ir::ir::{NameId, Value as IrValue};
 
 use super::{
 	CodegenError, HelperFuncRefs, LowerState, NameMap, call_pyobject_helper, load_local, offset_i32,
-	store_local,
+	small_int, store_local,
 };
 
 /// Lower a Phase-A local load.
@@ -21,8 +21,21 @@ pub(crate) fn lower_load_local(
 	exception_exit: ir::Block,
 ) -> Result<ir::Value, CodegenError> {
 	let value = load_local(builder, state, slot)?;
-	if state.bound_params.get(slot as usize).copied().unwrap_or(false) {
+	// An inline path may have put a tagged int where only number operations
+	// expect one.
+	let as_it_is =
+		!state.inline_ints || state.number_value || !state.stored_locals.contains(&slot);
+	if as_it_is && state.bound_params.get(slot as usize).copied().unwrap_or(false) {
 		return Ok(value);
+	}
+	if state.number_value {
+		return Ok(small_int::lower_load_local(
+			builder,
+			helpers.load_local,
+			value,
+			ptr_ty,
+			exception_exit,
+		));
 	}
 	Ok(call_pyobject_helper(builder, helpers.load_local, &[value], ptr_ty, exception_exit))
 }

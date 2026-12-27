@@ -68,6 +68,27 @@ pub unsafe extern "C" fn pon_const_bigint(ptr: *const u8, len: usize) -> *mut Py
 	})
 }
 
+/// The tagged form of an `int` that has one, and NULL for any other object. It
+/// never sets an exception.
+///
+/// TAG-OK: a tagged int is returned as it is.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pon_small_int(object: *mut PyObject) -> *mut PyObject {
+	if crate::tag::is_small_int(object) {
+		return object;
+	}
+	if !crate::tag::is_heap(object) || object.is_null() || !unsafe { super::is_boxed_int(object) } {
+		return core::ptr::null_mut();
+	}
+	// An int too wide for this field has zero in it.
+	match unsafe { (*object.cast::<crate::object::PyLong>()).value } {
+		0 => unsafe { int::to_exact_inline_i64(object) },
+		value => Some(value),
+	}
+	.and_then(crate::tag::try_tag_small_int)
+	.unwrap_or(core::ptr::null_mut())
+}
+
 /// Dispatches a Python binary operation and returns NULL with the current
 /// exception set on error.
 ///

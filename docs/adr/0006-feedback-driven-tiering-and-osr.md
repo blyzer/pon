@@ -6,7 +6,7 @@
 ## Context
 
 Pon's runtime contains function and loop hotness probes, feedback cells, and a
-function dispatch state. The JIT registers a backend hook, compiles typed
+function dispatch state. The JIT registers a backend hook, compiles hot
 functions, and can install an OSR entry for a hot loop. The shared baseline
 path remains the execution fallback. The implementation establishes this
 boundary; the available history does not preserve a complete written
@@ -49,7 +49,7 @@ comparison of the original alternatives.
 - `pon-jit/src/tierup.rs` owns the compile queue, background worker, feedback
   snapshot, installation, OSR compiler entry, and tier-up tests.
 - `pon-codegen/src/baseline/control.rs` emits loop polls and OSR state
-  transfers; `pon-codegen/src/optimizing.rs` lowers the typed path.
+  transfers; `pon-codegen/src/baseline/small_int.rs` holds its inline paths.
 - The [JIT-tiering contract](../contracts/jit-tiering.md) records current
   invariants; the [tier-up/OSR design](../designs/jit-tiering-osr.md) maps the
   lifecycle and code seams.

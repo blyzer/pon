@@ -34,8 +34,8 @@
 ### Code generation and execution
 
 - `pon-codegen/src/baseline.rs` and `baseline/*.rs`: boxed tier-0 lowering.
-- `pon-codegen/src/optimizing.rs`, `infer.rs`, and `region.rs`: type feedback,
-  regions, and optimized tier lowering.
+- `pon-codegen/src/baseline/small_int.rs` and `optimizing.rs`: the inline
+  small-int paths of the optimizing tier, and which functions get them.
 - `pon-jit/src/tierup.rs`: hotness probes, background compilation, dispatch,
   and on-stack replacement.
 - `pon-aot/src/reachable.rs`: discovers modules/functions needed by an AoT
