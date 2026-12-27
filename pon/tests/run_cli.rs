@@ -1607,6 +1607,10 @@ print("ok")
 /// Runs `source` with pon in a fresh directory and requires a clean exit.
 #[cfg(unix)]
 fn assert_script_passes(tag: &str, source: &str) {
+	assert_script_passes_with(tag, source, &[]);
+}
+
+fn assert_script_passes_with(tag: &str, source: &str, variables: &[(&str, &str)]) {
 	let dir = TempDir::new(tag);
 	let script = dir.path().join("check.py");
 	fs::write(&script, source).unwrap();
@@ -1614,6 +1618,7 @@ fn assert_script_passes(tag: &str, source: &str) {
 		.arg("run")
 		.arg(&script)
 		.current_dir(dir.path())
+		.envs(variables.iter().copied())
 		.output()
 		.unwrap();
 	assert!(
@@ -1622,6 +1627,120 @@ fn assert_script_passes(tag: &str, source: &str) {
 		output.status,
 		String::from_utf8_lossy(&output.stdout),
 		String::from_utf8_lossy(&output.stderr)
+	);
+}
+
+#[test]
+fn handlers_still_catch_errors_after_many_calls() {
+	const SOURCE: &str = r#"
+import time
+
+def convert(number, text):
+    result = number + 1
+    try: result += int(text)
+    except ValueError: return result
+    return result * 2
+def nested(number, divisor):
+    result = number + 1
+    try:
+        try: result += number // divisor
+        except KeyError: return 'wrong handler'
+    except ZeroDivisionError: result += 100
+    return result
+def in_loop(number, divisor):
+    total = 0
+    for i in range(5):
+        try: total += number // (divisor + i)
+        except ZeroDivisionError:
+            total += 1000
+            continue
+        total += 1
+    return total
+def finishes(number, divisor):
+    steps = []
+    try: steps.append(number // divisor)
+    except ZeroDivisionError: steps.append('except')
+    finally: steps.append(number + 1)
+    return steps
+class Suppress:
+    def __enter__(self): return self
+    def __exit__(self, kind, error, traceback): return kind is not None
+def suppressed(number, divisor):
+    with Suppress():
+        number += 1
+        number //= divisor
+        number += 10
+    return number
+def deleted(number, keep):
+    try:
+        if not keep: del number
+        return number + 1
+    except UnboundLocalError: return 'unbound'
+def unassigned(number, keep):
+    if keep: other = number
+    try: return other + 1
+    except UnboundLocalError: return 'unbound'
+
+for function, good, bad, expected in [
+    (convert, (7, '3'), (7, 'x'), 8),
+    (nested, (7, 3), (7, 0), 108),
+    (in_loop, (7, 3), (7, 0), 1017),
+    (finishes, (7, 3), (7, 0), ['except', 8]),
+    (suppressed, (7, 3), (7, 0), 8),
+    (deleted, (7, 3), (7, 0), 'unbound'),
+    (unassigned, (7, 3), (7, 0), 'unbound'),
+]:
+    assert function(*bad) == expected, ('cold', function.__name__)
+    for _ in range(300): function(*good)
+    # The optimized code is compiled on another thread.
+    time.sleep(0.1)
+    for _ in range(300):
+        assert function(*bad) == expected, ('hot', function.__name__)
+"#;
+	assert_script_passes("pon-hot-handlers", SOURCE);
+	// The optimizing tier must leave these functions alone.
+	assert_script_passes_with("pon-hot-handlers-opt", SOURCE, &[("PON_OPTIMIZE", "1")]);
+}
+
+#[test]
+fn ordinary_code_does_the_same_after_many_calls() {
+	assert_script_passes(
+		"pon-hot-code",
+		r#"
+import time
+def count_down(n):
+    while n > 0: n = n - 1
+    return n
+def less(a, b): return a < b
+def negated(a): return not a
+def add_then_divide(a, b):
+    a = a + 1
+    5 % b
+    return a
+def branch(n):
+    x = 0
+    if n < 0: x = 1.5
+    return x
+def last(n):
+    for i in range(n): pass
+    return i
+def range(n): return [10, 20]
+def own_range():
+    total = 0
+    for i in range(3): total = total + i
+    return total
+def result(function, args):
+    try: return repr(function(*args))
+    except Exception as error: return type(error).__name__
+cases = [(count_down, (0,), (3,)), (less, (1, 2), (2, 1)), (negated, (1,), (0,)),
+         (add_then_divide, (3, 2), (1, 2.0)), (branch, (1,), (-1,)), (own_range, (), ())]
+for function, usual, other in cases:
+    before = [result(function, usual), result(function, other)]
+    for _ in [0] * 300: function(*usual)
+    time.sleep(0.05)
+    for _ in [0] * 300: function(*usual)
+    assert [result(function, usual), result(function, other)] == before, function.__name__
+"#,
 	);
 }
 

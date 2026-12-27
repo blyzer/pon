@@ -189,7 +189,7 @@ struct BuildArgs {
 	/// Permit dynamic constructs the AoT backend rejects by default
 	#[arg(long)]
 	allow_dynamic: bool,
-	/// Enable optimization
+	/// Enable optimization (experimental: also needs PON_OPTIMIZE=1)
 	#[arg(long)]
 	opt:           bool,
 	/// Cross-compilation target triple

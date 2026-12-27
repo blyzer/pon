@@ -92,6 +92,19 @@ pub fn compile_ir_module<M: ClifModule>(
 	Ok(func_ids)
 }
 
+/// Whether the optimizing tier may compile anything: only if `PON_OPTIMIZE` is
+/// set to something other than `0`.
+///
+/// It is off by default because it is known to change what programs do: it
+/// can lose assignments, run them twice, and turn `bool` results into `int`.
+#[must_use]
+pub fn optimizing_tier_enabled() -> bool {
+	static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+		std::env::var_os("PON_OPTIMIZE").is_some_and(|value| !value.is_empty() && value != "0")
+	});
+	*ENABLED
+}
+
 /// Compile typed IR through the Phase-D optimizing entry point.
 ///
 /// Functions with a typed region that the optimizing lowerer can currently
@@ -379,6 +392,43 @@ mod tests {
 
 		fn define_data(&mut self, id: DataId, data: &DataDescription) -> ModuleResult<()> {
 			self.module.define_data(id, data)
+		}
+	}
+
+	/// The optimizing tier has no route from an error to a handler.
+	#[test]
+	fn functions_with_handlers_stay_on_the_baseline() {
+		let source = "
+def plain(n):
+    while n < 9:
+        n = n + 1
+    return 'text'
+def tries(n):
+    while n < 9:
+        n = n + 1
+    try: return open(n)
+    except OSError: return 'text'
+def finishes(n):
+    while n < 9:
+        n = n + 1
+    try: return open(n)
+    finally: n = 0
+def manages(n, lock):
+    while n < 9:
+        n = n + 1
+    with lock: return 'text'
+";
+		let mut program = pon_ir::lower_source(source).expect("valid source");
+		infer_module_types(&mut program, &ModuleAnnotations::default());
+		for (name, planned) in
+			[("plain", true), ("tries", false), ("finishes", false), ("manages", false)]
+		{
+			let functions = &program.functions;
+			let function = functions
+				.iter()
+				.find(|function| function.name == name)
+				.expect("function");
+			assert_eq!(plan_function(function).is_some(), planned, "{name}");
 		}
 	}
 
