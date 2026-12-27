@@ -83,8 +83,8 @@ pub unsafe extern "C" fn finalize_frozenset(object: *mut u8) {
 		return;
 	}
 	let set = unsafe { &mut *object.cast::<PyFrozenSet>() };
-	unsafe { ptr::drop_in_place(ptr::addr_of_mut!(set.entries)) };
-	unsafe { ptr::drop_in_place(ptr::addr_of_mut!(set.buckets)) };
+	set.entries = Vec::new();
+	set.buckets = Vec::new();
 }
 
 /// Initializes a freshly allocated frozenset from already unique entries.

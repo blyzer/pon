@@ -270,14 +270,15 @@ pub unsafe extern "C" fn trace_dict(object: *mut u8, visitor: &mut dyn FnMut(*mu
 	}
 }
 
-/// Drops dictionary-owned Rust storage.
+/// Drops dictionary-owned Rust storage. Left empty, because a stale stack word
+/// can make a later cycle trace the block.
 pub unsafe extern "C" fn finalize_dict(object: *mut u8) {
 	if object.is_null() {
 		return;
 	}
 	let dict = unsafe { &mut *object.cast::<PyDict>() };
-	unsafe { ptr::drop_in_place(ptr::addr_of_mut!(dict.entries)) };
-	unsafe { ptr::drop_in_place(ptr::addr_of_mut!(dict.buckets)) };
+	dict.entries = Vec::new();
+	dict.buckets = Vec::new();
 }
 
 /// Traces the dictionary retained by an iterator.
@@ -2096,10 +2097,8 @@ pub unsafe extern "C" fn finalize_dict_subclass_instance(object: *mut u8) {
 	}
 	unsafe { crate::types::weakref::finalize_heap_instance(object) };
 	let storage = unsafe { &mut (*object.cast::<PyDictSubclassInstance>()).storage };
-	unsafe {
-		ptr::drop_in_place(ptr::addr_of_mut!(storage.entries));
-		ptr::drop_in_place(ptr::addr_of_mut!(storage.buckets));
-	}
+	storage.entries = Vec::new();
+	storage.buckets = Vec::new();
 }
 
 const _: () = {

@@ -111,6 +111,11 @@ unsafe extern "C" fn trace_file(object: *mut u8, visitor: &mut dyn FnMut(*mut u8
 	if object.is_null() {
 		return;
 	}
+	// `finalize_file` clears the type, and a stale stack word can still make a
+	// later cycle trace the block.
+	if unsafe { (*object.cast::<PyObject>()).ob_type }.is_null() {
+		return;
+	}
 	let file = unsafe { &*object.cast::<PyNativeFile>() };
 	for &value in file.attrs.values() {
 		if !value.is_null() {
@@ -130,7 +135,10 @@ unsafe extern "C" fn finalize_file(object: *mut u8) {
 			let _ = handle.into_raw_fd();
 		}
 	}
-	unsafe { ptr::drop_in_place(object.cast::<PyNativeFile>()) };
+	unsafe {
+		ptr::drop_in_place(object.cast::<PyNativeFile>());
+		(*object.cast::<PyObject>()).ob_type = ptr::null();
+	}
 }
 
 fn alloc_native_file(value: PyNativeFile) -> *mut PyObject {
