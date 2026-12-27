@@ -55,7 +55,7 @@ pon-gc       (Green Tea garbage collector)
 
 **Object model:** CPython's heap object layout minus the refcount header. Errors cross the ABI as NULL sentinels, not unwinding. Integers are arbitrary-precision (`num-bigint` behind `PyLong`); a tagged small-int fast path is landing in the typed tier.
 
-**Tiering:** tier-0 compiles everything boxed with no type feedback and is the correctness baseline (`PON_TIER0_ONLY=1` forces it). Runtime helpers feed `FeedbackCell` type profiles from the first execution; hot functions recompile on a background thread and running loops enter the optimized code via on-stack replacement.
+**Tiering:** tier-0 compiles everything boxed with no type feedback and is the correctness baseline. The optimizing tier is experimental and off by default, because it still miscompiles some ordinary code; `PON_OPTIMIZE=1` turns it on, also for `pon build --opt`. Runtime helpers feed `FeedbackCell` type profiles from the first execution; with it on, hot functions recompile on a background thread and running loops enter the optimized code via on-stack replacement.
 
 **GC:** the Green Tea collector owns all Python objects. Tier-0 uses conservative stack scanning with a register-flush trampoline at safepoints; the typed tier upgrades to precise Cranelift user stack maps.
 

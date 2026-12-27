@@ -314,7 +314,7 @@ impl Drop for TierUpDriver {
 pub fn register_runtime_hook(driver: &mut TierUpDriver) {
 	ACTIVE_DRIVER.store(driver as *mut TierUpDriver, Ordering::Release);
 	unsafe { pon_tierup_set_root_hook((tierup_pin_roots as *const ()).cast_mut()) };
-	if std::env::var_os("PON_TIER0_ONLY").is_some() {
+	if std::env::var_os("PON_TIER0_ONLY").is_some() || !pon_codegen::optimizing_tier_enabled() {
 		unsafe { pon_tierup_set_hook(ptr::null_mut()) };
 	} else {
 		unsafe { pon_tierup_set_hook((tierup_hook as *const ()).cast_mut()) };

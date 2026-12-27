@@ -21,7 +21,7 @@ pub struct BuildOptions {
 	pub out_path:      PathBuf,
 	/// Permit runtime dynamic-code support in the produced executable.
 	pub allow_dynamic: bool,
-	/// Enable typed AoT optimizations once Phase D wires the typed tier.
+	/// Enable typed AoT optimizations, if `PON_OPTIMIZE` allows them.
 	pub opt:           bool,
 	/// Target triple to compile for. `None` targets the current host.
 	pub target:        Option<Triple>,
@@ -68,7 +68,11 @@ pub fn build(entry_path: &Path, opts: &BuildOptions) -> anyhow::Result<PathBuf> 
 			skip.module_name, skip.reason
 		);
 	}
-	if opts.opt {
+	let optimize = opts.opt && pon_codegen::optimizing_tier_enabled();
+	if opts.opt && !optimize {
+		eprintln!("pon: note: `--opt` has no effect unless PON_OPTIMIZE=1 is set");
+	}
+	if optimize {
 		prepare_optimized_modules(&mut reachability.units);
 	}
 	let requires_dynamic_runtime = reachability.requires_dynamic_runtime;
@@ -93,7 +97,7 @@ pub fn build(entry_path: &Path, opts: &BuildOptions) -> anyhow::Result<PathBuf> 
 		let mut unit_object = object_module::new_object_module(isa, &format!("pon_unit_{index}"))?;
 		let mut unit_ctx = unit_object.make_context();
 		let mut unit_fctx = FunctionBuilderContext::new();
-		let compiled = if opts.opt {
+		let compiled = if optimize {
 			pon_codegen::compile_optimized_ir_module(
 				&mut unit_object,
 				&unit.module,
@@ -154,7 +158,7 @@ pub fn build(entry_path: &Path, opts: &BuildOptions) -> anyhow::Result<PathBuf> 
 	let mut ctx = module.make_context();
 	let mut fctx = FunctionBuilderContext::new();
 
-	let func_ids = if opts.opt {
+	let func_ids = if optimize {
 		pon_codegen::compile_optimized_ir_module(
 			&mut module,
 			&entry_module,

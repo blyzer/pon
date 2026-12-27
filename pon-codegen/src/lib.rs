@@ -92,6 +92,19 @@ pub fn compile_ir_module<M: ClifModule>(
 	Ok(func_ids)
 }
 
+/// Whether the optimizing tier may compile anything: only if `PON_OPTIMIZE` is
+/// set to something other than `0`.
+///
+/// It is off by default because it is known to change what programs do: it
+/// can lose assignments, run them twice, and turn `bool` results into `int`.
+#[must_use]
+pub fn optimizing_tier_enabled() -> bool {
+	static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+		std::env::var_os("PON_OPTIMIZE").is_some_and(|value| !value.is_empty() && value != "0")
+	});
+	*ENABLED
+}
+
 /// Compile typed IR through the Phase-D optimizing entry point.
 ///
 /// Functions with a typed region that the optimizing lowerer can currently

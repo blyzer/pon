@@ -10,7 +10,7 @@ a performance report. The runtime and JIT source remain authoritative. See
 ```mermaid
 flowchart TD
     T0[Tier-0 function call or loop backedge] --> H[Runtime increments hotness]
-    H --> Q{Threshold crossed and hook installed?}
+    H --> Q{"Threshold crossed and hook installed (PON_OPTIMIZE)?"}
     Q -->|No| T0
     Q -->|Yes| C[CAS function state to queued]
     C --> P[Snapshot feedback, pin function, capture IR identity]
