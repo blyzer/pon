@@ -1,0 +1,24 @@
+--- a/pon-gc/src/lib.rs
++++ b/pon-gc/src/lib.rs
+@@ -746,10 +746,6 @@
+ 		}
+ 
+ 		drain_marks(&mut state);
+-		// Measured before the finalizer wave below marks dead objects too.
+-		self
+-			.reachable_bytes
+-			.store(state.marked_bytes(), Ordering::Relaxed);
+ 
+ 		// Finalization-deferred-free: an unreached allocation whose type
+ 		// carries a not-yet-run finalizer is resurrected for THIS cycle as a
+@@ -772,6 +768,10 @@
+ 			mark_pointer(&mut state, entry.start.as_ptr());
+ 		}
+ 		drain_marks(&mut state);
++		// Measured before the second finalizer pass marks dead objects too.
++		self
++			.reachable_bytes
++			.store(state.marked_bytes(), Ordering::Relaxed);
+ 		pending.retain(|entry| !entry.young);
+ 		pending.append(&mut state.collect_pending_finalizers(false));
+ 		if !pending.is_empty() {

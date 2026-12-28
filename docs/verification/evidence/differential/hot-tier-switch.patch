@@ -1,0 +1,84 @@
+diff --git a/pon-jit/src/tierup.rs b/pon-jit/src/tierup.rs
+index ddf4640..6d80ff3 100644
+--- a/pon-jit/src/tierup.rs
++++ b/pon-jit/src/tierup.rs
+@@ -435,7 +435,17 @@ fn process_request(
+ 		CompileReason::Call => Err(error),
+ 	});
+ 	match compile_result {
+-		Ok(compilation) => install_compilation(shared, key, function_ref, compilation),
++		Ok(compilation) => {
++			// Test only: one line per optimized function.
++			if let Some(path) = std::env::var_os("PON_TIER_LOG") {
++				use std::io::Write;
++				let name = &ir_module.functions[record.function_index].name;
++				if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
++					let _ = file.write_all(format!("{:?} {name:?}\n", request.reason).as_bytes());
++				}
++			}
++			install_compilation(shared, key, function_ref, compilation);
++		},
+ 		Err(error) => {
+ 			log_compile_disable_once(record.function_index, request.reason, &error);
+ 			disable_queued(function_ref);
+diff --git a/pon-runtime/src/abi.rs b/pon-runtime/src/abi.rs
+index 2edfcdd..6ad9126 100644
+--- a/pon-runtime/src/abi.rs
++++ b/pon-runtime/src/abi.rs
+@@ -91,6 +91,18 @@ pub const TIER1_DEFERRED_CALL_THRESHOLD: u32 = 16;
+ /// Loop back-edge hotness threshold for the runtime-side tier-up probe.
+ pub const TIER1_LOOP_THRESHOLD: u32 = 10_000;
+ 
++/// Test only: the thresholds, unless `PON_TIER_CALLS` and `PON_TIER_LOOPS`
++/// give others.
++fn tier_thresholds() -> (u32, u32) {
++	static THRESHOLDS: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
++	let read = |name, default| {
++		std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default)
++	};
++	*THRESHOLDS.get_or_init(|| {
++		(read("PON_TIER_CALLS", TIER1_CALL_THRESHOLD), read("PON_TIER_LOOPS", TIER1_LOOP_THRESHOLD))
++	})
++}
++
+ /// Runtime-to-tier-up backend hook.  The concrete installer lives outside
+ /// `pon-runtime`; the runtime calls through this pointer only after
+ /// CAS-queuing.
+@@ -5557,9 +5569,9 @@ fn maybe_queue_tierup(function: *mut PyFunction, reason: u32) {
+ 				.is_ok(),
+ 			TIER_STATE_DEFERRED
+ 				if function_ref.hotness.load(Ordering::Acquire)
+-					>= backed_off_threshold(TIER1_DEFERRED_CALL_THRESHOLD, function_ref)
++					>= backed_off_threshold(tier_thresholds().0, function_ref)
+ 					|| function_ref.loop_hotness.load(Ordering::Acquire)
+-						>= backed_off_threshold(TIER1_LOOP_THRESHOLD, function_ref) =>
++						>= backed_off_threshold(tier_thresholds().1, function_ref) =>
+ 			{
+ 				function_ref
+ 					.tier_state
+@@ -5622,9 +5634,9 @@ pub unsafe extern "C" fn pon_tierup_bump_call(function: *mut PyFunction) {
+ 	let function_ref = unsafe { &*function };
+ 	let hotness = bump_saturating(&function_ref.hotness);
+ 	match function_ref.tier_state.load(Ordering::Acquire) {
+-		TIER_STATE_TIER0 if hotness >= TIER1_CALL_THRESHOLD => maybe_queue_tierup(function, 0),
++		TIER_STATE_TIER0 if hotness >= tier_thresholds().0 => maybe_queue_tierup(function, 0),
+ 		TIER_STATE_DEFERRED
+-			if hotness >= backed_off_threshold(TIER1_DEFERRED_CALL_THRESHOLD, function_ref) =>
++			if hotness >= backed_off_threshold(tier_thresholds().0, function_ref) =>
+ 		{
+ 			maybe_queue_tierup(function, 0);
+ 		},
+@@ -5644,11 +5656,11 @@ pub unsafe extern "C" fn pon_osr_poll(loop_header: u32) -> *const u8 {
+ 	let function_ref = unsafe { &*function };
+ 	let hotness = bump_saturating(&function_ref.loop_hotness);
+ 	match function_ref.tier_state.load(Ordering::Acquire) {
+-		TIER_STATE_TIER0 if hotness >= TIER1_LOOP_THRESHOLD => {
++		TIER_STATE_TIER0 if hotness >= tier_thresholds().1 => {
+ 			maybe_queue_tierup(function, loop_header.saturating_add(1));
+ 		},
+ 		TIER_STATE_DEFERRED
+-			if hotness >= backed_off_threshold(TIER1_LOOP_THRESHOLD, function_ref) =>
++			if hotness >= backed_off_threshold(tier_thresholds().1, function_ref) =>
+ 		{
+ 			maybe_queue_tierup(function, loop_header.saturating_add(1));
+ 		},

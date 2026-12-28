@@ -1,0 +1,13 @@
+--- a/pon-runtime/src/abi/exc.rs
++++ b/pon-runtime/src/abi/exc.rs
+@@ -1268,9 +1268,7 @@
+ 		// implicit-context display (PEP 409).
+ 		exception.suppress_context = true;
+ 	}
+-	if !context.is_null()
+-		&& !core::ptr::eq(context, exception as *mut PyBaseException as *mut PyObject)
+-	{
++	if !context.is_null() {
+ 		exception.context = context;
+ 	}
+ }

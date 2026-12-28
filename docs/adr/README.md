@@ -43,3 +43,5 @@ superseded and link both records rather than silently rewriting history.
 | [0004 — Ratcheted differential conformance](0004-ratcheted-differential-conformance.md) | Accepted, retrospective | Use pinned CPython differential evidence and separate ratcheted JIT/AoT floors. |
 | [0005 — Tagged immediate integers](0005-tagged-immediate-integers.md) | Accepted, retrospective | Keep the signed 63-bit immediate representation within Pon's pointer-shaped value/helper ABI. |
 | [0006 — Feedback-driven tiering and OSR](0006-feedback-driven-tiering-and-osr.md) | Accepted, retrospective | Keep runtime-owned tier state and hotness separate from JIT-owned optimization and code lifetime. |
+| [0007 — Layered verification](0007-layered-verification.md) | Proposed | Complete the existing checks in five tiers; verification tools stay development-only. |
+| [0008 — Collector and memory-safety verification](0008-collector-and-memory-safety-verification.md) | Proposed | Force collections on every pull request, test the shipped collector, and run AddressSanitizer weekly. |

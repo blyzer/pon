@@ -24,6 +24,8 @@ proposed work. Use this authority order when records disagree:
   and their rationale, with ADR authoring and retrospective-record rules.
 - [Designs](designs/) — implementation-oriented proposals and comparative
   assessments.
+- [Verification study](verification/README.md) — proposed checks for the
+  runtime, their measured cost, known defects, and the work that follows.
 - [Contracts](contracts/) — current public and runtime-facing contracts.
 - [Native OS/POSIX contract](contracts/native-os-posix.md) and
   [implementation map](designs/native-os-posix.md) — host filesystem/process

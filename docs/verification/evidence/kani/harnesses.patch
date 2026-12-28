@@ -1,0 +1,1014 @@
+diff --git a/pon-gc/src/exhaustive.rs b/pon-gc/src/exhaustive.rs
+new file mode 100644
+index 0000000..35eb2a3
+--- /dev/null
++++ b/pon-gc/src/exhaustive.rs
+@@ -0,0 +1,40 @@
++//! `alloc_small` over every state of a span with four slots.
++
++use super::*;
++
++#[test]
++fn exhaustive_alloc_small() {
++	const COUNT: u32 = 4;
++	let begin = std::time::Instant::now();
++	let mut cases = 0;
++	for watermark in 0..=COUNT {
++		for bits in 0..(1u64 << watermark).min(0b1111) {
++			cases += 1;
++			let mut memory = [0u128; COUNT as usize];
++			memory[..watermark as usize].fill(u128::MAX);
++			let base = memory.as_mut_ptr().expose_provenance();
++			let mut span = Span::new(0);
++			let real_base = std::mem::replace(&mut span.base, base);
++			span.nelems = COUNT;
++			span.alloc_bits = Box::new([bits]);
++			span.zeroed_watermark = watermark;
++			let mut state = HeapState::new();
++			state.spans.push(Some(span));
++			state.open_span[0] = Some(0);
++
++			let (raw, _) = state.alloc_small(16, TypeId(1), false);
++
++			let slot = ((raw.addr() - base) / 16) as u32;
++			let span = state.spans[0].as_mut().unwrap();
++			let shown = format!("case {cases}: watermark {watermark}, used {bits:#06b}");
++			assert!(slot < COUNT && bits & (1 << slot) == 0, "{shown}");
++			assert!(unsafe { *raw.cast::<u128>() } == 0, "{shown}: slot {slot} is not zeroed");
++			for fresh in span.zeroed_watermark..COUNT {
++				assert!(!bit_get(&span.alloc_bits, fresh), "{shown}: used slot {fresh} counts as fresh");
++			}
++			span.base = real_base;
++			unsafe { dealloc(real_base as *mut u8, span_layout()) };
++		}
++	}
++	eprintln!("alloc_small: {cases} cases in {:?}", begin.elapsed());
++}
+diff --git a/pon-gc/src/kani_proofs.rs b/pon-gc/src/kani_proofs.rs
+new file mode 100644
+index 0000000..4f19053
+--- /dev/null
++++ b/pon-gc/src/kani_proofs.rs
+@@ -0,0 +1,168 @@
++//! Bounded proofs of the slot and address-index helpers.
++
++use super::*;
++
++/// Slots per span here. Real spans have 64 to 4096; the word loop and the tail
++/// mask are the same code.
++const SLOTS: u32 = 70;
++
++fn no_poison() -> bool {
++	false
++}
++
++fn span(base: usize, elem_size: u32, nelems: u32, alloc_bits: Box<[u64]>) -> Span {
++	let words = alloc_bits.len();
++	Span {
++		base,
++		elem_size,
++		nelems,
++		class: 0,
++		on_queue: false,
++		live_count: 0,
++		free_hint: 0,
++		zeroed_watermark: 0,
++		alloc_bits,
++		mark_bits: vec![0; words].into_boxed_slice(),
++		scan_bits: vec![0; words].into_boxed_slice(),
++		young_bits: vec![0; words].into_boxed_slice(),
++		finalized_bits: vec![0; words].into_boxed_slice(),
++		type_ids: vec![0; nelems as usize].into_boxed_slice(),
++	}
++}
++
++fn state(spans: Vec<Option<Span>>) -> HeapState {
++	HeapState {
++		types: Vec::new(),
++		code_finalizers: Vec::new(),
++		spans,
++		span_slots_free: Vec::new(),
++		span_base_index: Vec::new(),
++		open_span: [None; NUM_SIZE_CLASSES],
++		partial_spans: Vec::new(),
++		large: Vec::new(),
++		large_index: Vec::new(),
++		large_index_dirty: false,
++		span_queue: VecDeque::new(),
++		large_queue: VecDeque::new(),
++		scan_buffer: Vec::new(),
++		pending_finalizer_roots: Vec::new(),
++	}
++}
++
++/// G1: `find_free_slot` returns the lowest free slot from the hint's word on,
++/// inside the span, for every bitmap, slot count and hint.
++#[kani::proof]
++#[kani::unwind(4)]
++fn g1_find_free_slot() {
++	let nelems: u32 = kani::any_where(|&n| n > 64 && n <= 128);
++	let bits: [u64; 2] = kani::any();
++	let mut span = span(0, 16, 1, Box::new(bits));
++	span.nelems = nelems;
++	span.free_hint = kani::any_where(|&hint| hint < nelems);
++	let first = span.free_hint / 64 * 64;
++	let any_slot: u32 = kani::any_where(|&slot| slot >= first && slot < nelems);
++	match span.find_free_slot() {
++		Some(slot) => {
++			assert!(slot < nelems);
++			assert!(!bit_get(&bits, slot));
++			assert!(any_slot >= slot || bit_get(&bits, any_slot));
++		},
++		None => assert!(bit_get(&bits, any_slot)),
++	}
++}
++
++/// G2: `alloc_small` returns a free slot and leaves only slots that were never
++/// allocated above the watermark. The zeroing itself is not checked: Kani raised
++/// a false alarm for it on correct code, and the cause was not found.
++#[kani::proof]
++#[kani::unwind(6)]
++fn g2_alloc_small_keeps_the_watermark() {
++	const COUNT: u32 = 4;
++	let mut memory = [0u128; COUNT as usize];
++	let base = memory.as_mut_ptr().expose_provenance();
++	let bits: u64 = kani::any();
++	let watermark: u32 = kani::any_where(|&mark| mark <= COUNT);
++	let fresh = kani::any_where(|&slot| slot < COUNT);
++	kani::assume(bits >> watermark == 0 && bits & 0b1111 != 0b1111);
++	let mut span = span(base, 16, COUNT, Box::new([bits]));
++	span.zeroed_watermark = watermark;
++	let mut state = state(vec![Some(span)]);
++	state.open_span[0] = Some(0);
++
++	let (raw, size) = state.alloc_small(16, TypeId(1), false);
++
++	let slot = ((raw.addr() - base) / 16) as u32;
++	assert!(size == 16 && slot < COUNT && raw.addr() == base + slot as usize * 16);
++	assert!(bits & (1 << slot) == 0, "the slot was in use");
++	let span = state.spans[0].as_ref().unwrap();
++	assert!(bit_get(&span.alloc_bits, slot));
++	if fresh >= span.zeroed_watermark {
++		assert!(!bit_get(&span.alloc_bits, fresh), "a used slot counts as fresh");
++	}
++}
++
++/// G3: after a sweep, a pointer into a surviving large object still resolves to
++/// that object, and one into a freed object does not. Which object dies is
++/// fixed: with a symbolic number of survivors, the sort in the index does not
++/// finish.
++#[kani::proof]
++#[kani::unwind(6)]
++#[kani::stub(poison_enabled, no_poison)]
++fn g3_large_objects_resolve_after_sweep() {
++	const COUNT: usize = 2;
++	let mut blocks = [[0u128; 2]; COUNT];
++	let mut state = state(Vec::new());
++	let keep = [false, true];
++	for (index, block) in blocks.iter_mut().enumerate() {
++		state.large.push(LargeObject {
++			start:     NonNull::new(block.as_mut_ptr().cast()).unwrap(),
++			size:      32,
++			type_id:   0,
++			color:     if keep[index] { MarkColor::Black } else { MarkColor::White },
++			young:     false,
++			finalized: false,
++		});
++	}
++	state.large_index_dirty = true;
++	state.prepare_large_index();
++
++	let (detached, _) = state.sweep();
++
++	let chosen: usize = kani::any_where(|&index| index < COUNT);
++	let offset: usize = kani::any_where(|&offset| offset < 32);
++	let start = blocks[chosen].as_mut_ptr().cast::<u8>();
++	let found = state.classify_pointer(start.wrapping_add(offset));
++	assert!(found == keep[chosen].then_some(start));
++	assert!(detached.len() == keep.iter().filter(|&&keep| !keep).count());
++}
++
++/// G4: the bitmap part of a sweep. Marked and young slots survive, the counters
++/// match, and the per-cycle bits are cleared.
++#[kani::proof]
++#[kani::unwind(4)]
++#[kani::stub(poison_enabled, no_poison)]
++fn g4_sweep_bitmaps() {
++	let alloc: [u64; 2] = kani::any();
++	let tail = (1u64 << (SLOTS - 64)) - 1;
++	kani::assume(alloc[1] & !tail == 0);
++	let mut span = span(SPAN_BYTES, 16, 1, Box::new(alloc));
++	span.nelems = SLOTS;
++	let mark: [u64; 2] = kani::any();
++	let young: [u64; 2] = kani::any();
++	kani::assume(mark[0] & !alloc[0] == 0 && mark[1] & !alloc[1] == 0);
++	span.mark_bits = Box::new(mark);
++	span.young_bits = Box::new(young);
++	let mut state = state(vec![Some(span)]);
++	state.partial_spans = vec![Vec::new()];
++
++	let (detached, reclaimed) = state.sweep();
++
++	let span = state.spans[0].as_ref().unwrap();
++	let slot: u32 = kani::any_where(|&slot| slot < SLOTS);
++	let survives = bit_get(&alloc, slot) && (bit_get(&mark, slot) || bit_get(&young, slot));
++	assert!(bit_get(&span.alloc_bits, slot) == survives);
++	assert!(!bit_get(&span.mark_bits, slot) && !bit_get(&span.young_bits, slot));
++	assert!(detached.is_empty() && span.free_hint == 0);
++	let before = alloc[0].count_ones() + alloc[1].count_ones();
++	assert!(reclaimed == (before - span.live_count) as usize * 16);
++}
+diff --git a/pon-gc/src/lib.rs b/pon-gc/src/lib.rs
+index 87c2e43..76f4e23 100644
+--- a/pon-gc/src/lib.rs
++++ b/pon-gc/src/lib.rs
+@@ -2695,3 +2695,9 @@ mod tests {
+ 		assert_eq!(recorded, vec![0x1000, 0x2000], "heap pointers only, in slot order");
+ 	}
+ }
++
++#[cfg(kani)]
++mod kani_proofs;
++
++#[cfg(test)]
++mod exhaustive;
+diff --git a/pon-runtime/src/abi/exc.rs b/pon-runtime/src/abi/exc.rs
+index 3a18410..ac6c541 100644
+--- a/pon-runtime/src/abi/exc.rs
++++ b/pon-runtime/src/abi/exc.rs
+@@ -2735,3 +2735,6 @@ mod tests {
+ 		}
+ 	}
+ }
++
++#[cfg(kani)]
++mod kani_proofs;
+diff --git a/pon-runtime/src/abi/exc/kani_proofs.rs b/pon-runtime/src/abi/exc/kani_proofs.rs
+new file mode 100644
+index 0000000..0ea4b79
+--- /dev/null
++++ b/pon-runtime/src/abi/exc/kani_proofs.rs
+@@ -0,0 +1,38 @@
++//! Proof about the links that `raise` sets.
++
++use super::*;
++
++static mut CONTEXT: *mut PyObject = core::ptr::null_mut();
++
++fn stored_context() -> *mut PyObject {
++	unsafe { CONTEXT }
++}
++
++fn no_sentinel(_object: *mut PyObject) -> bool {
++	false
++}
++
++/// X1: an exception never becomes its own context.
++#[kani::proof]
++#[kani::unwind(2)]
++#[kani::stub(active_context, stored_context)]
++#[kani::stub(is_diagnostic_sentinel, no_sentinel)]
++fn x1_no_exception_is_its_own_context() {
++	let null = core::ptr::null_mut();
++	let mut raised = PyBaseException::new(core::ptr::null(), null, null, null, null);
++	let mut other = PyBaseException::new(core::ptr::null(), null, null, null, null);
++	let raised = (&raw mut raised).cast::<PyObject>();
++	let other = (&raw mut other).cast::<PyObject>();
++	unsafe {
++		CONTEXT = match kani::any::<u8>() {
++			0 => core::ptr::null_mut(),
++			1 => raised,
++			_ => other,
++		};
++	}
++	let cause = if kani::any() { other } else { core::ptr::null_mut() };
++	unsafe { set_exception_links(raised, cause) };
++	let links = unsafe { &*raised.cast::<PyBaseException>() };
++	assert!(links.context != raised);
++	assert!(links.cause == cause && links.suppress_context != cause.is_null());
++}
+diff --git a/pon-runtime/src/abstract_op.rs b/pon-runtime/src/abstract_op.rs
+index 8bcac04..e6e53b7 100644
+--- a/pon-runtime/src/abstract_op.rs
++++ b/pon-runtime/src/abstract_op.rs
+@@ -2438,3 +2438,9 @@ unsafe fn rich_unsupported_message(op: u8, a: *mut PyObject, b: *mut PyObject) -
+ 		.unwrap_or_else(|| "object".to_owned());
+ 	format!("'{symbol}' not supported between instances of '{left}' and '{right}'")
+ }
++
++#[cfg(kani)]
++mod kani_proofs;
++
++#[cfg(test)]
++mod boundaries;
+diff --git a/pon-runtime/src/abstract_op/boundaries.rs b/pon-runtime/src/abstract_op/boundaries.rs
+new file mode 100644
+index 0000000..c9a6e91
+--- /dev/null
++++ b/pon-runtime/src/abstract_op/boundaries.rs
+@@ -0,0 +1,31 @@
++//! `int == float` around every power of two, both ways round.
++
++use super::*;
++
++#[test]
++fn int_float_boundaries() {
++	let _guard = crate::properties::start();
++	let begin = std::time::Instant::now();
++	let mut cases = 0;
++	for exponent in 0..63 {
++		for offset in -2i64..=2 {
++			for sign in [1, -1] {
++				cases += 1;
++				let integer = sign * ((1i64 << exponent) + offset);
++				let float = sign as f64 * (1i64 << exponent) as f64;
++				let left = crate::types::int::from_i64(integer);
++				let right = crate::types::float::from_f64(float);
++				let expected = const_bool_object(offset == 0);
++				for (a, b) in [(left, right), (right, left)] {
++					let result = unsafe { rich_compare_numeric(RICH_EQ, a, b) };
++					assert!(
++						result == Some(expected),
++						"case {cases}, {:?}: {integer} == {float:?}",
++						begin.elapsed()
++					);
++				}
++			}
++		}
++	}
++	eprintln!("int == float: {cases} cases in {:?}", begin.elapsed());
++}
+diff --git a/pon-runtime/src/abstract_op/kani_proofs.rs b/pon-runtime/src/abstract_op/kani_proofs.rs
+new file mode 100644
+index 0000000..cf5e1fb
+--- /dev/null
++++ b/pon-runtime/src/abstract_op/kani_proofs.rs
+@@ -0,0 +1,82 @@
++//! Bounded proof of the comparison between a machine integer and a float.
++
++use core::cmp::Ordering;
++
++use super::*;
++
++/// The operands are plain Rust values here, not Python objects.
++unsafe fn plain_value(object: *mut PyObject) -> Option<RichNumericValue> {
++	Some(unsafe { object.cast::<RichNumericValue>().read() })
++}
++
++fn plain_bool(value: bool) -> *mut PyObject {
++	core::ptr::without_provenance_mut(if value { 32 } else { 16 })
++}
++
++/// Reached for unknown operators only. The real one pulls in the whole runtime.
++fn no_error(_message: &str) -> *mut PyObject {
++	core::ptr::null_mut()
++}
++
++/// The exact order of `integer` and `float`, without a big integer.
++fn exact(integer: i64, float: f64) -> Option<Ordering> {
++	if float.is_nan() {
++		return None;
++	}
++	if float >= 9_223_372_036_854_775_808.0 {
++		return Some(Ordering::Less);
++	}
++	if float < -9_223_372_036_854_775_808.0 {
++		return Some(Ordering::Greater);
++	}
++	let whole = float as i64;
++	// Beyond 2**53 a float has no fraction, so the conversion back is exact.
++	let fraction = float - whole as f64;
++	Some(integer.cmp(&whole).then(if fraction > 0.0 {
++		Ordering::Less
++	} else if fraction < 0.0 {
++		Ordering::Greater
++	} else {
++		Ordering::Equal
++	}))
++}
++
++fn check(float: f64) {
++	let integer: i64 = kani::any();
++	let mut left = RichNumericValue::IntI64(integer);
++	let mut right = RichNumericValue::Float(float);
++	let result = unsafe {
++		rich_compare_numeric(RICH_EQ, (&raw mut left).cast(), (&raw mut right).cast())
++	};
++	assert!(result == Some(plain_bool(exact(integer, float) == Some(Ordering::Equal))));
++}
++
++/// N1: `int == float` is exact for every `i64` and every float.
++#[kani::proof]
++#[kani::unwind(20)]
++#[kani::stub(rich_numeric_value, plain_value)]
++#[kani::stub(const_bool_object, plain_bool)]
++#[kani::stub(raise_type_error, no_error)]
++fn n1_int_equals_float_exactly() {
++	check(kani::any());
++}
++
++/// N2: the same for floats between 2**53 and 2**54, where rounding starts.
++#[kani::proof]
++#[kani::unwind(20)]
++#[kani::stub(rich_numeric_value, plain_value)]
++#[kani::stub(const_bool_object, plain_bool)]
++#[kani::stub(raise_type_error, no_error)]
++fn n2_int_equals_float_near_2_to_53() {
++	check(kani::any_where(|&float| float >= 9_007_199_254_740_992.0 && float < 18_014_398_509_481_984.0));
++}
++
++/// N3: the same for 2**53 alone.
++#[kani::proof]
++#[kani::unwind(20)]
++#[kani::stub(rich_numeric_value, plain_value)]
++#[kani::stub(const_bool_object, plain_bool)]
++#[kani::stub(raise_type_error, no_error)]
++fn n3_int_equals_2_to_53() {
++	check(9_007_199_254_740_992.0);
++}
+diff --git a/pon-runtime/src/native/marshal.rs b/pon-runtime/src/native/marshal.rs
+index 2693a99..710007d 100644
+--- a/pon-runtime/src/native/marshal.rs
++++ b/pon-runtime/src/native/marshal.rs
+@@ -1954,3 +1954,6 @@ mod tests {
+ 		}
+ 	}
+ }
++
++#[cfg(kani)]
++mod kani_proofs;
+diff --git a/pon-runtime/src/native/marshal/kani_proofs.rs b/pon-runtime/src/native/marshal/kani_proofs.rs
+new file mode 100644
+index 0000000..fcf51d4
+--- /dev/null
++++ b/pon-runtime/src/native/marshal/kani_proofs.rs
+@@ -0,0 +1,88 @@
++//! Bounded proofs that the marshal decoder does not trust its input.
++
++use super::*;
++
++/// Reached for a file object only. The real one pulls in the whole runtime,
++/// on which the Kani compiler stops with an internal error.
++unsafe extern "C" fn no_call(_: *mut PyObject, _: *mut *mut PyObject, _: usize) -> *mut PyObject {
++	ptr::null_mut()
++}
++
++fn no_error(_message: &str) -> *mut PyObject {
++	ptr::null_mut()
++}
++
++fn no_bytearray(_: &[u8]) -> *mut crate::types::bytearray_::PyByteArray {
++	ptr::null_mut()
++}
++
++fn no_i64(_: *mut PyObject) -> Option<i64> {
++	None
++}
++
++fn no_payload(_: *mut PyObject) -> Option<&'static [u8]> {
++	None
++}
++
++fn no_roots<T: abi::ScopedRootSource>(_: *const T) -> abi::ScopedRootsGuard {
++	unsafe { core::mem::zeroed() }
++}
++
++fn no_drop(_: &mut abi::ScopedRootsGuard) {}
++
++fn no_int(_: i64) -> *mut PyObject {
++	ptr::null_mut()
++}
++
++fn decoder<const N: usize>() -> Decoder {
++	let data: [u8; N] = kani::any();
++	Decoder {
++		data: data.to_vec(),
++		offset: kani::any_where(|&offset| offset <= N),
++		read_method: ptr::null_mut(),
++		readinto_method: ptr::null_mut(),
++		refs: Vec::new(),
++		allow_code: kani::any(),
++	}
++}
++
++/// B1: the primitive reads stop at the end of the data for any position.
++#[kani::proof]
++#[kani::unwind(10)]
++#[kani::stub(abi::pon_call, no_call)]
++#[kani::stub(raise_type_error, no_error)]
++#[kani::stub(crate::types::bytearray_::boxed_bytearray, no_bytearray)]
++#[kani::stub(int::from_i64, no_int)]
++#[kani::stub(int::to_i64, no_i64)]
++#[kani::stub(bytes_payload, no_payload)]
++#[kani::stub(crate::abi::scoped_roots, no_roots)]
++#[kani::stub(<crate::abi::ScopedRootsGuard as core::ops::Drop>::drop, no_drop)]
++fn b1_primitive_reads_stop_at_the_end() {
++	let mut decoder = decoder::<5>();
++	let result = match kani::any::<u8>() % 4 {
++		0 => decoder.peek_byte().is_ok(),
++		1 => decoder.byte().is_ok(),
++		2 => decoder.i32().is_ok(),
++		_ => decoder.take(kani::any()).is_ok(),
++	};
++	assert!(decoder.offset <= decoder.data.len());
++	core::mem::forget((decoder, result));
++}
++
++/// B2: the whole decoder does not panic on any two bytes.
++#[kani::proof]
++#[kani::unwind(6)]
++#[kani::stub(abi::pon_call, no_call)]
++#[kani::stub(raise_type_error, no_error)]
++#[kani::stub(crate::types::bytearray_::boxed_bytearray, no_bytearray)]
++#[kani::stub(int::from_i64, no_int)]
++#[kani::stub(int::to_i64, no_i64)]
++#[kani::stub(bytes_payload, no_payload)]
++#[kani::stub(crate::abi::scoped_roots, no_roots)]
++#[kani::stub(<crate::abi::ScopedRootsGuard as core::ops::Drop>::drop, no_drop)]
++fn b2_two_bytes_do_not_panic() {
++	let mut decoder = decoder::<2>();
++	decoder.offset = 0;
++	core::mem::forget(decoder.value(0));
++	core::mem::forget(decoder);
++}
+diff --git a/pon-runtime/src/properties.rs b/pon-runtime/src/properties.rs
+index 155526c..70701b8 100644
+--- a/pon-runtime/src/properties.rs
++++ b/pon-runtime/src/properties.rs
+@@ -25,7 +25,7 @@ use crate::{
+ 
+ type Object = *mut PyObject;
+ 
+-fn start() -> std::sync::MutexGuard<'static, ()> {
++pub(crate) fn start() -> std::sync::MutexGuard<'static, ()> {
+ 	let guard = test_state_lock();
+ 	assert_eq!(unsafe { pon_runtime_init() }, 0);
+ 	pon_err_clear();
+diff --git a/pon-runtime/src/tag.rs b/pon-runtime/src/tag.rs
+index 206c52b..798dca4 100644
+--- a/pon-runtime/src/tag.rs
++++ b/pon-runtime/src/tag.rs
+@@ -273,3 +273,22 @@ mod tests {
+ 		assert_ne!(addr(tag_small_int(42)), addr(tag_small_int(43)));
+ 	}
+ }
++
++#[cfg(kani)]
++mod kani_proofs {
++	use super::*;
++
++	/// K6: every 64-bit integer either is refused or survives tag then untag.
++	#[kani::proof]
++	fn k6_tag_round_trip() {
++		let value: i64 = kani::any();
++		match try_tag_small_int(value) {
++			Some(tagged) => {
++				assert!(is_small_int(tagged));
++				assert!(!is_heap(tagged));
++				assert_eq!(untag_small_int(tagged), value);
++			},
++			None => assert!(value > SMALL_INT_MAX || value < SMALL_INT_MIN),
++		}
++	}
++}
+diff --git a/pon-runtime/src/types/dict.rs b/pon-runtime/src/types/dict.rs
+index 3b4ff47..37ae9d2 100644
+--- a/pon-runtime/src/types/dict.rs
++++ b/pon-runtime/src/types/dict.rs
+@@ -2319,3 +2319,6 @@ mod tests {
+ 		}
+ 	}
+ }
++
++#[cfg(kani)]
++mod kani_proofs;
+diff --git a/pon-runtime/src/types/dict/kani_proofs.rs b/pon-runtime/src/types/dict/kani_proofs.rs
+new file mode 100644
+index 0000000..672b32c
+--- /dev/null
++++ b/pon-runtime/src/types/dict/kani_proofs.rs
+@@ -0,0 +1,78 @@
++//! Bounded proof of a dict lookup whose `__eq__` changes the dict.
++
++use super::*;
++
++const FIRST: usize = 16;
++const SECOND: usize = 32;
++const PROBE: usize = 48;
++
++/// What the `__eq__` stub does, so that the harness can check it.
++static mut DICT: *mut PyDictStorage = ptr::null_mut();
++static mut FOUND_EQUAL: usize = 0;
++
++fn object(address: usize) -> *mut PyObject {
++	ptr::without_provenance_mut(address)
++}
++
++unsafe fn unchecked_ref(object: *mut PyObject) -> Result<&'static PyDictStorage, String> {
++	Ok(unsafe { &*object.cast::<PyDictStorage>() })
++}
++
++/// Every pair of different keys needs a Python `__eq__`.
++unsafe fn needs_python(left: *mut PyObject, right: *mut PyObject) -> Option<Result<bool, String>> {
++	(left == right).then_some(Ok(true))
++}
++
++/// An `__eq__` with any result, whose first call deletes the first entry.
++unsafe fn any_eq(left: *mut PyObject, _right: *mut PyObject) -> Result<bool, String> {
++	let storage = unsafe { &mut *DICT };
++	if storage.version == 0 {
++		storage.entries.remove(0);
++		storage.version += 1;
++		rebuild_dict_buckets(storage)?;
++	}
++	let equal = kani::any();
++	if equal {
++		unsafe { FOUND_EQUAL = left.addr() };
++	}
++	Ok(equal)
++}
++
++fn no_roots<T: crate::abi::ScopedRootSource>(_source: *const T) -> crate::abi::ScopedRootsGuard {
++	unsafe { core::mem::zeroed() }
++}
++
++fn no_drop(_guard: &mut crate::abi::ScopedRootsGuard) {}
++
++/// M1: a lookup returns the index of the key that `__eq__` accepted, also when
++/// that `__eq__` deleted an entry.
++#[kani::proof]
++#[kani::unwind(10)]
++#[kani::stub(dict_ref, unchecked_ref)]
++#[kani::stub(object_equal_structural, needs_python)]
++#[kani::stub(dispatch_user_eq, any_eq)]
++#[kani::stub(crate::abi::scoped_roots, no_roots)]
++#[kani::stub(<crate::abi::ScopedRootsGuard as core::ops::Drop>::drop, no_drop)]
++fn m1_lookup_survives_changes_in_eq() {
++	// Fixed, because a symbolic bucket makes the search too large.
++	let hash: isize = 7;
++	let entry = |address| DictEntry { key: object(address), value: object(address), hash };
++	let mut storage = PyDictStorage {
++		entries: vec![entry(FIRST), entry(SECOND)],
++		buckets: Vec::new(),
++		version: 0,
++	};
++	assert!(rebuild_dict_buckets(&mut storage).is_ok());
++	unsafe { DICT = &raw mut storage };
++
++	let found = unsafe { find_entry_index((&raw mut storage).cast(), object(PROBE), hash) };
++
++	if let Ok(Some(index)) = found {
++		assert!(index < storage.entries.len(), "the index is past the end");
++		assert!(
++			storage.entries[index].key.addr() == unsafe { FOUND_EQUAL },
++			"the index belongs to another key"
++		);
++	}
++	core::mem::forget(storage);
++}
+diff --git a/pon-runtime/src/types/set_.rs b/pon-runtime/src/types/set_.rs
+index ee61e85..d9f0a9a 100644
+--- a/pon-runtime/src/types/set_.rs
++++ b/pon-runtime/src/types/set_.rs
+@@ -956,3 +956,9 @@ mod tests {
+ 		}
+ 	}
+ }
++
++#[cfg(kani)]
++mod kani_proofs;
++
++#[cfg(test)]
++mod exhaustive;
+diff --git a/pon-runtime/src/types/set_/exhaustive.rs b/pon-runtime/src/types/set_/exhaustive.rs
+new file mode 100644
+index 0000000..2994928
+--- /dev/null
++++ b/pon-runtime/src/types/set_/exhaustive.rs
+@@ -0,0 +1,163 @@
++//! Runs the checks of `kani_proofs` over every valid table of eight buckets.
++
++use std::time::Instant;
++
++use super::*;
++
++const BUCKETS: usize = 8;
++
++fn element(index: usize) -> *mut PyObject {
++	ptr::without_provenance_mut((index + 1) * 16)
++}
++
++/// Homes from which a probe reaches `place` without meeting an empty bucket.
++fn homes(buckets: &[Option<usize>], place: usize) -> Vec<isize> {
++	let mut homes = vec![place as isize];
++	let mut home = place;
++	for _ in 1..BUCKETS {
++		home = home.wrapping_sub(1) % BUCKETS;
++		if buckets[home].is_none() {
++			break;
++		}
++		homes.push(home as isize);
++	}
++	homes
++}
++
++fn for_each_table(n: usize, check: &mut dyn FnMut(&[Option<usize>], &[isize])) {
++	fn place(
++		n: usize,
++		buckets: &mut Vec<Option<usize>>,
++		places: &mut Vec<usize>,
++		check: &mut dyn FnMut(&[Option<usize>], &[isize]),
++	) {
++		if places.len() < n {
++			for at in 0..BUCKETS {
++				if buckets[at].is_none() {
++					buckets[at] = Some(places.len());
++					places.push(at);
++					place(n, buckets, places, check);
++					places.pop();
++					buckets[at] = None;
++				}
++			}
++			return;
++		}
++		let free: Vec<usize> = (0..BUCKETS).filter(|&at| buckets[at].is_none()).collect();
++		for markers in 0..1usize << free.len() {
++			for (bit, &at) in free.iter().enumerate() {
++				buckets[at] = (markers >> bit & 1 != 0).then_some(DELETED);
++			}
++			let choices: Vec<_> = places.iter().map(|&at| homes(buckets, at)).collect();
++			let mut digits = vec![0; n];
++			'tables: loop {
++				let hashes: Vec<isize> =
++					digits.iter().zip(&choices).map(|(&digit, choice)| choice[digit]).collect();
++				check(buckets, &hashes);
++				for (digit, choice) in digits.iter_mut().zip(&choices) {
++					*digit += 1;
++					if *digit < choice.len() {
++						continue 'tables;
++					}
++					*digit = 0;
++				}
++				break;
++			}
++			for &at in &free {
++				buckets[at] = None;
++			}
++		}
++	}
++	place(n, &mut vec![None; BUCKETS], &mut Vec::new(), check);
++}
++
++fn load(set: *mut PyObject, buckets: &[Option<usize>], hashes: &[isize]) -> &'static mut PySet {
++	let storage = unsafe { set_mut(set) }.unwrap();
++	storage.entries.clear();
++	storage.entries.extend((0..hashes.len()).map(element));
++	storage.buckets.clear();
++	storage.buckets.extend_from_slice(buckets);
++	storage.hashes.clear();
++	storage.hashes.extend_from_slice(hashes);
++	storage
++}
++
++fn new_set() -> *mut PyObject {
++	unsafe { crate::abi::map::pon_build_set(ptr::null_mut(), 0) }
++}
++
++#[test]
++fn exhaustive_remove() {
++	let _guard = crate::properties::start();
++	let set = new_set();
++	for n in 1..=4 {
++		let (begin, mut count) = (Instant::now(), 0u64);
++		for_each_table(n, &mut |buckets, hashes| {
++			for removed in 0..n {
++				count += 1;
++				let storage = load(set, buckets, hashes);
++				unsafe { remove_entry(set, removed) }.unwrap();
++				for old in 0..n {
++					let expected = (old != removed).then(|| old - usize::from(old > removed));
++					let found = position_of_entry(storage, element(old), hashes[old]);
++					assert!(
++						found == expected,
++						"after {count} cases, {:?}: remove {removed} from {buckets:?}, hashes \
++						 {hashes:?}: element {old} is at {found:?}, not {expected:?}",
++						begin.elapsed()
++					);
++				}
++			}
++		});
++		eprintln!("remove, {n} elements: {count} cases in {:?}", begin.elapsed());
++	}
++	load(set, &[], &[]);
++}
++
++#[test]
++fn exhaustive_insert() {
++	let _guard = crate::properties::start();
++	let set = new_set();
++	for n in 0..=3 {
++		let (begin, mut count) = (Instant::now(), 0u64);
++		for_each_table(n, &mut |buckets, hashes| {
++			for hash in 0..16 {
++				count += 1;
++				let storage = load(set, buckets, hashes);
++				ensure_set_insert_capacity(storage).unwrap();
++				storage.entries.push(element(n));
++				storage.hashes.push(hash);
++				insert_bucket_hashed(&mut storage.buckets, hash, n).unwrap();
++				for old in 0..=n {
++					let hash = storage.hashes[old];
++					assert_eq!(position_of_entry(storage, element(old), hash), Some(old));
++				}
++			}
++		});
++		eprintln!("insert, {n} elements before: {count} cases in {:?}", begin.elapsed());
++	}
++	load(set, &[], &[]);
++}
++
++#[test]
++fn exhaustive_replace() {
++	let _guard = crate::properties::start();
++	let set = new_set();
++	let (begin, mut count) = (Instant::now(), 0u64);
++	for_each_table(3, &mut |buckets, hashes| {
++		for len in 0..3 {
++			count += 1;
++			let storage = load(set, buckets, hashes);
++			unsafe { replace_entries(set, (0..len).map(element).collect()) }.unwrap();
++			for &index in storage.buckets.iter().flatten() {
++				assert!(
++					index == DELETED || index < len && index < storage.hashes.len(),
++					"after {count} cases, {:?}: {buckets:?} keeps index {index} for {len} elements",
++					begin.elapsed()
++				);
++			}
++		}
++	});
++	eprintln!("replace, 3 elements before: {count} cases in {:?}", begin.elapsed());
++	load(set, &[], &[]);
++}
+diff --git a/pon-runtime/src/types/set_/kani_proofs.rs b/pon-runtime/src/types/set_/kani_proofs.rs
+new file mode 100644
+index 0000000..1526b39
+--- /dev/null
++++ b/pon-runtime/src/types/set_/kani_proofs.rs
+@@ -0,0 +1,157 @@
++//! Bounded proofs of the set's index table. Each starts from ANY valid table of
++//! eight buckets, so one step covers every history that leads to such a table.
++
++use super::*;
++
++const BUCKETS: usize = 8;
++
++/// The type check needs a running runtime.
++unsafe fn unchecked_mut(object: *mut PyObject) -> Result<&'static mut PySet, String> {
++	Ok(unsafe { &mut *object.cast::<PySet>() })
++}
++
++unsafe fn unchecked_ref(object: *mut PyObject) -> Result<&'static PySet, String> {
++	Ok(unsafe { &*object.cast::<PySet>() })
++}
++
++/// Elements are only compared by address here.
++fn element(index: usize) -> *mut PyObject {
++	ptr::without_provenance_mut((index + 1) * 16)
++}
++
++/// Any table of eight buckets with `N` elements in which every element is found.
++fn any_set<const N: usize>() -> PySet {
++	let hashes: [isize; N] = kani::any();
++	let mut buckets = [None; BUCKETS];
++	let mut position = 0;
++	while position < BUCKETS {
++		if kani::any() {
++			buckets[position] = Some(DELETED);
++		}
++		position += 1;
++	}
++	let mut places = [0; N];
++	let mut index = 0;
++	while index < N {
++		let place: usize = kani::any_where(|&place| place < BUCKETS);
++		let mut other = 0;
++		while other < index {
++			kani::assume(places[other] != place);
++			other += 1;
++		}
++		places[index] = place;
++		buckets[place] = Some(index);
++		index += 1;
++	}
++	let set = PySet {
++		ob_base: PyObjectHeader::new(ptr::null()),
++		entries: core::array::from_fn::<_, N, _>(element).to_vec(),
++		buckets: buckets.to_vec(),
++		hashes:  hashes.to_vec(),
++		version: 0,
++	};
++	let mut index = 0;
++	while index < N {
++		kani::assume(position_of_entry(&set, element(index), hashes[index]) == Some(index));
++		index += 1;
++	}
++	set
++}
++
++fn check_remove<const N: usize, const REMOVED: usize>() {
++	let mut set = any_set::<N>();
++	let hashes: [isize; N] = core::array::from_fn(|index| set.hashes[index]);
++
++	let value = unsafe { remove_entry((&raw mut set).cast(), REMOVED) };
++
++	assert!(value == Ok(element(REMOVED)));
++	let mut old = 0;
++	while old < N {
++		let found = position_of_entry(&set, element(old), hashes[old]);
++		if old == REMOVED {
++			assert!(found.is_none(), "a removed element is still found");
++		} else {
++			let expected = old - usize::from(old > REMOVED);
++			assert!(found == Some(expected), "a remaining element is lost");
++		}
++		old += 1;
++	}
++	core::mem::forget(set);
++}
++
++/// S1: removing one element keeps all others reachable.
++#[kani::proof]
++#[kani::unwind(10)]
++#[kani::stub(set_mut, unchecked_mut)]
++fn s1_remove_one_of_two() {
++	check_remove::<2, 0>();
++}
++
++#[kani::proof]
++#[kani::unwind(10)]
++#[kani::stub(set_mut, unchecked_mut)]
++fn s1_remove_first_of_three() {
++	check_remove::<3, 0>();
++}
++
++/// S2: the insertion steps of `set_add`, including the step to 16 buckets.
++fn check_insert<const N: usize>() {
++	let mut set = any_set::<N>();
++	let hashes: [isize; N] = core::array::from_fn(|index| set.hashes[index]);
++	let hash: isize = kani::any();
++
++	assert!(ensure_set_insert_capacity(&mut set).is_ok());
++	set.entries.push(element(N));
++	set.hashes.push(hash);
++	assert!(insert_bucket_hashed(&mut set.buckets, hash, N).is_ok());
++
++	assert!(position_of_entry(&set, element(N), hash) == Some(N));
++	let old: usize = kani::any_where(|&index| index < N);
++	assert!(position_of_entry(&set, element(old), hashes[old]) == Some(old));
++	core::mem::forget(set);
++}
++
++#[kani::proof]
++#[kani::unwind(10)]
++fn s2_insert_fourth() {
++	check_insert::<3>();
++}
++
++#[kani::proof]
++#[kani::unwind(18)]
++fn s2_insert_sixth_grows() {
++	check_insert::<5>();
++}
++
++/// S3: after all elements are replaced, no bucket names a missing element.
++#[kani::proof]
++#[kani::unwind(10)]
++#[kani::stub(set_mut, unchecked_mut)]
++fn s3_replace_entries() {
++	let mut set = any_set::<3>();
++	let len: usize = kani::any_where(|&len| len <= 2);
++	let entries = if len == 0 {
++		Vec::new()
++	} else if len == 1 {
++		vec![element(0)]
++	} else {
++		vec![element(0), element(1)]
++	};
++	assert!(unsafe { replace_entries((&raw mut set).cast(), entries) }.is_ok());
++	let position: usize = kani::any();
++	if let Some(&Some(index)) = set.buckets.get(position) {
++		assert!(index == DELETED || index < set.entries.len() && index < set.hashes.len());
++	}
++	core::mem::forget(set);
++}
++
++/// S4: `bucket_capacity` for every length a set can have.
++#[kani::proof]
++fn s4_bucket_capacity() {
++	let len: usize = kani::any_where(|&len| len <= isize::MAX as usize / 8);
++	let capacity = bucket_capacity(len);
++	assert!(capacity.is_power_of_two() && capacity >= 8);
++	assert!(len == 0 || len * 2 <= capacity);
++	let hash: isize = kani::any();
++	assert!(bucket_index(hash, capacity) < capacity);
++}

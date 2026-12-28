@@ -1,0 +1,86 @@
+diff --git a/pon-gc/src/lib.rs b/pon-gc/src/lib.rs
+index 87c2e43..14c0c8d 100644
+--- a/pon-gc/src/lib.rs
++++ b/pon-gc/src/lib.rs
+@@ -19,6 +19,7 @@
+ //! Objects larger than 1 KiB get individual 16-byte-aligned system
+ //! allocations tracked by a lazily sorted address table.
+ #![allow(improper_ctypes_definitions)]
++#![feature(sanitize)]
+ 
+ pub mod handshake;
+ 
+@@ -1875,7 +1876,7 @@ pub unsafe fn collect_stack_range_roots(
+ 	let mut slot = (low + align_mask) & !align_mask;
+ 	while slot + word <= high {
+ 		// SAFETY: `slot` lies inside the caller-guaranteed readable interval.
+-		let candidate = unsafe { ptr::read_unaligned(slot as *const usize) } as *mut u8;
++		let candidate = unsafe { read_stack_word(slot) } as *mut u8;
+ 		if !candidate.is_null() {
+ 			visitor(slot, candidate);
+ 		}
+@@ -1883,6 +1884,18 @@ pub unsafe fn collect_stack_range_roots(
+ 	}
+ }
+ 
++/// Reads one aligned stack word. AddressSanitizer guards the gaps between
++/// locals, which a conservative scan reads on purpose.
++///
++/// # Safety
++///
++/// `slot` must be aligned and inside a readable stack.
++#[sanitize(address = "off")]
++pub unsafe fn read_stack_word(slot: usize) -> usize {
++	// SAFETY: guaranteed by the caller.
++	unsafe { *(slot as *const usize) }
++}
++
+ #[cfg(test)]
+ mod properties;
+ 
+diff --git a/pon-runtime/src/stackmap.rs b/pon-runtime/src/stackmap.rs
+index c0804ca..b8572b9 100644
+--- a/pon-runtime/src/stackmap.rs
++++ b/pon-runtime/src/stackmap.rs
+@@ -367,7 +367,7 @@ unsafe fn scan_stack_mixed(visitor: &mut dyn FnMut(*mut u8)) -> bool {
+ 		let mut slot = (low + word - 1) & !(word - 1);
+ 		while slot + word <= high {
+ 			// SAFETY: `[low, high)` lies inside the readable stack interval.
+-			let candidate = unsafe { ptr::read_unaligned(slot as *const usize) } as *mut u8;
++			let candidate = unsafe { pon_gc::read_stack_word(slot) } as *mut u8;
+ 			if !candidate.is_null() {
+ 				visitor(candidate);
+ 			}
+@@ -382,9 +382,9 @@ unsafe fn scan_stack_mixed(visitor: &mut dyn FnMut(*mut u8)) -> bool {
+ 	let index = read_index();
+ 	for _ in 0..MAX_FP_CHAIN_FRAMES {
+ 		// SAFETY: The record was bounds-checked before each iteration.
+-		let next_fp = unsafe { ptr::read(fp) } as *const usize;
++		let next_fp = unsafe { pon_gc::read_stack_word(fp.addr()) } as *const usize;
+ 		// SAFETY: `fp + 1` stays inside the checked frame record.
+-		let return_address = unsafe { ptr::read(fp.add(1)) } as *const u8;
++		let return_address = unsafe { pon_gc::read_stack_word(fp.add(1).addr()) } as *const u8;
+ 		// The region above this record is the caller's frame body; the
+ 		// record's return address identifies the caller's code.
+ 		let region_low = fp.addr() + record_bytes;
+@@ -434,9 +434,9 @@ unsafe fn walk_fp_chain_in_bounds(
+ 
+ 		// SAFETY: The frame record is inside `bounds` and the caller guaranteed
+ 		// the chain is readable while collection is stopped.
+-		let next_fp = unsafe { ptr::read(fp) } as *const usize;
++		let next_fp = unsafe { pon_gc::read_stack_word(fp.addr()) } as *const usize;
+ 		// SAFETY: `fp.add(1)` remains inside the checked frame-record range.
+-		let return_address = unsafe { ptr::read(fp.add(1)) } as *const u8;
++		let return_address = unsafe { pon_gc::read_stack_word(fp.add(1).addr()) } as *const u8;
+ 		let frame = FrameInfo { frame_pointer: fp, return_address };
+ 
+ 		if let Some(map) = index.lookup(return_address) {
+@@ -470,7 +470,7 @@ fn visit_precise_roots(
+ 			continue;
+ 		}
+ 		// SAFETY: The root slot lies within the readable stack bounds.
+-		let value = unsafe { ptr::read_unaligned(slot.cast::<*mut u8>()) };
++		let value = unsafe { pon_gc::read_stack_word(slot.addr()) } as *mut u8;
+ 		if !value.is_null() {
+ 			visitor(value);
+ 		}

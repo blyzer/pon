@@ -1,0 +1,10 @@
+--- a/pon-runtime/src/types/set_.rs
++++ b/pon-runtime/src/types/set_.rs
+@@ -381,7 +381,6 @@
+ ) -> Result<(), String> {
+ 	let storage = unsafe { set_mut(set)? };
+ 	storage.entries = entries;
+-	storage.buckets.clear();
+ 	storage.hashes.clear();
+ 	storage.version += 1;
+ 	Ok(())

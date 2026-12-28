@@ -1,0 +1,13 @@
+diff --git a/pon-gc/src/lib.rs b/pon-gc/src/lib.rs
+index 87c2e43..f8e0c05 100644
+--- a/pon-gc/src/lib.rs
++++ b/pon-gc/src/lib.rs
+@@ -923,7 +923,7 @@ impl Span {
+ 			handle_alloc_error(layout);
+ 		}
+ 		Self {
+-			base: raw.addr(),
++			base: raw.expose_provenance(),
+ 			elem_size: elem_size as u32,
+ 			nelems,
+ 			class: class as u8,

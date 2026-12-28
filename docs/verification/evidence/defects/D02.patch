@@ -1,0 +1,11 @@
+--- a/pon-gc/src/lib.rs
++++ b/pon-gc/src/lib.rs
+@@ -1102,7 +1102,7 @@
+ 					ptr::write_bytes(raw, 0, elem_size);
+ 				}
+ 			} else {
+-				span.zeroed_watermark = slot + 1;
++				span.zeroed_watermark = slot;
+ 			}
+ 			return (raw, elem_size);
+ 		}

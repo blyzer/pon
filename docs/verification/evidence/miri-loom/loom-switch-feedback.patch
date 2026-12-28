@@ -1,0 +1,56 @@
+diff --git a/pon-runtime/src/feedback.rs b/pon-runtime/src/feedback.rs
+index bd34af5..ba5c517 100644
+--- a/pon-runtime/src/feedback.rs
++++ b/pon-runtime/src/feedback.rs
+@@ -18,10 +18,13 @@
+ //! against the `FEEDBACK_CELL_*_OFFSET` constants below; the cell size and
+ //! field offsets are frozen by compile-time assertions.
+ 
++#[cfg(not(loom))]
+ use core::{
+ 	mem::{align_of, offset_of, size_of},
+ 	sync::atomic::{AtomicU32, AtomicU64, Ordering, fence},
+ };
++#[cfg(loom)]
++use loom::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
+ 
+ const TAG_MASK: u32 = 0xff;
+ const RHS_SHIFT: u32 = 8;
+@@ -136,6 +139,7 @@ pub const FEEDBACK_CELL_IDENTITY_OFFSET: usize = 16;
+ /// Byte offset of [`FeedbackCell::extra`] inside a cell.
+ pub const FEEDBACK_CELL_EXTRA_OFFSET: usize = 24;
+ 
++#[cfg(not(loom))]
+ const _: () = {
+ 	assert!(size_of::<FeedbackCell>() == FEEDBACK_CELL_SIZE);
+ 	assert!(align_of::<FeedbackCell>() == 8);
+@@ -148,6 +152,7 @@ const _: () = {
+ 
+ impl FeedbackCell {
+ 	/// Empty feedback cell: every word zero.
++	#[cfg(not(loom))]
+ 	pub const EMPTY: Self = Self {
+ 		packed:   AtomicU32::new(0),
+ 		aux:      AtomicU32::new(0),
+@@ -382,9 +387,21 @@ impl FeedbackCell {
+ }
+ 
+ impl Default for FeedbackCell {
++	#[cfg(not(loom))]
+ 	fn default() -> Self {
+ 		Self::EMPTY
+ 	}
++
++	#[cfg(loom)]
++	fn default() -> Self {
++		Self {
++			packed:   AtomicU32::new(0),
++			aux:      AtomicU32::new(0),
++			payload:  AtomicU64::new(0),
++			identity: AtomicU64::new(0),
++			extra:    AtomicU64::new(0),
++		}
++	}
+ }
+ 
+ /// Consistent multi-word snapshot produced by the seqlock reader.

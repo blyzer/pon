@@ -1,0 +1,145 @@
+diff --git a/pon-gc/src/lib.rs b/pon-gc/src/lib.rs
+index 87c2e43..a58b68d 100644
+--- a/pon-gc/src/lib.rs
++++ b/pon-gc/src/lib.rs
+@@ -19,6 +19,8 @@
+ //! Objects larger than 1 KiB get individual 16-byte-aligned system
+ //! allocations tracked by a lazily sorted address table.
+ #![allow(improper_ctypes_definitions)]
++#![feature(sanitize)]
++#![feature(cfg_sanitize)]
+ 
+ pub mod handshake;
+ 
+@@ -922,6 +924,7 @@ impl Span {
+ 		if raw.is_null() {
+ 			handle_alloc_error(layout);
+ 		}
++		shadow::poison(raw, SPAN_BYTES);
+ 		Self {
+ 			base: raw.addr(),
+ 			elem_size: elem_size as u32,
+@@ -1095,6 +1098,7 @@ impl HeapState {
+ 			span.live_count += 1;
+ 			let elem_size = span.elem_size as usize;
+ 			let raw = span.slot_address(slot) as *mut u8;
++			shadow::unpoison(raw, elem_size);
+ 			if slot < span.zeroed_watermark {
+ 				// SAFETY: The slot lies fully inside this heap-owned span and
+ 				// is free: no live object aliases it.
+@@ -1380,6 +1384,15 @@ impl HeapState {
+ 						}
+ 					}
+ 				}
++				if cfg!(sanitize = "address") {
++					let mut bits = dead;
++					while bits != 0 {
++						let slot = word_index * 64 + bits.trailing_zeros() as usize;
++						bits &= bits - 1;
++						let size = span.elem_size as usize;
++						shadow::poison((span.base + slot * size) as *mut u8, size);
++					}
++				}
+ 				freed += dead.count_ones();
+ 				live += keep.count_ones();
+ 				span.alloc_bits[word_index] = keep;
+@@ -1875,7 +1888,7 @@ pub unsafe fn collect_stack_range_roots(
+ 	let mut slot = (low + align_mask) & !align_mask;
+ 	while slot + word <= high {
+ 		// SAFETY: `slot` lies inside the caller-guaranteed readable interval.
+-		let candidate = unsafe { ptr::read_unaligned(slot as *const usize) } as *mut u8;
++		let candidate = unsafe { read_stack_word(slot) } as *mut u8;
+ 		if !candidate.is_null() {
+ 			visitor(slot, candidate);
+ 		}
+@@ -1883,6 +1896,44 @@ pub unsafe fn collect_stack_range_roots(
+ 	}
+ }
+ 
++/// Reads one aligned stack word. AddressSanitizer guards the gaps between
++/// locals, which a conservative scan reads on purpose.
++///
++/// # Safety
++///
++/// `slot` must be aligned and inside a readable stack.
++#[sanitize(address = "off")]
++pub unsafe fn read_stack_word(slot: usize) -> usize {
++	// SAFETY: guaranteed by the caller.
++	unsafe { *(slot as *const usize) }
++}
++
++/// Tells AddressSanitizer which span slots hold no object. Without it a whole
++/// 64 KiB span is one valid block. Does nothing in ordinary builds.
++#[cfg(sanitize = "address")]
++mod shadow {
++	unsafe extern "C" {
++		fn __asan_poison_memory_region(start: *const u8, size: usize);
++		fn __asan_unpoison_memory_region(start: *const u8, size: usize);
++	}
++
++	pub(super) fn poison(start: *const u8, size: usize) {
++		// SAFETY: only marks memory of a span this heap owns.
++		unsafe { __asan_poison_memory_region(start, size) }
++	}
++
++	pub(super) fn unpoison(start: *const u8, size: usize) {
++		// SAFETY: as in `poison`.
++		unsafe { __asan_unpoison_memory_region(start, size) }
++	}
++}
++
++#[cfg(not(sanitize = "address"))]
++mod shadow {
++	pub(super) fn poison(_: *const u8, _: usize) {}
++	pub(super) fn unpoison(_: *const u8, _: usize) {}
++}
++
+ #[cfg(test)]
+ mod properties;
+ 
+diff --git a/pon-runtime/src/stackmap.rs b/pon-runtime/src/stackmap.rs
+index c0804ca..b8572b9 100644
+--- a/pon-runtime/src/stackmap.rs
++++ b/pon-runtime/src/stackmap.rs
+@@ -367,7 +367,7 @@ unsafe fn scan_stack_mixed(visitor: &mut dyn FnMut(*mut u8)) -> bool {
+ 		let mut slot = (low + word - 1) & !(word - 1);
+ 		while slot + word <= high {
+ 			// SAFETY: `[low, high)` lies inside the readable stack interval.
+-			let candidate = unsafe { ptr::read_unaligned(slot as *const usize) } as *mut u8;
++			let candidate = unsafe { pon_gc::read_stack_word(slot) } as *mut u8;
+ 			if !candidate.is_null() {
+ 				visitor(candidate);
+ 			}
+@@ -382,9 +382,9 @@ unsafe fn scan_stack_mixed(visitor: &mut dyn FnMut(*mut u8)) -> bool {
+ 	let index = read_index();
+ 	for _ in 0..MAX_FP_CHAIN_FRAMES {
+ 		// SAFETY: The record was bounds-checked before each iteration.
+-		let next_fp = unsafe { ptr::read(fp) } as *const usize;
++		let next_fp = unsafe { pon_gc::read_stack_word(fp.addr()) } as *const usize;
+ 		// SAFETY: `fp + 1` stays inside the checked frame record.
+-		let return_address = unsafe { ptr::read(fp.add(1)) } as *const u8;
++		let return_address = unsafe { pon_gc::read_stack_word(fp.add(1).addr()) } as *const u8;
+ 		// The region above this record is the caller's frame body; the
+ 		// record's return address identifies the caller's code.
+ 		let region_low = fp.addr() + record_bytes;
+@@ -434,9 +434,9 @@ unsafe fn walk_fp_chain_in_bounds(
+ 
+ 		// SAFETY: The frame record is inside `bounds` and the caller guaranteed
+ 		// the chain is readable while collection is stopped.
+-		let next_fp = unsafe { ptr::read(fp) } as *const usize;
++		let next_fp = unsafe { pon_gc::read_stack_word(fp.addr()) } as *const usize;
+ 		// SAFETY: `fp.add(1)` remains inside the checked frame-record range.
+-		let return_address = unsafe { ptr::read(fp.add(1)) } as *const u8;
++		let return_address = unsafe { pon_gc::read_stack_word(fp.add(1).addr()) } as *const u8;
+ 		let frame = FrameInfo { frame_pointer: fp, return_address };
+ 
+ 		if let Some(map) = index.lookup(return_address) {
+@@ -470,7 +470,7 @@ fn visit_precise_roots(
+ 			continue;
+ 		}
+ 		// SAFETY: The root slot lies within the readable stack bounds.
+-		let value = unsafe { ptr::read_unaligned(slot.cast::<*mut u8>()) };
++		let value = unsafe { pon_gc::read_stack_word(slot.addr()) } as *mut u8;
+ 		if !value.is_null() {
+ 			visitor(value);
+ 		}

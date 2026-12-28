@@ -1,0 +1,11 @@
+--- a/pon-runtime/src/abstract_op.rs
++++ b/pon-runtime/src/abstract_op.rs
+@@ -559,7 +559,7 @@
+ 			rich_compare_ordering(op, left.cmp(&right))
+ 		},
+ 		(RichNumericValue::IntI64(left), RichNumericValue::Float(right)) => {
+-			rich_compare_int_float(op, &num_bigint::BigInt::from(left), right)
++			rich_compare_floats(op, left as f64, right)
+ 		},
+ 		(RichNumericValue::Int(left), RichNumericValue::Float(right)) => {
+ 			rich_compare_int_float(op, &left, right)

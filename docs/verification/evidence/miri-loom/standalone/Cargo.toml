@@ -1,0 +1,15 @@
+# Compiles two real source files of pon-runtime without the rest of the crate.
+[package]
+name = "standalone"
+version = "0.0.0"
+edition = "2024"
+[lib]
+path = "lib.rs"
+[[test]]
+name = "plain"
+path = "../../check/plain.rs"
+[target.'cfg(loom)'.dependencies]
+loom = "=0.7.2"
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(loom)'] }
+[workspace]

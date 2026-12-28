@@ -1,0 +1,14 @@
+--- a/pon-runtime/src/abi.rs
++++ b/pon-runtime/src/abi.rs
+@@ -7317,11 +7317,6 @@
+ 	for value in crate::native::signal::gc_held_roots() {
+ 		push_namespace_value_roots(value, &mut roots);
+ 	}
+-	// Registered exit callbacks held by native `atexit`, mirroring
+-	// `_contextvars`.
+-	for value in crate::native::atexit::gc_held_roots() {
+-		push_namespace_value_roots(value, &mut roots);
+-	}
+ 	// Weak references are leaked boxes; the callbacks they hold are not.
+ 	for value in crate::types::weakref::gc_held_roots() {
+ 		push_namespace_value_roots(value, &mut roots);

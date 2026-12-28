@@ -1,0 +1,11 @@
+--- a/pon-runtime/src/types/set_.rs
++++ b/pon-runtime/src/types/set_.rs
+@@ -421,7 +421,7 @@
+ 	if let Some(mut position) = removed {
+ 		// A marker at the end of a probe chain is not needed.
+ 		let mask = buckets.len() - 1;
+-		if buckets[(position + 1) & mask].is_none() {
++		if buckets[position.wrapping_sub(1) & mask].is_none() {
+ 			while buckets[position] == Some(DELETED) {
+ 				buckets[position] = None;
+ 				used -= 1;

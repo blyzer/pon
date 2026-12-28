@@ -1,0 +1,11 @@
+--- a/pon-codegen/src/baseline/small_int.rs
++++ b/pon-codegen/src/baseline/small_int.rs
+@@ -247,7 +247,7 @@
+ 		},
+ 		_ => {
+ 			let count = builder.ins().sshr_imm(rhs, 1);
+-			let in_word = builder.ins().icmp_imm(IntCC::UnsignedLessThan, count, 64);
++			let in_word = builder.ins().icmp_imm(IntCC::UnsignedLessThanOrEqual, count, 64);
+ 			paths.require(builder, in_word);
+ 			let value = builder.ins().sshr_imm(lhs, 1);
+ 			let value = builder.ins().sshr(value, count);

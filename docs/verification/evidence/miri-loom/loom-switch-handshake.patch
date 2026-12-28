@@ -1,0 +1,89 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index c6c364f..b05f7a4 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -83,6 +83,7 @@ rustyline = "18"
+ # Rust Lint Levels
+ # ──────────────────────────────────────────────────────────────────────────────
+ mismatched_lifetime_syntaxes = "allow"
++unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+ 
+ [workspace.lints.clippy]
+ # ──────────────────────────────────────────────────────────────────────────────
+diff --git a/pon-gc/Cargo.toml b/pon-gc/Cargo.toml
+index 40322fc..e9c890a 100644
+--- a/pon-gc/Cargo.toml
++++ b/pon-gc/Cargo.toml
+@@ -10,6 +10,9 @@ workspace = true
+ 
+ [dependencies]
+ 
++[target.'cfg(loom)'.dependencies]
++loom.workspace = true
++
+ [dev-dependencies]
+ loom.workspace = true
+ proptest.workspace = true
+diff --git a/pon-gc/src/handshake.rs b/pon-gc/src/handshake.rs
+index 02463d8..d7f4f8e 100644
+--- a/pon-gc/src/handshake.rs
++++ b/pon-gc/src/handshake.rs
+@@ -5,6 +5,12 @@
+ //! every other registered thread has published a GC-safe stack range, then
+ //! resumes them after tracing.
+ 
++#[cfg(loom)]
++use loom::sync::{
++	Condvar, Mutex,
++	atomic::{AtomicBool, AtomicU8, Ordering},
++};
++#[cfg(not(loom))]
+ use std::sync::{
+ 	Condvar, Mutex,
+ 	atomic::{AtomicBool, AtomicU8, Ordering},
+@@ -56,6 +62,7 @@ pub struct GcHandshake {
+ 
+ impl GcHandshake {
+ 	/// Creates an idle handshake with no stop request pending.
++	#[cfg(not(loom))]
+ 	#[must_use]
+ 	pub const fn new() -> Self {
+ 		Self {
+@@ -66,6 +73,18 @@ impl GcHandshake {
+ 		}
+ 	}
+ 
++	/// The same for the model checker, whose types have no `const` constructor.
++	#[cfg(loom)]
++	#[must_use]
++	pub fn new() -> Self {
++		Self {
++			phase:          AtomicU8::new(GcPhase::Idle as u8),
++			stop_requested: AtomicBool::new(false),
++			wait_lock:      Mutex::new(()),
++			resumed:        Condvar::new(),
++		}
++	}
++
+ 	/// Returns the current collector phase.
+ 	#[must_use]
+ 	pub fn phase(&self) -> GcPhase {
+@@ -163,10 +182,18 @@ impl Default for GcHandshake {
+ 	}
+ }
+ 
++#[cfg(loom)]
++loom::lazy_static! {
++	pub static ref GLOBAL_GC_HANDSHAKE: GcHandshake = GcHandshake::new();
++	pub static ref GC_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
++}
++
+ /// Process-wide GC handshake used by runtime safepoints.
++#[cfg(not(loom))]
+ pub static GLOBAL_GC_HANDSHAKE: GcHandshake = GcHandshake::new();
+ 
+ /// Stop-request flag imported by generated code.
++#[cfg(not(loom))]
+ #[unsafe(no_mangle)]
+ pub static GC_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+ 

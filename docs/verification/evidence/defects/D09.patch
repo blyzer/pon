@@ -1,0 +1,10 @@
+--- a/pon-runtime/src/native/marshal.rs
++++ b/pon-runtime/src/native/marshal.rs
+@@ -283,7 +283,6 @@
+ 	}
+ 
+ 	fn peek_byte(&mut self) -> Result<u8, DecodeError> {
+-		self.ensure(1)?;
+ 		Ok(self.data[self.offset])
+ 	}
+ 

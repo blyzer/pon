@@ -1,0 +1,113 @@
+diff --git a/pon-gc/src/lib.rs b/pon-gc/src/lib.rs
+index 87c2e43..c997805 100644
+--- a/pon-gc/src/lib.rs
++++ b/pon-gc/src/lib.rs
+@@ -2694,4 +2694,108 @@ mod tests {
+ 			.collect();
+ 		assert_eq!(recorded, vec![0x1000, 0x2000], "heap pointers only, in slot order");
+ 	}
++
++	#[test]
++	fn an_object_in_a_reused_slot_gets_its_own_finalizer_call() {
++		let _marking = reset_write_barrier_for_test();
++		static FINALIZED: AtomicUsize = AtomicUsize::new(0);
++		unsafe extern "C" fn finalize(_object: *mut u8) {
++			FINALIZED.fetch_add(1, Ordering::SeqCst);
++		}
++
++		let heap = Heap::new();
++		heap.register_type(TYPE_ID, type_info(16, Some(finalize)));
++		// One object more than a bitmap word holds, twice in the same slots.
++		for round in 1..=2 {
++			for _ in 0..65 {
++				let _ = heap.alloc(16, TYPE_ID);
++			}
++			for _ in 0..3 {
++				heap.collect(&mut Roots(Vec::new()));
++			}
++			assert_eq!(FINALIZED.load(Ordering::SeqCst), 65 * round);
++			assert_eq!(heap.stats().objects, 0);
++		}
++	}
++
++	#[test]
++	fn stale_pointers_do_not_bring_memory_back() {
++		let _marking = reset_write_barrier_for_test();
++		let heap = Heap::new();
++		heap.register_type(TYPE_ID, type_info(32, None));
++		let freed = heap.alloc(32, TYPE_ID);
++		let kept = heap.alloc(32, TYPE_ID);
++		let large = heap.alloc(4096, TYPE_ID);
++		heap.collect(&mut Roots(vec![kept, large]));
++		heap.collect(&mut Roots(vec![kept, large]));
++		assert_eq!(heap.stats().objects, 2);
++
++		// A free slot, and the first byte after a large block.
++		heap.collect(&mut Roots(vec![freed, kept, large.wrapping_add(4096)]));
++		assert_eq!(heap.stats().objects, 1);
++		assert_eq!(heap.describe_objects(&[freed]), [None]);
++	}
++
++	#[test]
++	fn large_objects_are_finalized_once_when_old_and_unreached() {
++		let _marking = reset_write_barrier_for_test();
++		static FINALIZED: AtomicUsize = AtomicUsize::new(0);
++		unsafe extern "C" fn finalize(_object: *mut u8) {
++			FINALIZED.fetch_add(1, Ordering::SeqCst);
++		}
++
++		let heap = Heap::new();
++		heap.register_type(TYPE_ID, type_info(4096, Some(finalize)));
++		let object = heap.alloc(4096, TYPE_ID);
++		// Young, then old but reached, then dead, then freed.
++		for (roots, finalized, objects) in
++			[(vec![], 0, 1), (vec![object], 0, 1), (vec![], 1, 1), (vec![], 1, 0)]
++		{
++			heap.collect(&mut Roots(roots));
++			assert_eq!(FINALIZED.load(Ordering::SeqCst), finalized);
++			assert_eq!(heap.stats().objects, objects);
++		}
++	}
++
++	#[test]
++	fn stack_roots_keep_old_objects() {
++		let _marking = reset_write_barrier_for_test();
++		let _guard = PRECISE_ROOT_TEST_LOCK
++			.lock()
++			.unwrap_or_else(|poison| poison.into_inner());
++		let heap = Heap::new();
++		heap.register_type(TYPE_ID, type_info(16, None));
++		let object = heap.alloc(16, TYPE_ID);
++		// Without this the object would survive because it is young.
++		heap.collect(&mut Roots(vec![object]));
++
++		PRECISE_ROOT_A.store(0, Ordering::SeqCst);
++		PRECISE_ROOT_B.store(object.addr(), Ordering::SeqCst);
++		set_precise_stack_roots(Some(precise_roots_hook));
++		heap.collect(&mut Roots(Vec::new()));
++		set_precise_stack_roots(None);
++		assert_eq!(heap.stats().objects, 1, "a root from the precise hook");
++
++		let mut stack = [object, ptr::null_mut(), ptr::null_mut()];
++		let stack = std::hint::black_box(&mut stack).as_mut_ptr();
++		set_external_stack_base(stack.wrapping_add(2).cast());
++		heap.collect(&mut Roots(Vec::new()));
++		assert_eq!(heap.stats().objects, 1, "a root from the stack scan");
++
++		set_conservative_scan_floor(stack.wrapping_add(1).addr());
++		heap.collect(&mut Roots(Vec::new()));
++		set_conservative_scan_floor(0);
++		set_external_stack_base(ptr::null_mut());
++		assert_eq!(heap.stats().objects, 0, "the floor hides the slot below it");
++	}
++
++	#[test]
++	fn a_thread_counts_as_collecting_until_its_last_guard_is_dropped() {
++		assert!(!current_thread_is_collecting());
++		let outer = enter_collector_thread();
++		drop(enter_collector_thread());
++		assert!(current_thread_is_collecting());
++		drop(outer);
++		assert!(!current_thread_is_collecting());
++	}
+ }

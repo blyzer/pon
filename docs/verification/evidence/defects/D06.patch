@@ -1,0 +1,18 @@
+--- a/pon-runtime/src/types/dict.rs
++++ b/pon-runtime/src/types/dict.rs
+@@ -1255,14 +1255,7 @@
+ 			let equal = unsafe { dispatch_user_eq(entry_key, key)? };
+ 			let storage = unsafe { dict_ref(dict)? };
+ 			if equal {
+-				let index = if storage.version == witness {
+-					Some(index)
+-				} else {
+-					position_of_key(storage, entry_key, hash)
+-				};
+-				if index.is_some() {
+-					return Ok(index);
+-				}
++				return Ok(Some(index));
+ 			}
+ 			if storage.version != witness {
+ 				let compared = position + usize::from(!equal);

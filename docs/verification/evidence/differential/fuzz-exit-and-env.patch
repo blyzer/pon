@@ -1,0 +1,40 @@
+diff --git a/pon-conformance/src/fuzz.rs b/pon-conformance/src/fuzz.rs
+index 9aaab89..5ba7a63 100644
+--- a/pon-conformance/src/fuzz.rs
++++ b/pon-conformance/src/fuzz.rs
+@@ -28,6 +28,9 @@ const RUNNER_DIR: &str = "pon-conformance-fuzz";
+ const CASE_FILE: &str = "case.py";
+ const MAX_FEATURE_CHUNKS: usize = 6;
+ const TIMEOUT_EXIT: i32 = 124;
++/// Execution modes the caller may choose; everything else is cleared.
++const PON_MODE_ENV: [&str; 5] =
++	["PON_TIER0_ONLY", "PON_OPTIMIZE", "PON_SYNC_TIERUP", "PON_GC_STRESS", "PON_GC_POISON"];
+ 
+ const FEATURES: &[Feature] = &[
+ 	Feature::Arithmetic,
+@@ -269,6 +272,11 @@ fn observe_program(ctx: &ExecContext, source: &str, scratch: &Path) -> Result<Co
+ 	pon_cmd.arg("run").arg(&pon_script);
+ 	configure_side(&mut pon_cmd, ctx, &pon_dir, "PONPATH")?;
+ 	pon_cmd.env("PON_STDLIB_PATH", &ctx.lib_dir);
++	for name in PON_MODE_ENV {
++		if let Some(value) = env::var_os(name) {
++			pon_cmd.env(name, value);
++		}
++	}
+ 	let pon = run_with_timeout(&mut pon_cmd, ctx.timeout).context("failed to run pon fuzz case")?;
+ 
+ 	let _ = fs::remove_dir_all(scratch);
+diff --git a/pon-conformance/src/main.rs b/pon-conformance/src/main.rs
+index f0b9e5e..2da20b8 100644
+--- a/pon-conformance/src/main.rs
++++ b/pon-conformance/src/main.rs
+@@ -319,6 +319,9 @@ fn run_cli() -> Result<()> {
+ 			};
+ 			let summary = fuzz::run_fuzz_suite(&root, &opts)?;
+ 			println!("{}", summary.summary_line(&root));
++			if !summary.divergences.is_empty() {
++				bail!("{} fuzz case(s) differ from CPython", summary.divergences.len());
++			}
+ 		},
+ 		(Mode::Jit, SuiteName::CpythonAotSubset) => {
+ 			bail!("`--suite cpython-aot-subset` requires `--mode aot`")

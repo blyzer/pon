@@ -1,0 +1,10 @@
+--- a/pon-gc/src/lib.rs
++++ b/pon-gc/src/lib.rs
+@@ -1429,7 +1429,6 @@
+ 			}
+ 		}
+ 		self.large = survivors;
+-		self.large_index_dirty = true;
+ 
+ 		(detached, reclaimed)
+ 	}

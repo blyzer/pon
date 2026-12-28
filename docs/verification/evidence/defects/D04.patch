@@ -1,0 +1,19 @@
+--- a/pon-gc/src/handshake.rs
++++ b/pon-gc/src/handshake.rs
+@@ -135,14 +135,8 @@
+ 
+ 	/// Clears any pending stop request and returns to [`GcPhase::Idle`].
+ 	pub fn resume(&self) {
+-		{
+-			let _guard = self
+-				.wait_lock
+-				.lock()
+-				.unwrap_or_else(|poison| poison.into_inner());
+-			self.phase.store(GcPhase::Idle as u8, Ordering::Release);
+-			self.stop_requested.store(false, Ordering::Release);
+-		}
++		self.phase.store(GcPhase::Idle as u8, Ordering::Release);
++		self.stop_requested.store(false, Ordering::Release);
+ 		self.resumed.notify_all();
+ 	}
+ 

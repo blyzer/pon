@@ -1,0 +1,26 @@
+diff --git a/pon-conformance/corpus/MANIFEST b/pon-conformance/corpus/MANIFEST
+index f4fedce..b6e5ab5 100644
+--- a/pon-conformance/corpus/MANIFEST
++++ b/pon-conformance/corpus/MANIFEST
+@@ -248,3 +248,21 @@ pon-conformance/corpus/cpython/type_mro_method.py
+ pon-conformance/corpus/cpython/typing_namedtuple_construct.py
+ pon-conformance/corpus/cpython/varargs_keyword_binding.py
+ pon-conformance/corpus/cpython/marshal_function_code_shell.py
++# Programs that were in the corpus but not listed.
++pon-conformance/corpus/cpython/dir_special_lookup.py
++pon-conformance/corpus/cpython/frame_f_back.py
++pon-conformance/corpus/cpython/lang_bool_conversion_protocol.py
++pon-conformance/corpus/cpython/lang_bool_short_circuit_values.py
++pon-conformance/corpus/cpython/lang_exception_chaining_context.py
++pon-conformance/corpus/cpython/lang_exception_reraise_finally.py
++pon-conformance/corpus/cpython/lang_finally_control_flow.py
++pon-conformance/corpus/cpython/lang_iter_getitem_unpack.py
++pon-conformance/corpus/cpython/lang_iter_identity_forelse.py
++pon-conformance/corpus/cpython/lang_unpack_nested_starred.py
++pon-conformance/corpus/cpython/lang_with_target_unpacking.py
++pon-conformance/corpus/cpython/object_binop_reflected_priority.py
++pon-conformance/corpus/cpython/object_yield_from_return_values.py
++pon-conformance/corpus/cpython/object_yield_from_send_trace.py
++pon-conformance/corpus/cpython/object_yield_from_throw_forward.py
++pon-conformance/corpus/cpython/textnum_bool_index_slices.py
++pon-conformance/corpus/cpython/textnum_slicing_steps.py

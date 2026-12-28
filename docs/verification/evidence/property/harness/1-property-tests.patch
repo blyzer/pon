@@ -1,0 +1,981 @@
+diff --git a/pon-gc/src/properties.rs b/pon-gc/src/properties.rs
+index aa041bc..3989db0 100644
+--- a/pon-gc/src/properties.rs
++++ b/pon-gc/src/properties.rs
+@@ -4,6 +4,8 @@ use std::collections::BTreeSet;
+ 
+ use proptest::{collection::vec, prelude::*};
+ 
++mod finalizers;
++
+ use super::{
+ 	GcTypeInfo, Heap, TypeId,
+ 	tests::{Roots, reset_write_barrier_for_test},
+diff --git a/pon-gc/src/properties/finalizers.rs b/pon-gc/src/properties/finalizers.rs
+new file mode 100644
+index 0000000..0a3131d
+--- /dev/null
++++ b/pon-gc/src/properties/finalizers.rs
+@@ -0,0 +1,273 @@
++//! The object-graph property with finalizers that run code, and with weak
++//! references as the runtime implements them.
++//!
++//! `pon-gc` knows no weak references. The table here follows the runtime: an
++//! entry is dropped when its own target is finalized.
++
++use std::{cell::RefCell, collections::BTreeSet};
++
++use proptest::{collection::vec, option, prelude::*};
++
++use super::{EDGES, HEADER, trace_node};
++use crate::{
++	CodeFinalizer, GcTypeInfo, Heap, TypeId,
++	tests::{Roots, reset_write_barrier_for_test},
++};
++
++const PLAIN: TypeId = TypeId(1);
++/// Has a finalizer that releases what the node owns.
++const OWNING: TypeId = TypeId(2);
++/// Also has code to run, like an instance with `__del__`.
++const CODE: TypeId = TypeId(3);
++
++/// What the code of a node does. Edge slots and node numbers wrap around.
++#[derive(Clone, Copy, Debug)]
++enum Action {
++	Nothing,
++	/// Allocates nodes and keeps the last one.
++	Allocate(usize),
++	KeepSelf,
++	KeepEdge(usize),
++	/// Keeps the target of the node's weak reference, if it is not cleared.
++	KeepWeak,
++}
++
++#[derive(Clone, Debug)]
++struct NewNode {
++	extra: usize,
++	kind:  Option<Option<Action>>,
++	weak:  Option<usize>,
++}
++
++#[derive(Clone, Debug)]
++struct Round {
++	new_nodes: Vec<NewNode>,
++	edges:     Vec<(usize, usize, Option<usize>)>,
++	roots:     Vec<usize>,
++	/// Drops what finalizers kept before.
++	forget:    bool,
++}
++
++fn rounds(weak: bool) -> impl Strategy<Value = Vec<Round>> {
++	let action = prop_oneof![
++		2 => Just(Action::Nothing),
++		1 => (1usize..40).prop_map(Action::Allocate),
++		2 => Just(Action::KeepSelf),
++		2 => (0..EDGES).prop_map(Action::KeepEdge),
++		4 => Just(if weak { Action::KeepWeak } else { Action::Nothing }),
++	];
++	let kind = option::weighted(0.7, option::weighted(0.6, action));
++	let extra = prop_oneof![4 => 0usize..64, 1 => 0usize..3000];
++	let target = option::weighted(0.6, any::<usize>());
++	let node = (extra, kind, target).prop_map(|(extra, kind, weak)| NewNode { extra, kind, weak });
++	let edge = (any::<usize>(), 0..EDGES, option::weighted(0.8, any::<usize>()));
++	let round = (vec(node, 0..12), vec(edge, 0..20), vec(any::<usize>(), 0..3), any::<bool>())
++		.prop_map(|(new_nodes, edges, roots, forget)| Round { new_nodes, edges, roots, forget });
++	vec(round, 1..6)
++}
++
++struct Node {
++	address:   *mut u8,
++	edges:     [Option<usize>; EDGES],
++	action:    Option<Action>,
++	weak:      Option<usize>,
++	ran:       usize,
++	finalized: usize,
++	type_id:   TypeId,
++}
++
++#[derive(Default)]
++struct World {
++	heap:   Heap,
++	nodes:  Vec<Node>,
++	/// Nodes that finalizers stored somewhere live.
++	kept:   BTreeSet<usize>,
++	errors: Vec<String>,
++}
++
++impl World {
++	fn add(&mut self, extra: usize, kind: Option<Option<Action>>, weak: Option<usize>) -> usize {
++		let id = self.nodes.len();
++		let action = kind.flatten();
++		let type_id = match (kind, action) {
++			(None, _) => PLAIN,
++			(_, None) => OWNING,
++			(_, Some(_)) => CODE,
++		};
++		let address = self.heap.alloc(HEADER + extra, type_id);
++		unsafe { *address.cast::<usize>().add(EDGES) = id };
++		self.nodes.push(Node {
++			address,
++			edges: [None; EDGES],
++			action,
++			weak,
++			ran: 0,
++			finalized: 0,
++			type_id,
++		});
++		id
++	}
++
++	fn reachable(&self, from: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {
++		let mut pending: Vec<usize> = from.into_iter().collect();
++		let mut found = BTreeSet::new();
++		while let Some(id) = pending.pop() {
++			if found.insert(id) {
++				pending.extend(self.nodes[id].edges.iter().flatten());
++			}
++		}
++		found
++	}
++
++	/// Everything reachable from `from` must be in the heap, intact, and not
++	/// finalized.
++	fn check(&mut self, when: &str, from: &[usize]) {
++		for id in self.reachable(from.iter().copied()) {
++			let node = &self.nodes[id];
++			if node.finalized != 0 {
++				self.errors.push(format!("{when}: node {id} is reachable but was finalized"));
++			} else if self.heap.describe_objects(&[node.address])[0].is_none() {
++				self.errors.push(format!("{when}: node {id} is reachable but was freed"));
++			} else {
++				let words = node.address.cast::<usize>();
++				let intact = unsafe { *words.add(EDGES) } == id
++					&& (0..EDGES).all(|slot| {
++						let target = node.edges[slot].map_or(0, |to| self.nodes[to].address as usize);
++						target == unsafe { *words.add(slot) }
++					});
++				if !intact {
++					self.errors.push(format!("{when}: node {id} was overwritten"));
++				}
++			}
++		}
++	}
++}
++
++thread_local! {
++	/// Finalizers get only an address, so the test's state is global.
++	static WORLD: RefCell<World> = RefCell::default();
++}
++
++fn with_node<T>(object: *mut u8, act: impl FnOnce(&mut World, usize) -> T) -> T {
++	let id = unsafe { *object.cast::<usize>().add(EDGES) };
++	WORLD.with_borrow_mut(|world| act(world, id))
++}
++
++unsafe extern "C" fn finalize(object: *mut u8) {
++	with_node(object, |world, id| world.nodes[id].finalized += 1);
++}
++
++/// Called with the heap locked, by `collect`, so the world must not be borrowed.
++unsafe fn needs_run(object: *mut u8) -> bool {
++	with_node(object, |world, id| world.nodes[id].ran == 0)
++}
++
++unsafe extern "C" fn run(object: *mut u8) {
++	with_node(object, |world, id| {
++		world.check("in a finalizer", &[id]);
++		world.nodes[id].ran += 1;
++		let kept = match world.nodes[id].action.unwrap() {
++			Action::Nothing => None,
++			Action::Allocate(count) => (0..count).map(|_| world.add(16, Some(None), None)).last(),
++			Action::KeepSelf => Some(id),
++			Action::KeepEdge(slot) => world.nodes[id].edges[slot],
++			Action::KeepWeak => {
++				world.nodes[id].weak.filter(|&target| world.nodes[target].finalized == 0)
++			},
++		};
++		world.kept.extend(kept);
++	});
++}
++
++fn check(rounds: Vec<Round>) -> Result<(), TestCaseError> {
++	let _marking = reset_write_barrier_for_test();
++	WORLD.set(World::default());
++	let heap: *const Heap = WORLD.with_borrow(|world| &raw const world.heap);
++	// The heap has its own locks and stays where it is; finalizers borrow the
++	// rest of the world while it collects.
++	let heap = unsafe { &*heap };
++	let info = |finalize| GcTypeInfo { size: HEADER, trace: trace_node, finalize };
++	heap.register_type(PLAIN, info(None));
++	heap.register_type(OWNING, info(Some(finalize)));
++	heap.register_type(CODE, info(Some(finalize)));
++	heap.register_code_finalizer(CODE, CodeFinalizer { needs: needs_run, run, releases: false });
++
++	let mut live: BTreeSet<usize> = BTreeSet::new();
++	for round in rounds {
++		let (addresses, roots) = WORLD.with_borrow_mut(|world| {
++			for new in round.new_nodes {
++				let id = world.add(new.extra, new.kind, None);
++				live.insert(id);
++				let ids: Vec<usize> = live.iter().copied().collect();
++				// Types without a finalizer have no weak references.
++				world.nodes[id].weak = new
++					.weak
++					.map(|target| ids[target % ids.len()])
++					.filter(|&target| world.nodes[target].type_id != PLAIN);
++			}
++			if round.forget {
++				world.kept.clear();
++			}
++			let ids: Vec<usize> = live.iter().copied().collect();
++			if ids.is_empty() {
++				return (Vec::new(), Vec::new());
++			}
++			for (from, slot, to) in round.edges {
++				let from = ids[from % ids.len()];
++				let to = to.map(|to| ids[to % ids.len()]);
++				world.nodes[from].edges[slot] = to;
++				let target = to.map_or(std::ptr::null_mut(), |to| world.nodes[to].address);
++				unsafe { *world.nodes[from].address.cast::<*mut u8>().add(slot) = target };
++			}
++			let mut roots: Vec<usize> = round.roots.iter().map(|root| ids[root % ids.len()]).collect();
++			roots.extend(&world.kept);
++			(roots.iter().map(|&id| world.nodes[id].address).collect(), roots)
++		});
++		let expected_bytes = WORLD.with_borrow(|world| -> usize {
++			let addresses: Vec<_> =
++				world.reachable(roots.iter().copied()).iter().map(|&id| world.nodes[id].address).collect();
++			heap.describe_objects(&addresses).iter().flatten().map(|info| info.bytes).sum()
++		});
++
++		heap.collect(&mut Roots(addresses));
++
++		live = WORLD.with_borrow_mut(|world| {
++			let mut roots = roots;
++			roots.extend(&world.kept);
++			world.check("after a collection", &roots);
++			world.reachable(roots)
++		});
++		let errors = WORLD.with_borrow_mut(|world| std::mem::take(&mut world.errors));
++		prop_assert!(errors.is_empty(), "{errors:?}");
++		prop_assert_eq!(heap.reachable_bytes(), expected_bytes, "reachable bytes");
++	}
++
++	// Without roots everything goes, after each finalizer has run once. Code can
++	// keep something once per node, so it is forgotten each time.
++	for _ in 0..8 {
++		WORLD.with_borrow_mut(|world| world.kept.clear());
++		heap.collect(&mut Roots(Vec::new()));
++	}
++	WORLD.with_borrow(|world| {
++		prop_assert_eq!(heap.stats().objects, 0);
++		prop_assert_eq!(heap.live_bytes(), 0);
++		for (id, node) in world.nodes.iter().enumerate() {
++			prop_assert_eq!(node.finalized, usize::from(node.type_id != PLAIN), "finalized {}", id);
++			prop_assert_eq!(node.ran, usize::from(node.type_id == CODE), "ran {}", id);
++		}
++		Ok(())
++	})
++}
++
++proptest! {
++	#[test]
++	fn finalizers_see_and_keep_intact_objects(rounds in rounds(false)) {
++		check(rounds)?;
++	}
++
++	/// Finding F1: fails on f567611.
++	#[test]
++	fn weak_references_give_intact_objects(rounds in rounds(true)) {
++		check(rounds)?;
++	}
++}
+diff --git a/pon-runtime/src/properties.rs b/pon-runtime/src/properties.rs
+index 155526c..7df760c 100644
+--- a/pon-runtime/src/properties.rs
++++ b/pon-runtime/src/properties.rs
+@@ -1,6 +1,11 @@
+ //! Property-based tests of the core containers and integers, each against a
+ //! simple model.
+ 
++mod instances;
++mod mixed_numbers;
++mod reentrant;
++mod sets;
++
+ use std::ptr;
+ 
+ use num_bigint::{BigInt, Sign};
+diff --git a/pon-runtime/src/properties/instances.rs b/pon-runtime/src/properties/instances.rs
+new file mode 100644
+index 0000000..3f9b56d
+--- /dev/null
++++ b/pon-runtime/src/properties/instances.rs
+@@ -0,0 +1,161 @@
++//! Collections of instances with `__del__` and weak references.
++
++use std::{
++	cell::RefCell,
++	collections::BTreeSet,
++	ptr,
++	sync::atomic::{AtomicI64, Ordering},
++};
++
++use proptest::{collection::vec, option, prelude::*};
++
++use super::{Object, start};
++use crate::{
++	abi::{collect, pon_call, pon_const_int, pon_make_function, pon_none},
++	intern::intern,
++	object::{PyObject, PyType},
++	rooted::Rooted,
++	thread_state::{pon_err_clear, pon_err_occurred},
++	types::{type_, weakref::weakref_ref_type},
++};
++
++const EDGES: [&str; 2] = ["left", "right"];
++
++#[derive(Clone, Debug)]
++struct New {
++	/// Whether the class has a `__del__`, which keeps what `weak` refers to.
++	del:  bool,
++	weak: Option<usize>,
++	edges: [Option<usize>; 2],
++	/// The program keeps the instance until the end of the round.
++	hold: bool,
++}
++
++struct Node {
++	edges: [Option<usize>; 2],
++}
++
++struct World {
++	/// Differs between test cases.
++	case:  i64,
++	nodes: Vec<Node>,
++	kept:  Rooted<Object>,
++}
++
++static CASES: AtomicI64 = AtomicI64::new(0);
++
++thread_local! {
++	static WORLD: RefCell<Option<World>> = const { RefCell::new(None) };
++}
++
++fn attribute(object: Object, name: &str) -> Option<Object> {
++	let get = unsafe { (*(*object).ob_type).tp_getattro }.unwrap();
++	let name = unsafe { crate::abi::pon_const_str(name.as_ptr(), name.len()) };
++	let value = unsafe { get(object, name) };
++	assert_eq!(value.is_null(), pon_err_occurred());
++	pon_err_clear();
++	(!value.is_null()).then_some(value)
++}
++
++fn set_attribute(object: Object, name: &str, value: Object) {
++	let set = unsafe { (*(*object).ob_type).tp_setattro }.unwrap();
++	let name = unsafe { crate::abi::pon_const_str(name.as_ptr(), name.len()) };
++	assert_eq!(unsafe { set(object, name, value) }, 0);
++}
++
++unsafe extern "C" fn del(argv: *mut *mut PyObject, _argc: usize) -> *mut PyObject {
++	// The heap is shared, so garbage of one case may die in another case or in
++	// another test.
++	let case = attribute(unsafe { *argv }, "case").map(super::number);
++	let current = WORLD.with_borrow(|world| world.as_ref().map(|world| world.case.into()));
++	if case != current {
++		return unsafe { pon_none() };
++	}
++	if let Some(weak) = attribute(unsafe { *argv }, "weak") {
++		let target = unsafe { pon_call(weak, ptr::null_mut(), 0) };
++		if target != unsafe { pon_none() } {
++			WORLD.with_borrow_mut(|world| world.as_mut().unwrap().kept.push(target));
++		}
++	}
++	unsafe { pon_none() }
++}
++
++fn class(with_del: bool) -> *mut PyType {
++	let namespace = type_::new_namespace();
++	if with_del {
++		let name = intern("__del__");
++		unsafe { (*namespace).set(name, pon_make_function(del as *const u8, 1, name)) };
++	}
++	unsafe { type_::build_class_from_namespace("Node", &[], namespace, &[]) }.cast()
++}
++
++/// Walks the real objects from `from` and compares them with the model.
++fn check(from: &[Object]) -> Result<(), TestCaseError> {
++	let mut pending = from.to_vec();
++	let mut seen = BTreeSet::new();
++	while let Some(object) = pending.pop() {
++		if !seen.insert(object) {
++			continue;
++		}
++		let id = attribute(object, "id");
++		prop_assert!(id.is_some(), "a reachable instance has lost its attributes");
++		let id = usize::try_from(super::number(id.unwrap())).unwrap();
++		let edges = WORLD.with_borrow(|world| world.as_ref().unwrap().nodes[id].edges);
++		for (name, edge) in EDGES.iter().zip(edges) {
++			let target = attribute(object, name);
++			prop_assert_eq!(target.is_some(), edge.is_some());
++			pending.extend(target);
++		}
++	}
++	Ok(())
++}
++
++proptest! {
++	/// Finding F1: fails on f567611.
++	#[test]
++	fn instances_from_weak_references_are_intact(rounds in vec(vec(
++		(any::<bool>(), option::of(any::<usize>()), [option::of(any::<usize>()), option::of(any::<usize>())], any::<bool>())
++			.prop_map(|(del, weak, edges, hold)| New { del, weak, edges, hold }),
++		0..8,
++	), 1..5)) {
++		let _guard = start();
++		let classes = [class(false), class(true)];
++		let case = CASES.fetch_add(1, Ordering::Relaxed);
++		WORLD.set(Some(World { case, nodes: Vec::new(), kept: Rooted::new() }));
++		for round in rounds {
++			let mut new: Rooted<Object> = Rooted::new();
++			let first = WORLD.with_borrow(|world| world.as_ref().unwrap().nodes.len());
++			for (at, node) in round.iter().enumerate() {
++				let class = classes[usize::from(node.del)];
++				let object = unsafe { type_::type_new(class, ptr::null_mut(), ptr::null_mut()) };
++				new.push(object);
++				set_attribute(object, "case", unsafe { pon_const_int(case) });
++				set_attribute(object, "id", unsafe { pon_const_int((first + at) as i64) });
++			}
++			for (at, node) in round.iter().enumerate() {
++				let edges = node.edges.map(|to| to.map(|to| to % new.len()));
++				for (name, edge) in EDGES.iter().zip(edges) {
++					if let Some(to) = edge {
++						set_attribute(new[at], name, new[to]);
++					}
++				}
++				if let Some(to) = node.weak {
++					let weak = unsafe { pon_call(weakref_ref_type(), [new[to % new.len()]].as_mut_ptr(), 1) };
++					set_attribute(new[at], "weak", weak);
++				}
++				let edges = edges.map(|to| to.map(|to| first + to));
++				WORLD.with_borrow_mut(|world| world.as_mut().unwrap().nodes.push(Node { edges }));
++			}
++			let held: Rooted<Object> =
++				new.iter().zip(&round).filter(|(_, node)| node.hold).map(|(&object, _)| object).collect();
++			drop(new);
++			for _ in 0..2 {
++				collect().unwrap();
++				let kept = WORLD.with_borrow(|world| world.as_ref().unwrap().kept.to_vec());
++				check(&held)?;
++				check(&kept)?;
++			}
++		}
++		WORLD.set(None);
++	}
++}
+diff --git a/pon-runtime/src/properties/mixed_numbers.rs b/pon-runtime/src/properties/mixed_numbers.rs
+new file mode 100644
+index 0000000..85508bc
+--- /dev/null
++++ b/pon-runtime/src/properties/mixed_numbers.rs
+@@ -0,0 +1,44 @@
++//! Comparisons of an int with a float, against exact arithmetic.
++
++use std::ptr;
++
++use num_bigint::BigInt;
++use num_traits::FromPrimitive;
++use proptest::prelude::*;
++
++use super::{integer, returned, start};
++use crate::{
++	abi::object::pon_rich_compare,
++	abstract_op::*,
++	types::{bool_, float, int},
++};
++
++proptest! {
++	#[test]
++	fn ints_and_floats_compare_exactly(value in integer(), other in integer(), halves in 0i32..2) {
++		let _guard = start();
++		// Rounding `value` gives a float close to it.
++		for other in [&value, &other] {
++			let Some(other) = num_traits::ToPrimitive::to_f64(other).filter(|value| value.is_finite()) else {
++				continue;
++			};
++			let other = other + f64::from(halves) / 2.0;
++			// Both sides doubled, so that the float is a whole number.
++			let (left, right) = (&value * 2, BigInt::from_f64(other * 2.0).unwrap());
++			let objects = (int::from_bigint(value.clone()), float::from_f64(other));
++			for (op, swapped, expected) in [
++				(RICH_LT, RICH_GT, left < right),
++				(RICH_LE, RICH_GE, left <= right),
++				(RICH_EQ, RICH_EQ, left == right),
++				(RICH_NE, RICH_NE, left != right),
++				(RICH_GT, RICH_LT, left > right),
++				(RICH_GE, RICH_LE, left >= right),
++			] {
++				let expected = Some(bool_::from_bool(expected));
++				let compare = |op, a, b| returned(unsafe { pon_rich_compare(op, a, b, ptr::null_mut()) });
++				prop_assert_eq!(compare(op, objects.0, objects.1), expected, "{} {}", op, other);
++				prop_assert_eq!(compare(swapped, objects.1, objects.0), expected, "swapped {} {}", op, other);
++			}
++		}
++	}
++}
+diff --git a/pon-runtime/src/properties/reentrant.rs b/pon-runtime/src/properties/reentrant.rs
+new file mode 100644
+index 0000000..bfe285b
+--- /dev/null
++++ b/pon-runtime/src/properties/reentrant.rs
+@@ -0,0 +1,163 @@
++//! Dicts whose keys have an `__eq__` that changes the dict.
++
++use std::{cell::RefCell, ptr};
++
++use proptest::{collection::vec, option, prelude::*};
++
++use super::{Object, start};
++use crate::{
++	abi::{pon_const_int, pon_make_function},
++	intern::intern,
++	object::{PyObject, PyType},
++	rooted::Rooted,
++	types::{bool_, dict, type_},
++};
++
++/// What `__eq__` does to the dict, once per lookup. Numbers wrap around.
++#[derive(Clone, Debug)]
++enum Change {
++	Remove(usize),
++	Insert(i64),
++	Clear,
++}
++
++struct State {
++	dict:    Object,
++	/// All keys made so far; equal exactly if their numbers are.
++	keys:    Rooted<Object>,
++	numbers: Vec<u8>,
++	change:  Option<Change>,
++	/// Keys in the dict with their values.
++	model:   Vec<(Object, i64)>,
++}
++
++thread_local! {
++	static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
++}
++
++fn state<T>(act: impl FnOnce(&mut State) -> T) -> T {
++	STATE.with_borrow_mut(|state| act(state.as_mut().unwrap()))
++}
++
++fn number_of(state: &State, key: Object) -> u8 {
++	state.numbers[state.keys.iter().position(|&other| other == key).unwrap()]
++}
++
++unsafe extern "C" fn hash(_argv: *mut *mut PyObject, _argc: usize) -> *mut PyObject {
++	unsafe { pon_const_int(7) }
++}
++
++unsafe extern "C" fn equal(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
++	let args = unsafe { std::slice::from_raw_parts(argv, argc) };
++	let (equal, dict, change) = state(|state| {
++		let equal = number_of(state, args[0]) == number_of(state, args[1]);
++		(equal, state.dict, state.change.take())
++	});
++	match change {
++		Some(Change::Remove(at)) => {
++			let key = state(|state| {
++				let at = at % state.model.len().max(1);
++				(at < state.model.len()).then(|| state.model.remove(at).0)
++			});
++			if let Some(key) = key {
++				// The key itself is found without `__eq__` only if none is before
++				// it, so remove it by position.
++				let entries = unsafe { dict::dict_entries_snapshot(dict) }.unwrap();
++				let kept: Vec<_> = entries.iter().copied().filter(|entry| entry.key != key).collect();
++				unsafe { dict::dict_clear(dict).unwrap() };
++				for entry in kept {
++					unsafe { dict::dict_insert(dict, entry.key, entry.value) }.unwrap();
++				}
++			}
++		},
++		Some(Change::Insert(value)) => {
++			// A string never equals a key of this class.
++			let key = unsafe { crate::abi::pon_const_str(b"x".as_ptr(), 1) };
++			unsafe { dict::dict_insert(dict, key, pon_const_int(value)) }.unwrap();
++		},
++		Some(Change::Clear) => {
++			state(|state| state.model.clear());
++			unsafe { dict::dict_clear(dict) }.unwrap();
++		},
++		None => {},
++	}
++	bool_::from_bool(equal)
++}
++
++fn class() -> *mut PyType {
++	let namespace = type_::new_namespace();
++	for (name, code, argc) in
++		[("__eq__", equal as *const u8, 2), ("__hash__", hash as *const u8, 1)]
++	{
++		let function = unsafe { pon_make_function(code, argc, intern(name)) };
++		unsafe { (*namespace).set(intern(name), function) };
++	}
++	unsafe { type_::build_class_from_namespace("Key", &[], namespace, &[]) }.cast()
++}
++
++fn change() -> impl Strategy<Value = Change> {
++	prop_oneof![
++		3 => any::<usize>().prop_map(Change::Remove),
++		1 => any::<i8>().prop_map(|value| Change::Insert(value.into())),
++		1 => Just(Change::Clear),
++	]
++}
++
++proptest! {
++	/// A lookup gives the value of an equal key that was in the dict at some
++	/// time during the lookup, or nothing.
++	#[test]
++	fn lookups_survive_changes_by_eq(
++		keys in vec(any::<u8>(), 1..8),
++		lookups in vec((any::<u8>(), option::of(change())), 1..8),
++	) {
++		let _guard = start();
++		let class = class();
++		let new_key = |number: u8| {
++			let key = unsafe { type_::type_new(class, ptr::null_mut(), ptr::null_mut()) };
++			state(|state| {
++				state.keys.push(key);
++				state.numbers.push(number % 8);
++			});
++			key
++		};
++		let dict = unsafe { crate::abi::map::pon_build_map(ptr::null_mut(), 0) };
++		STATE.set(Some(State {
++			dict,
++			keys: Rooted::new(),
++			numbers: Vec::new(),
++			change: None,
++			model: Vec::new(),
++		}));
++		for (value, number) in keys.into_iter().enumerate() {
++			let key = new_key(number);
++			unsafe { dict::dict_insert(dict, key, pon_const_int(value as i64)) }.unwrap();
++			state(|state| {
++				let number = state.numbers[state.numbers.len() - 1];
++				let old = (0..state.model.len()).find(|&at| number_of(state, state.model[at].0) == number);
++				match old {
++					Some(at) => state.model[at].1 = value as i64,
++					None => state.model.push((key, value as i64)),
++				}
++			});
++		}
++		for (number, change) in lookups {
++			let key = new_key(number);
++			let before = state(|state| {
++				state.change = change;
++				state.model.iter().find(|(other, _)| number_of(state, *other) == number % 8).map(|found| found.1)
++			});
++			let found = unsafe { dict::dict_get(dict, key) }.unwrap();
++			let after = state(|state| {
++				state.change = None;
++				state.model.iter().any(|(other, _)| number_of(state, *other) == number % 8)
++			});
++			let found = found.map(|value| i64::try_from(super::number(value)).unwrap());
++			if after {
++				prop_assert_eq!(found, before);
++			} else {
++				prop_assert!(found.is_none() || found == before, "{:?} is the value of another key", found);
++			}
++		}
++	}
++}
+diff --git a/pon-runtime/src/properties/sets.rs b/pon-runtime/src/properties/sets.rs
+new file mode 100644
+index 0000000..298fff5
+--- /dev/null
++++ b/pon-runtime/src/properties/sets.rs
+@@ -0,0 +1,281 @@
++//! Sets with iterators, copies and collections: the model and the step-vector
++//! test that runs it.
++
++use std::{ptr, sync::MutexGuard};
++
++use proptest::{collection::vec, prelude::*};
++
++use super::{Key, Object, key, start};
++use crate::{
++	abi::{
++		collect,
++		exception_type_object,
++		exc::pon_exc_matches,
++		map::{
++			pon_build_set, pon_set_bound_method, pon_set_iter, pon_set_iter_next, set_inplace_operator,
++		},
++		pon_call,
++	},
++	rooted::Rooted,
++	thread_state::{pon_err_clear, pon_err_occurred},
++	types::{bool_, exc::ExceptionKind, float, set_, type_::unicode_text},
++};
++
++#[derive(Clone, Debug)]
++pub(super) enum Step {
++	Add(Key),
++	Discard(Key),
++	Contains(Key),
++	Clear,
++	/// `s &= {...}`
++	Retain(Vec<Key>),
++	/// Replaces the second set by a copy of the first.
++	Copy,
++	/// Changes the copy only.
++	AddToCopy(Key),
++	StartIterator,
++	Next,
++	Collect,
++}
++
++#[derive(Clone, Debug, PartialEq)]
++pub(super) enum Next {
++	Any,
++	Element,
++	End,
++	Error,
++}
++
++#[derive(Clone, Debug, Default)]
++pub(super) struct Model {
++	pub(super) main: Vec<Key>,
++	copy:            Vec<Key>,
++	/// Size at the start, elements returned, and whether the set changed.
++	pub(super) iterator: Option<(usize, usize, bool)>,
++	/// Whether the last `Discard` or `Contains` found its key.
++	found: bool,
++	/// What the last `Next` must give, unless the iterator has ended.
++	next:  Option<Next>,
++}
++
++fn insert(set: &mut Vec<Key>, key: &Key) -> bool {
++	let new = !set.iter().any(|other| other.same(key));
++	if new {
++		set.push(key.clone());
++	}
++	new
++}
++
++impl Model {
++	pub(super) fn apply(&mut self, step: &Step) {
++		let size = self.main.len();
++		self.found = match step {
++			Step::Discard(key) | Step::Contains(key) => self.main.iter().any(|other| other.same(key)),
++			_ => false,
++		};
++		let changed = match step {
++			Step::Add(key) => insert(&mut self.main, key),
++			Step::Discard(key) => {
++				self.main.retain(|other| !other.same(key));
++				self.found
++			},
++			Step::Clear => {
++				self.main.clear();
++				size != 0
++			},
++			Step::Retain(keys) => {
++				self.main.retain(|key| keys.iter().any(|other| other.same(key)));
++				// Which of two equal elements stays, and so the order, is open.
++				true
++			},
++			Step::Copy => {
++				self.copy = self.main.clone();
++				false
++			},
++			Step::AddToCopy(key) => {
++				insert(&mut self.copy, key);
++				false
++			},
++			Step::StartIterator => {
++				self.iterator = Some((size, 0, false));
++				false
++			},
++			Step::Next => {
++				self.next = self.iterator.as_mut().map(|(used, returned, modified)| {
++					if *used != size {
++						// The error is permanent.
++						*used = usize::MAX;
++						Next::Error
++					} else if *modified {
++						Next::Any
++					} else if *returned == size {
++						Next::End
++					} else {
++						*returned += 1;
++						Next::Element
++					}
++				});
++				false
++			},
++			Step::Contains(_) | Step::Collect => false,
++		};
++		if let Some((_, _, modified)) = &mut self.iterator {
++			*modified |= changed;
++		}
++	}
++}
++
++const MAIN: usize = 0;
++const COPY: usize = 1;
++const ITERATOR: usize = 2;
++
++pub(super) struct Sets {
++	/// The two sets and the iterator or null.
++	objects: Rooted<Object>,
++	/// The iterator's elements so far, and whether it has ended.
++	seen:    Vec<Result<i64, String>>,
++	ended:   bool,
++	_guard:  MutexGuard<'static, ()>,
++}
++
++fn new_set() -> Object {
++	unsafe { pon_build_set(ptr::null_mut(), 0) }
++}
++
++/// What `Key::identity` gives for the key an element was made from.
++fn identity(element: Object) -> Result<i64, String> {
++	unsafe {
++		if let Some(value) = bool_::to_bool(element) {
++			Ok(i64::from(value))
++		} else if let Some(value) = float::to_f64(element) {
++			Ok(value as i64)
++		} else if let Some(text) = unicode_text(element) {
++			Err(text.to_owned())
++		} else {
++			Ok(super::number(element).try_into().expect("a small int"))
++		}
++	}
++}
++
++fn identities(keys: &[Key]) -> Vec<Result<i64, String>> {
++	keys.iter().map(|key| key.identity().map_err(str::to_owned)).collect()
++}
++
++impl Sets {
++	pub(super) fn new() -> Self {
++		let guard = start();
++		let objects = vec![new_set(), new_set(), ptr::null_mut()].into();
++		Self { objects, seen: Vec::new(), ended: false, _guard: guard }
++	}
++
++	/// Runs `step`; `model` has already taken it.
++	pub(super) fn apply(&mut self, step: Step, model: &Model) {
++		let set = self.objects[MAIN];
++		match step {
++			Step::Add(key) => unsafe { set_::set_add(set, key.object()) }.unwrap(),
++			Step::Discard(key) => {
++				let found = unsafe { set_::set_remove(set, key.object()) }.unwrap();
++				assert_eq!(found, model.found, "discarded");
++			},
++			Step::Contains(key) => {
++				let found = unsafe { set_::set_contains(set, key.object()) }.unwrap();
++				assert_eq!(found, model.found, "contains");
++			},
++			Step::Clear => unsafe { set_::set_clear(set) }.unwrap(),
++			Step::Retain(keys) => {
++				let mut keys: Vec<Object> = keys.iter().map(Key::object).collect();
++				let other = unsafe { pon_build_set(keys.as_mut_ptr(), keys.len()) };
++				assert_eq!(unsafe { set_inplace_operator("intersection_update", set, other) }, set);
++			},
++			Step::Copy => {
++				let copy = unsafe { pon_call(pon_set_bound_method(set, "copy"), ptr::null_mut(), 0) };
++				assert!(!copy.is_null());
++				self.objects[COPY] = copy;
++			},
++			Step::AddToCopy(key) => {
++				unsafe { set_::set_add(self.objects[COPY], key.object()) }.unwrap();
++			},
++			Step::StartIterator => {
++				self.objects[ITERATOR] = unsafe { pon_set_iter(set) };
++				self.seen.clear();
++				self.ended = false;
++			},
++			Step::Next => {
++				if let Some(expected) = &model.next {
++					self.next(expected, &identities(&model.main));
++				}
++			},
++			Step::Collect => collect().unwrap(),
++		}
++	}
++
++	fn next(&mut self, expected: &Next, elements: &[Result<i64, String>]) {
++		let element = unsafe { pon_set_iter_next(self.objects[ITERATOR]) };
++		let got = if !element.is_null() {
++			let element = identity(element);
++			assert!(elements.contains(&element), "{element:?} is not in the set");
++			if *expected == Next::Element {
++				assert!(!self.seen.contains(&element), "{element:?} came twice");
++			}
++			self.seen.push(element);
++			Next::Element
++		} else {
++			assert!(pon_err_occurred());
++			let stop = exception_type_object(ExceptionKind::StopIteration);
++			let stopped = unsafe { pon_exc_matches(stop.cast()) } == 1;
++			pon_err_clear();
++			if stopped { Next::End } else { Next::Error }
++		};
++		if self.ended {
++			assert_eq!(got, Next::End);
++		} else if *expected != Next::Any {
++			assert_eq!(got, *expected);
++		}
++		self.ended |= got == Next::End;
++	}
++
++	pub(super) fn check(&self, model: &Model) {
++		for (set, keys) in [(self.objects[MAIN], &model.main), (self.objects[COPY], &model.copy)] {
++			let entries = unsafe { set_::entries_snapshot(set) }.unwrap();
++			let mut elements: Vec<_> = entries.iter().map(|&element| identity(element)).collect();
++			let mut expected = identities(keys);
++			elements.sort();
++			expected.sort();
++			assert_eq!(elements, expected);
++			for key in keys {
++				assert!(unsafe { set_::set_contains(set, key.object()) }.unwrap(), "{key:?} not found");
++			}
++		}
++		assert!(!pon_err_occurred());
++	}
++}
++
++// --- The step-vector test --------------------------------------------------
++
++fn step() -> impl Strategy<Value = Step> {
++	prop_oneof![
++		8 => key().prop_map(Step::Add),
++		6 => key().prop_map(Step::Discard),
++		2 => key().prop_map(Step::Contains),
++		1 => Just(Step::Clear),
++		1 => vec(key(), 0..8).prop_map(Step::Retain),
++		1 => Just(Step::Copy),
++		2 => key().prop_map(Step::AddToCopy),
++		2 => Just(Step::StartIterator),
++		6 => Just(Step::Next),
++		1 => Just(Step::Collect),
++	]
++}
++
++proptest! {
++	#[test]
++	fn sets_match_a_model(steps in vec(step(), 0..80)) {
++		let mut model = Model::default();
++		let mut sets = Sets::new();
++		for step in steps {
++			model.apply(&step);
++			sets.apply(step, &model);
++			sets.check(&model);
++		}
++	}
++}
