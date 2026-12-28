@@ -505,6 +505,7 @@ const BENCH_WARMUP_REPS: usize = 1;
 const BENCH_TIMED_REPS: usize = 5;
 const TIER0_ONLY_ENV: &str = "PON_TIER0_ONLY";
 const SYNC_TIERUP_ENV: &str = "PON_SYNC_TIERUP";
+const OPTIMIZE_ENV: &str = "PON_OPTIMIZE";
 
 #[derive(Clone, Debug)]
 struct BenchMeasurement {
@@ -534,7 +535,7 @@ struct BenchRunConfig {
 }
 
 impl BenchRunConfig {
-	const DEFAULT_TIER_UP: Self = Self { tier0_only: false, sync_tierup: false };
+	const ASYNC_TIER_UP: Self = Self { tier0_only: false, sync_tierup: false };
 	const SYNC_TIER_UP: Self = Self { tier0_only: false, sync_tierup: true };
 	const TIER0_ONLY: Self = Self { tier0_only: true, sync_tierup: false };
 }
@@ -545,8 +546,8 @@ fn run_bench_gate(root: &Path, requested_modules: &[PathBuf]) -> Result<()> {
 	let mut failures = Vec::new();
 
 	println!(
-		"Phase D bench gate: {} kernel(s), tier-0-only via {TIER0_ONLY_ENV}=1, tier-up enabled by \
-		 default",
+		"Phase D bench gate: {} kernel(s), tier-0-only via {TIER0_ONLY_ENV}=1, tier-up via \
+		 {OPTIMIZE_ENV}=1",
 		scripts.len()
 	);
 
@@ -555,7 +556,7 @@ fn run_bench_gate(root: &Path, requested_modules: &[PathBuf]) -> Result<()> {
 		let tier0 = measure_bench_variant(root, &runner_binary, &script, BenchRunConfig::TIER0_ONLY)
 			.with_context(|| format!("failed to measure tier-0-only benchmark `{label}`"))?;
 		let tier1 =
-			measure_bench_variant(root, &runner_binary, &script, BenchRunConfig::DEFAULT_TIER_UP)
+			measure_bench_variant(root, &runner_binary, &script, BenchRunConfig::ASYNC_TIER_UP)
 				.with_context(|| format!("failed to measure tier-up benchmark `{label}`"))?;
 
 		if tier0.output != tier1.output {
@@ -601,12 +602,13 @@ fn run_python_bench_gate(
 	let pon_config = if sync_tierup {
 		BenchRunConfig::SYNC_TIER_UP
 	} else {
-		BenchRunConfig::DEFAULT_TIER_UP
+		// What a program gets by default.
+		BenchRunConfig::TIER0_ONLY
 	};
 	let tierup_mode = if sync_tierup {
-		"sync tier-up with PON_SYNC_TIERUP=1"
+		"sync tier-up with PON_OPTIMIZE=1 PON_SYNC_TIERUP=1"
 	} else {
-		"default async tier-up"
+		"without tier-up"
 	};
 
 	println!(
@@ -877,8 +879,10 @@ fn run_pon_bench(
 	command.arg(script).current_dir(root);
 	if config.tier0_only {
 		command.env(TIER0_ONLY_ENV, "1");
+		command.env_remove(OPTIMIZE_ENV);
 	} else {
 		command.env_remove(TIER0_ONLY_ENV);
+		command.env(OPTIMIZE_ENV, "1");
 	}
 	if config.sync_tierup {
 		command.env(SYNC_TIERUP_ENV, "1");

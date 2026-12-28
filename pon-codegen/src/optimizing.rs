@@ -104,13 +104,25 @@ pub enum LoweringStep {
 ///
 /// Generator/coroutine bodies are excluded: they compile through the pin J0.1
 /// two-function baseline scheme only (tier-1 generator regions are O5 scope).
+///
+/// So are functions with a `try` or `with` statement. This tier sends every
+/// error out of the function, and a handler would have to find the values of
+/// the locals that it keeps unboxed.
 #[must_use]
 pub fn plan_function(function: &Function) -> Option<OptimizingPlan> {
-	if function.is_generator {
+	if function.is_generator || has_exception_handler(function) {
 		return None;
 	}
 	let region = region::find_maximal_typed_region(function)?;
 	typed_for_nexts_have_fast_range_specs(function, &region).then(|| plan_region(function, region))
+}
+
+fn has_exception_handler(function: &Function) -> bool {
+	function
+		.blocks
+		.iter()
+		.flat_map(|block| &block.insts)
+		.any(|inst| matches!(inst.kind, InstKind::PushExcInfo { .. }))
 }
 
 fn typed_for_nexts_have_fast_range_specs(function: &Function, region: &TypedRegion) -> bool {

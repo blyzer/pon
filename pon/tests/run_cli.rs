@@ -1607,6 +1607,10 @@ print("ok")
 /// Runs `source` with pon in a fresh directory and requires a clean exit.
 #[cfg(unix)]
 fn assert_script_passes(tag: &str, source: &str) {
+	assert_script_passes_with(tag, source, &[]);
+}
+
+fn assert_script_passes_with(tag: &str, source: &str, variables: &[(&str, &str)]) {
 	let dir = TempDir::new(tag);
 	let script = dir.path().join("check.py");
 	fs::write(&script, source).unwrap();
@@ -1614,6 +1618,7 @@ fn assert_script_passes(tag: &str, source: &str) {
 		.arg("run")
 		.arg(&script)
 		.current_dir(dir.path())
+		.envs(variables.iter().copied())
 		.output()
 		.unwrap();
 	assert!(
@@ -1622,6 +1627,314 @@ fn assert_script_passes(tag: &str, source: &str) {
 		output.status,
 		String::from_utf8_lossy(&output.stdout),
 		String::from_utf8_lossy(&output.stderr)
+	);
+}
+
+#[test]
+fn weak_references_to_dead_objects_are_cleared_first() {
+	let source = r#"
+import gc, os, sys, weakref
+
+stress = "PON_GC_STRESS" in os.environ
+class Plain:
+    def __init__(self, n): self.n = n
+class Table(dict): pass
+class Items(list): pass
+class Slotted:
+    __slots__ = ("n", "__weakref__")
+    def __init__(self, n): self.n = n
+def function(n):
+    def inner(): return n
+    return inner
+makers = [Plain, lambda n: Table({n: [n]}), lambda n: Items([n, [n]]), Slotted, function]
+
+def whole(value):
+    if isinstance(value, Table): return [[n] for n in value] == list(value.values()) != []
+    if isinstance(value, Items): return value[1] == [value[0]]
+    return isinstance(value() if callable(value) else value.n, int)
+
+def clear_stack(n):
+    if n: a = b = c = d = None; return clear_stack(n - 1)
+
+kept, seen = [], []
+class Reader:
+    def __init__(self, ref): self.ref = ref
+    def __del__(self):
+        seen.append("del")
+        kept.append(self.ref())
+class Ref(weakref.ref):
+    __slots__ = ("key",)
+
+def by_del(make):
+    for n in range(40):
+        value = make(n)
+        reader = Reader(weakref.ref(value))
+        reader.cycle = reader
+def by_callback(make):
+    for n in range(40):
+        first, second = make(n), make(n)
+        other = weakref.ref(second)
+        def called(ref, other=other): seen.append("callback"); kept.append(other()); kept.append(ref())
+        refs.append(weakref.ref(first, called))
+def by_subclass(make):
+    for n in range(40):
+        first, second = make(n), make(n)
+        other = weakref.ref(second)
+        def called(ref, other=other): seen.append(ref.key); kept.append(other()); kept.append(ref())
+        ref = Ref(first, called); ref.key = "key"; refs.append(ref)
+
+for make in makers:
+    for case, name in ((by_del, "del"), (by_callback, "callback"), (by_subclass, "key")):
+        refs = []
+        seen.clear()
+        case(make)
+        [0] * 1000
+        for _ in range(4): gc.collect()
+        assert seen.count(name) >= 38, (case, seen)
+        # Under stress a collection can come while a value is still in use.
+        assert stress or all(value is None for value in kept), (case, make)
+        for _ in range(3): gc.collect()
+        for value in kept: assert value is None or whole(value), (case, make)
+        kept.clear()
+
+# What a `__del__` holds itself is still whole, and so is what it saves.
+class Owner:
+    def __init__(self, n): self.child = Plain(n); self.ref = weakref.ref(self.child); self.n = n
+    def __del__(self): kept.append((self.n, self.child, self.ref()))
+def owners():
+    for n in range(40): Owner(n)
+owners()
+for _ in range(4): gc.collect()
+assert len(kept) >= 38
+for n, child, found in kept: assert child.n == n and (found is child or found is None)
+
+# The callback of a weak reference that is dead itself does not run.
+def both():
+    for n in range(40):
+        value = Plain(n)
+        value.me = value
+        value.ref = Ref(value, seen.append)
+seen.clear()
+both()
+for _ in range(4): gc.collect()
+assert not seen, seen
+cache = {}
+def fill(live):
+    for n in live:
+        cache[n] = weakref.KeyedRef(live[n], lambda ref: cache.pop(ref.key), n)
+def replace(live):
+    for n in list(live): live[n] = Plain(n)
+    fill(live)
+live = {n + 0.5: Plain(n) for n in range(30)}
+fill(live)
+for wait in 0, 1, 2:
+    for _ in range(wait): gc.collect()
+    replace(live)
+    for _ in range(4): gc.collect()
+    assert len(cache) == 30 and all(cache[n]() is live[n] for n in live), len(cache)
+live.clear()
+for _ in range(4): gc.collect()
+assert len(cache) <= 2, len(cache)
+
+# New weak references to a dead value do not keep it, nor its callbacks, waiting.
+seen.clear()
+refs = []
+def touch():
+    for ref in refs:
+        value = ref()
+        if value is not None: weakref.KeyedRef(value, seen.append, 0)
+def add(n):
+    value = Plain(n)
+    refs.append(Ref(value, lambda ref: seen.append(ref.key)))
+    refs[-1].key = n
+for n in range(30):
+    add(n)
+    touch()
+    clear_stack(10)
+    gc.collect()
+    assert len(seen) >= n - 8, (n, seen)
+for _ in range(4): gc.collect()
+assert set(range(28)) <= set(seen) <= set(range(30)) and len(seen) == len(set(seen)), seen
+
+# What still leads to such a reference finds a whole one.
+class Closes:
+    def __del__(self): seen.append(weakref.getweakrefs(target))
+target = Plain(0)
+def drop():
+    for n in range(30):
+        ref = Ref(target)
+        ref.key = n + 0.5
+        closes = Closes()
+        closes.me = closes
+seen.clear()
+drop()
+for _ in range(4):
+    gc.collect()
+    seen.append(weakref.getweakrefs(target))
+for refs in seen:
+    for ref in refs: assert ref() is target and ref.key % 1 == 0.5
+class Dies(Plain):
+    def __del__(self): pass
+def closing():
+    for n in range(30):
+        value = Dies(n)
+        ref = Ref(value, seen.append)
+        ref.key = n + 0.5
+seen.clear()
+refs = None
+closing()
+for _ in range(4): gc.collect()
+for ref in seen: assert ref.key % 1 == 0.5
+
+# Callbacks run after the `__del__` methods of the same collection, in order.
+class Resource(Plain):
+    open = True
+    def __del__(self): self.open = False
+def resources():
+    for n in range(20):
+        first, resource = Plain(n), Resource(n)
+        refs.append(weakref.ref(first, lambda _, other=weakref.ref(resource): kept.append(other())))
+        weakref.finalize(first, seen.append, n)
+refs = []
+kept.clear()
+seen.clear()
+resources()
+for _ in range(4): gc.collect()
+assert len(seen) >= 18 and (stress or seen == sorted(seen)), seen
+assert stress or all(value is None or value.open for value in kept)
+
+# A callback can get a value that is too new to be collected, whole.
+def recent(refs):
+    old, first = Plain({"k": [1, 2]}), Plain(0)
+    for _ in range(2): gc.collect()
+    new = Plain(old)
+    refs.append(weakref.ref(first, lambda _, new=weakref.ref(new): kept.append(new())))
+for _ in range(20):
+    refs = []
+    kept.clear()
+    recent(refs)
+    clear_stack(30)
+    for _ in range(3): gc.collect()
+    for value in kept: assert value is None or value.n.n == {"k": [1, 2]}
+"#;
+	assert_script_passes("pon-weakref-order", source);
+	assert_script_passes_with("pon-weakref-order-stress", source, &[
+		("PON_GC_STRESS", "50"),
+		("PON_GC_POISON", "1"),
+	]);
+}
+
+#[test]
+fn handlers_still_catch_errors_after_many_calls() {
+	const SOURCE: &str = r#"
+import time
+
+def convert(number, text):
+    result = number + 1
+    try: result += int(text)
+    except ValueError: return result
+    return result * 2
+def nested(number, divisor):
+    result = number + 1
+    try:
+        try: result += number // divisor
+        except KeyError: return 'wrong handler'
+    except ZeroDivisionError: result += 100
+    return result
+def in_loop(number, divisor):
+    total = 0
+    for i in range(5):
+        try: total += number // (divisor + i)
+        except ZeroDivisionError:
+            total += 1000
+            continue
+        total += 1
+    return total
+def finishes(number, divisor):
+    steps = []
+    try: steps.append(number // divisor)
+    except ZeroDivisionError: steps.append('except')
+    finally: steps.append(number + 1)
+    return steps
+class Suppress:
+    def __enter__(self): return self
+    def __exit__(self, kind, error, traceback): return kind is not None
+def suppressed(number, divisor):
+    with Suppress():
+        number += 1
+        number //= divisor
+        number += 10
+    return number
+def deleted(number, keep):
+    try:
+        if not keep: del number
+        return number + 1
+    except UnboundLocalError: return 'unbound'
+def unassigned(number, keep):
+    if keep: other = number
+    try: return other + 1
+    except UnboundLocalError: return 'unbound'
+
+for function, good, bad, expected in [
+    (convert, (7, '3'), (7, 'x'), 8),
+    (nested, (7, 3), (7, 0), 108),
+    (in_loop, (7, 3), (7, 0), 1017),
+    (finishes, (7, 3), (7, 0), ['except', 8]),
+    (suppressed, (7, 3), (7, 0), 8),
+    (deleted, (7, 3), (7, 0), 'unbound'),
+    (unassigned, (7, 3), (7, 0), 'unbound'),
+]:
+    assert function(*bad) == expected, ('cold', function.__name__)
+    for _ in range(300): function(*good)
+    # The optimized code is compiled on another thread.
+    time.sleep(0.1)
+    for _ in range(300):
+        assert function(*bad) == expected, ('hot', function.__name__)
+"#;
+	assert_script_passes("pon-hot-handlers", SOURCE);
+	// The optimizing tier must leave these functions alone.
+	assert_script_passes_with("pon-hot-handlers-opt", SOURCE, &[("PON_OPTIMIZE", "1")]);
+}
+
+#[test]
+fn ordinary_code_does_the_same_after_many_calls() {
+	assert_script_passes(
+		"pon-hot-code",
+		r#"
+import time
+def count_down(n):
+    while n > 0: n = n - 1
+    return n
+def less(a, b): return a < b
+def negated(a): return not a
+def add_then_divide(a, b):
+    a = a + 1
+    5 % b
+    return a
+def branch(n):
+    x = 0
+    if n < 0: x = 1.5
+    return x
+def last(n):
+    for i in range(n): pass
+    return i
+def range(n): return [10, 20]
+def own_range():
+    total = 0
+    for i in range(3): total = total + i
+    return total
+def result(function, args):
+    try: return repr(function(*args))
+    except Exception as error: return type(error).__name__
+cases = [(count_down, (0,), (3,)), (less, (1, 2), (2, 1)), (negated, (1,), (0,)),
+         (add_then_divide, (3, 2), (1, 2.0)), (branch, (1,), (-1,)), (own_range, (), ())]
+for function, usual, other in cases:
+    before = [result(function, usual), result(function, other)]
+    for _ in [0] * 300: function(*usual)
+    time.sleep(0.05)
+    for _ in [0] * 300: function(*usual)
+    assert [result(function, usual), result(function, other)] == before, function.__name__
+"#,
 	);
 }
 

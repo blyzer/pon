@@ -8,6 +8,9 @@ AoT builds do not run the tier-up driver. Sources:
 
 ## Tiers and triggers
 
+- Tier 1 is off by default, because it still miscompiles some ordinary code.
+  The tier-up hook is installed only if `PON_OPTIMIZE` is set to something
+  other than `0`. The rest of this contract applies when it is.
 - Tier 0 is the broad-coverage compiled path and semantic fallback. Tier 1 is
   an optimizing typed compilation; its feedback is advisory, and generated
   guards/fallbacks—not the profile—preserve runtime semantics.

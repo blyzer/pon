@@ -6,7 +6,7 @@ use std::{
 	sync::{LazyLock, Mutex},
 };
 
-use pon_gc::{CodeFinalizer, TypeId};
+use pon_gc::{CodeFinalizer, TypeId, WeakReferences};
 
 use crate::{
 	abstract_op::{RICH_EQ, RICH_NE},
@@ -99,13 +99,20 @@ fn registry() -> std::sync::MutexGuard<'static, HashMap<usize, Vec<usize>>> {
 /// references are leaked boxes the collector does not scan, so nothing else
 /// keeps a callback such as a lambda alive until it is due.
 pub(crate) fn gc_held_roots() -> Vec<*mut PyObject> {
-	registry()
+	let mut roots: Vec<*mut PyObject> = registry()
 		.values()
 		.flatten()
 		// SAFETY: registered weak references are live `PyWeakRef` boxes.
 		.map(|&weakref| unsafe { (*(weakref as *const PyWeakRef)).callback })
 		.filter(|callback| !callback.is_null())
-		.collect()
+		.collect();
+	roots.extend(
+		callbacks()
+			.held
+			.iter()
+			.map(|&(callback, _)| callback as *mut PyObject),
+	);
+	roots
 }
 
 unsafe fn object_type_name(object: *mut PyObject) -> Option<&'static str> {
@@ -409,20 +416,7 @@ pub(crate) fn weakrefs_of(referent: *mut PyObject) -> Vec<*mut PyObject> {
 		.get(&(referent as usize))
 		.cloned()
 		.unwrap_or_default();
-	addrs
-		.into_iter()
-		.map(|addr| {
-			let weakref = addr as *mut PyWeakRef;
-			// SAFETY: registry entries are live registered refs; wrapper is
-			// NULL or the owning payload-subclass instance.
-			let wrapper = unsafe { (*weakref).wrapper };
-			if wrapper.is_null() {
-				weakref.cast::<PyObject>()
-			} else {
-				wrapper
-			}
-		})
-		.collect()
+	addrs.into_iter().map(visible_weakref).collect()
 }
 
 /// Detaches the canonical payload of a dying wrapper instance: unregisters it
@@ -688,42 +682,178 @@ pub unsafe extern "C" fn finalize_weakref(object: *mut u8) {
 	weakref.callback = ptr::null_mut();
 }
 
-pub fn clear_weakrefs(referent: *mut PyObject) {
-	let weakrefs = registry().remove(&(referent as usize)).unwrap_or_default();
-	for weakref_addr in weakrefs {
-		let weakref = weakref_addr as *mut PyWeakRef;
-		if weakref.is_null() {
+/// Clears the registered weak references to `referent` and adds their
+/// callbacks to `callbacks`. Runs no code.
+fn detach_weakrefs(referent: *mut PyObject, weakrefs: Vec<usize>, callbacks: &mut Callbacks) {
+	for address in weakrefs {
+		// SAFETY: registered weak references are live `PyWeakRef` boxes.
+		let weakref = unsafe { &mut *(address as *mut PyWeakRef) };
+		weakref.referent = ptr::null_mut();
+		// Off the registry the callback is no longer a root; it runs once.
+		let callback = core::mem::replace(&mut weakref.callback, ptr::null_mut());
+		if callback.is_null() {
 			continue;
 		}
-		let (callback, receiver) = unsafe {
-			let weakref_ref = &mut *weakref;
-			weakref_ref.referent = ptr::null_mut();
-			// Subclass refs deliver the wrapper instance to the callback
-			// (CPython passes the weakref object the user constructed).
-			let receiver = if weakref_ref.wrapper.is_null() {
-				weakref.cast::<PyObject>()
-			} else {
-				weakref_ref.wrapper
-			};
-			// Off the registry the callback is no longer a root; it runs once.
-			(core::mem::replace(&mut weakref_ref.callback, ptr::null_mut()), receiver)
-		};
-		if !callback.is_null() {
-			let mut argv = [receiver];
-			let result = unsafe { crate::abi::pon_call(callback, argv.as_mut_ptr(), 1) };
-			if result.is_null() && pon_err_occurred() {
-				if let Some(message) = pon_err_message() {
-					crate::sys::report(&format!("Exception ignored in weakref callback: {message}"));
-				}
-				pon_err_clear();
-			}
+		let call = (callback as usize, visible_weakref(address) as usize);
+		if callbacks.new.binary_search(&call.1).is_ok() {
+			callbacks.held.push(call);
+		} else {
+			callbacks.due.push(call);
 		}
 	}
+	// SAFETY: the field belongs to a heap instance that is not released yet.
 	unsafe {
 		if !referent.is_null() && has_weakref_field(referent) {
 			(*referent.cast::<PyHeapInstance>()).weakrefs = ptr::null_mut();
 		}
 	}
+}
+
+/// Callbacks of cleared weak references, each with the object it receives.
+struct Callbacks {
+	/// Referents that the current collection may release, or that have a weak
+	/// reference that it may release.
+	suspects: Vec<usize>,
+	/// Sorted instances of weakref subclasses that the last collection did not
+	/// reach but that were too new to be dead. The next one decides.
+	new:      Vec<usize>,
+	/// Callbacks for `new` receivers. They run if the receiver is still alive
+	/// in the next collection.
+	held:     Vec<(usize, usize)>,
+	due:      Vec<(usize, usize)>,
+}
+
+static CALLBACKS: Mutex<Callbacks> = Mutex::new(Callbacks {
+	suspects: Vec::new(),
+	new:      Vec::new(),
+	held:     Vec::new(),
+	due:      Vec::new(),
+});
+
+fn callbacks() -> std::sync::MutexGuard<'static, Callbacks> {
+	CALLBACKS
+		.lock()
+		.unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// The object that Python code knows a registered reference by: the instance
+/// of a weakref subclass that owns it, or itself.
+fn visible_weakref(address: usize) -> *mut PyObject {
+	// SAFETY: registered weak references are live `PyWeakRef` boxes.
+	let wrapper = unsafe { (*(address as *const PyWeakRef)).wrapper };
+	if wrapper.is_null() {
+		address as *mut PyObject
+	} else {
+		wrapper
+	}
+}
+
+fn run_callbacks(due: Vec<(usize, usize)>) {
+	for (callback, receiver) in due {
+		let mut argv = [receiver as *mut PyObject];
+		let result = unsafe { crate::abi::pon_call(callback as *mut PyObject, argv.as_mut_ptr(), 1) };
+		if result.is_null() && pon_err_occurred() {
+			if let Some(message) = pon_err_message() {
+				crate::sys::report(&format!("Exception ignored in weakref callback: {message}"));
+			}
+			pon_err_clear();
+		}
+	}
+}
+
+pub fn clear_weakrefs(referent: *mut PyObject) {
+	let Some(weakrefs) = registry().remove(&(referent as usize)) else {
+		return;
+	};
+	let mut callbacks = callbacks();
+	let earlier = core::mem::take(&mut callbacks.due);
+	detach_weakrefs(referent, weakrefs, &mut callbacks);
+	let due = core::mem::replace(&mut callbacks.due, earlier);
+	drop(callbacks);
+	run_callbacks(due);
+}
+
+/// Clears the weak references to everything that this collection releases,
+/// before it runs any user code. See [`WeakReferences`].
+pub(crate) const WEAK_REFERENCES: WeakReferences =
+	WeakReferences { keep: keep_new, clear: clear_dead, notify: notify_dead };
+
+/// Weak references lead to their referent, and `getweakrefs` leads from there
+/// to the instances of weakref subclasses.
+fn keep_new(unreached: &dyn Fn(*mut u8) -> Option<bool>, keep: &mut dyn FnMut(*mut u8)) {
+	let registry = registry();
+	let mut callbacks = callbacks();
+	callbacks.suspects.clear();
+	callbacks.new.clear();
+	for (&referent, weakrefs) in registry.iter() {
+		let state = unreached(referent as *mut u8);
+		if state == Some(true) {
+			keep(referent as *mut u8);
+		}
+		let mut suspect = state.is_some();
+		for &address in weakrefs {
+			let weakref = visible_weakref(address);
+			// A plain weak reference is not a heap object.
+			if weakref as usize == address {
+				continue;
+			}
+			let Some(new) = unreached(weakref.cast::<u8>()) else {
+				continue;
+			};
+			suspect = true;
+			if new {
+				keep(weakref.cast::<u8>());
+				callbacks.new.push(weakref as usize);
+			}
+		}
+		if suspect {
+			callbacks.suspects.push(referent);
+		}
+	}
+	// The registry has a random order; callbacks run in a stable one.
+	callbacks.suspects.sort_unstable();
+	callbacks.new.sort_unstable();
+}
+
+fn clear_dead(dead: &dyn Fn(*mut u8) -> bool) {
+	let mut registry = registry();
+	let mut callbacks = callbacks();
+	let held = core::mem::take(&mut callbacks.held);
+	callbacks.due.extend(
+		held
+			.into_iter()
+			.filter(|&(_, weakref)| !dead(weakref as *mut u8)),
+	);
+	for referent in core::mem::take(&mut callbacks.suspects) {
+		let Some(weakrefs) = registry.get_mut(&referent) else {
+			continue;
+		};
+		// The callback of a dead weak reference does not run, as in CPython. One
+		// that a pending `__del__` can reach counts as alive.
+		weakrefs.retain(|&address| {
+			let weakref = visible_weakref(address);
+			let dead = weakref as usize != address && dead(weakref.cast::<u8>());
+			if dead {
+				// SAFETY: registered weak references are live `PyWeakRef` boxes.
+				let weakref = unsafe { &mut *(address as *mut PyWeakRef) };
+				weakref.referent = ptr::null_mut();
+				weakref.callback = ptr::null_mut();
+			}
+			!dead
+		});
+		if dead(referent as *mut u8) {
+			let weakrefs = core::mem::take(weakrefs);
+			registry.remove(&referent);
+			detach_weakrefs(referent as *mut PyObject, weakrefs, &mut callbacks);
+		} else if weakrefs.is_empty() {
+			registry.remove(&referent);
+		}
+	}
+}
+
+fn notify_dead() {
+	let due = core::mem::take(&mut callbacks().due);
+	run_callbacks(due);
 }
 
 /// Traces GC-owned references inside a heap instance.
@@ -840,7 +970,8 @@ pub unsafe extern "C" fn finalize_heap_instance(object: *mut u8) {
 		unsafe { drop(Box::from_raw(instance.dict)) };
 		instance.dict = ptr::null_mut();
 	}
-	unsafe { ptr::drop_in_place(&mut instance.slots) };
+	// Left empty: a stale stack word can make a later cycle trace the block.
+	instance.slots = Vec::new();
 }
 
 #[cfg(test)]

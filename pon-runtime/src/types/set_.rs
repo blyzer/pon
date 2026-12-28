@@ -166,9 +166,9 @@ pub unsafe extern "C" fn finalize_set(object: *mut u8) {
 		return;
 	}
 	let set = unsafe { &mut *object.cast::<PySet>() };
-	unsafe { ptr::drop_in_place(ptr::addr_of_mut!(set.entries)) };
-	unsafe { ptr::drop_in_place(ptr::addr_of_mut!(set.buckets)) };
-	unsafe { ptr::drop_in_place(ptr::addr_of_mut!(set.hashes)) };
+	set.entries = Vec::new();
+	set.buckets = Vec::new();
+	set.hashes = Vec::new();
 }
 
 /// Traces the set retained by a set iterator.

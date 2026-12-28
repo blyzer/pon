@@ -65,8 +65,8 @@ must not cross an exported C boundary. See the
 [runtime helper ABI contract](../contracts/runtime-abi.md) and separate
 [C-extension contract](../contracts/capi.md).
 
-The `PON_TIER0_ONLY=1` path is useful when determining whether a regression is
-specific to typed optimization or shared semantics. A tier-0 pass alone does
+Typed optimization runs only with `PON_OPTIMIZE=1`. Comparing with and without
+it shows whether a problem is specific to that tier or in shared semantics. A tier-0 pass alone does
 not qualify AoT linking, dynamic-code hooks, or native extensions.
 
 ## Safe implementation sequence

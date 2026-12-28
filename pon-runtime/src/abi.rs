@@ -2388,6 +2388,7 @@ fn register_gc_types(heap: &Heap) {
 	] {
 		heap.register_code_finalizer(type_id, crate::types::weakref::DEL_FINALIZER);
 	}
+	heap.register_weak_references(crate::types::weakref::WEAK_REFERENCES);
 	for (type_id, finalizer) in crate::capi::CODE_FINALIZERS {
 		heap.register_code_finalizer(type_id, finalizer);
 	}
@@ -6410,30 +6411,10 @@ unsafe extern "C" fn module_annotations_annotate(
 }
 
 fn raise_unbound_local_error() -> *mut PyObject {
-	const MESSAGE: &str = "cannot access local variable where it is not associated with a value";
-	if let Err(message) = ensure_runtime_initialized() {
-		return return_null_with_error(message);
-	}
-	match with_runtime(|runtime| {
-		let message = match alloc_unicode(runtime, MESSAGE.as_bytes()) {
-			Ok(message) => message,
-			Err(message) => return return_null_with_error(message),
-		};
-		match exc::alloc_exception_object(
-			runtime,
-			runtime
-				.exception_types
-				.get(crate::types::exc::ExceptionKind::UnboundLocalError),
-			message,
-			ptr::null_mut(),
-		) {
-			Ok(exception) => unsafe { exc::pon_raise(exception, ptr::null_mut()) },
-			Err(message) => return_null_with_error(message),
-		}
-	}) {
-		Some(result) => result,
-		None => return_null_with_error("runtime is not initialized"),
-	}
+	exc::raise_kind_error_text(
+		crate::types::exc::ExceptionKind::UnboundLocalError,
+		"cannot access local variable where it is not associated with a value",
+	)
 }
 
 /// Loads a local-slot value, raising when the slot is currently unbound.

@@ -1159,7 +1159,7 @@ pub unsafe extern "C" fn finalize_base_exception(object: *mut u8) {
 		unsafe { drop(Box::from_raw(exception.dict)) };
 		exception.dict = ptr::null_mut();
 	}
-	unsafe { ptr::drop_in_place(ptr::addr_of_mut!(exception.slots)) };
+	exception.slots = Vec::new();
 }
 
 const _: () = {
