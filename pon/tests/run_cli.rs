@@ -2902,6 +2902,51 @@ s.difference_update([Same(5), Same(5), 7])
 assert not s and {7}.difference(read(Same(5), Same(5), 7)) == set()
 assert not {7: 1}.keys() - [Same(5), Same(5), 7]
 
+# An element is removed at once: no later item is compared with it, and one item
+# removes only one of two elements that have become equal.
+class Value(Key):
+    def __hash__(self):
+        return 1
+    def __eq__(self, other):
+        return self.value == other.value
+
+class Fails(Value):
+    __hash__ = Value.__hash__
+    def __eq__(self, other):
+        raise Failing
+
+def equal_by_now():
+    first, second = Value(1), Value(2)
+    pair = {first: 0, second: 0}
+    second.value = 1
+    return pair
+
+value = Value(1)
+for more in ([], list(range(100, 120))):
+    s = {value}
+    s.difference_update([value, Fails(1)] + more)
+    assert not s and not {value}.difference([value, Fails(1)] + more)
+    assert not {value: 0}.keys() - ([value, Fails(1)] + more)
+    pair = {Value(1), Value(2)}
+    for element in pair:
+        element.value = 1
+    assert len(pair) == 2 and len(pair.difference([Value(1)] + more)) == 1
+    assert not pair.difference([Value(1), Value(1)] + more)
+    assert len(pair.symmetric_difference([Value(1)])) == len(pair ^ {Value(1)}) == 1
+
+# The keys of a dict are compared again, but keep their hashes.
+assert len(set(equal_by_now())) == len(frozenset(equal_by_now())) == 1
+assert len({7}.symmetric_difference(equal_by_now())) == 2
+key = Key(5)
+d = {key: 0}
+key.value = 6
+assert len(d.keys() - [key]) == 1 and len(d.keys() | [key]) == len(d.keys() ^ [key]) == 2
+
+try:
+    set(1, 2)
+except TypeError as error:
+    assert str(error) == "set expected at most 1 argument, got 2"
+
 # The operand whose `__eq__` runs does not depend on the sizes.
 class Always(Key):
     __hash__ = Key.__hash__
@@ -2990,6 +3035,9 @@ try:
         assert len(both - shared) < 2 and len(keys - shared) < 2
         assert shared != neither and not shared <= neither and not neither.issuperset(shared)
         assert not both.isdisjoint(shared) and not shared.isdisjoint(both)
+        for argument in ([0, 1], (0, 1), {0: 0, 1: 0}, keys):
+            assert shared.intersection(argument) and not shared.isdisjoint(argument)
+        assert shared & keys and keys & shared and not keys.isdisjoint(shared)
         copy = set(both)
         copy -= shared
         assert len(copy) < 2
@@ -3015,7 +3063,7 @@ for _ in range(200):
     thread.join()
     assert 7 in shared
 
-# Large sets: comparing every pair would take minutes.
+# Large sets, which took minutes.
 n = 100_000
 a, b, items = set(range(n)), set(range(n // 2, n + n // 2)), list(range(n // 2, n + n // 2))
 start = time.perf_counter()

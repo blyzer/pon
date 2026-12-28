@@ -2102,7 +2102,10 @@ unsafe fn set_flavor_constructor(
 		return fail(format!("{name}() received a null argv pointer"));
 	};
 	if args.len() > 1 {
-		return fail(format!("{name}() expected at most 1 argument, got {}", args.len()));
+		return abi::exc::raise_kind_error_text(
+			crate::types::exc::ExceptionKind::TypeError,
+			&format!("{name} expected at most 1 argument, got {}", args.len()),
+		);
 	}
 	let frozen = name == "frozenset";
 	let mut elements = Elements::default();

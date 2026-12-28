@@ -145,7 +145,8 @@ pub unsafe fn frozenset_contains(
 	let buckets = set
 		.buckets
 		.get_or_init(|| bucket_table(&set.hashes, set.hashes.len()));
-	let position = unsafe { table_position(&set.entries, &set.hashes, buckets, item, hash)? };
+	let position =
+		unsafe { table_position(&set.entries, &set.hashes, buckets, item, hash, |_| true)? };
 	Ok(position.is_some())
 }
 

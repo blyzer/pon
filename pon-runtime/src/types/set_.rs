@@ -363,6 +363,15 @@ impl Elements {
 		})
 	}
 
+	/// Hashes `items`, which may be equal.
+	pub unsafe fn hashed(items: Rooted<*mut PyObject>) -> Result<Self, String> {
+		let hashes = items
+			.iter()
+			.map(|&item| unsafe { hash_set_element(item) })
+			.collect::<Result<_, _>>()?;
+		Ok(Self { entries: items, hashes, buckets: Vec::new() })
+	}
+
 	/// The first of each group of equal `items`. The caller keeps them alive.
 	pub unsafe fn distinct(items: &[*mut PyObject]) -> Result<Self, String> {
 		let mut elements =
@@ -401,27 +410,84 @@ impl Elements {
 		item: *mut PyObject,
 		hash: isize,
 	) -> Result<Option<usize>, String> {
-		if self.buckets.is_empty() {
-			self.buckets = bucket_table(&self.hashes, self.len());
-		}
-		unsafe { table_position(&self.entries, &self.hashes, &self.buckets, item, hash) }
+		unsafe { self.position_where(item, hash, |_| true) }
 	}
 
-	/// Splits off what `other` has: the elements that are not in `other`, and
-	/// those of `other` that are not among these. The elements of `other` are
-	/// the ones looked up, which matters to an `__eq__` in Python.
-	pub unsafe fn split(&mut self, other: &Self) -> Result<(Self, Self), String> {
-		let mut shared = vec![false; self.len()];
-		let missing = other.filter(|item, hash| {
-			let position = unsafe { self.position(item, hash)? };
-			if let Some(position) = position {
-				shared[position] = true;
+	/// As [`Elements::position`], among the elements whose index `is_there`.
+	unsafe fn position_where(
+		&mut self,
+		item: *mut PyObject,
+		hash: isize,
+		is_there: impl Fn(usize) -> bool,
+	) -> Result<Option<usize>, String> {
+		if self.buckets.is_empty() {
+			if self.len() <= SEARCHED_IN_ORDER {
+				for index in 0..self.len() {
+					if self.hashes[index] == hash
+						&& is_there(index)
+						&& unsafe { object_equal(self.entries[index], item)? }
+					{
+						return Ok(Some(index));
+					}
+				}
+				return Ok(None);
 			}
-			Ok(position.is_none())
-		})?;
-		let mut shared = shared.into_iter();
-		let rest = self.filter(|_, _| Ok(shared.next() == Some(false)))?;
+			self.buckets = bucket_table(&self.hashes, self.len());
+		}
+		unsafe { table_position(&self.entries, &self.hashes, &self.buckets, item, hash, is_there) }
+	}
+
+	/// Removes what is in `other`, and passes each element of `other` that is
+	/// not among these to `missing`.
+	///
+	/// The elements of `other` are the ones looked up, which matters to an
+	/// `__eq__` in Python. As each one is removed at once, no later one is
+	/// compared with it.
+	unsafe fn remove_shared(
+		mut self,
+		other: &Self,
+		mut missing: impl FnMut(*mut PyObject, isize),
+	) -> Result<Self, String> {
+		let mut removed = Vec::new();
+		for (item, hash) in other.iter() {
+			let is_there = |index| !removed.get(index).is_some_and(|&removed| removed);
+			if let Some(index) = unsafe { self.position_where(item, hash, is_there)? } {
+				removed.resize(self.len(), false);
+				removed[index] = true;
+			} else {
+				missing(item, hash);
+			}
+		}
+		if !removed.is_empty() {
+			let mut entries = removed.iter();
+			self.entries.retain(|_| entries.next() == Some(&false));
+			let mut hashes = removed.iter();
+			self.hashes.retain(|_| hashes.next() == Some(&false));
+			self.buckets = Vec::new();
+		}
+		Ok(self)
+	}
+
+	/// The elements that are not in `other`.
+	pub unsafe fn without(self, other: &Self) -> Result<Self, String> {
+		unsafe { self.remove_shared(other, |_, _| {}) }
+	}
+
+	/// The elements that are not in `other`, and those of `other` that are not
+	/// among these.
+	pub unsafe fn split(self, other: &Self) -> Result<(Self, Self), String> {
+		let mut missing = Self::default();
+		let rest = unsafe { self.remove_shared(other, |item, hash| missing.push(item, hash))? };
 		Ok((rest, missing))
+	}
+
+	/// The first of each group of elements that are equal by now.
+	pub unsafe fn into_distinct(self) -> Result<Self, String> {
+		let mut elements = Self::default();
+		for (item, hash) in self.iter() {
+			unsafe { elements.insert(item, hash)? };
+		}
+		Ok(elements)
 	}
 
 	/// Adds the elements of `other`, which the caller knows to be missing.
@@ -485,21 +551,27 @@ impl Elements {
 	}
 }
 
+/// Up to this many elements are looked up without a table.
+const SEARCHED_IN_ORDER: usize = 8;
+
 /// The index of an element equal to `item`, which has `hash`, in a table that
-/// cannot change meanwhile. Comparing may run Python code.
+/// cannot change meanwhile, if the index `is_there`. Comparing may run Python
+/// code.
 pub(crate) unsafe fn table_position(
 	entries: &[*mut PyObject],
 	hashes: &[isize],
 	buckets: &[Option<usize>],
 	item: *mut PyObject,
 	hash: isize,
+	is_there: impl Fn(usize) -> bool,
 ) -> Result<Option<usize>, String> {
 	if buckets.is_empty() {
 		return Ok(None);
 	}
 	let mut bucket = bucket_index(hash, buckets.len());
 	while let Some(index) = buckets[bucket] {
-		if hashes[index] == hash && unsafe { object_equal(entries[index], item)? } {
+		if hashes[index] == hash && is_there(index) && unsafe { object_equal(entries[index], item)? }
+		{
 			return Ok(Some(index));
 		}
 		bucket = (bucket + 1) & (buckets.len() - 1);
@@ -658,6 +730,38 @@ pub unsafe fn set_len(set: *mut PyObject) -> Result<usize, String> {
 			.entries
 			.len())
 	}
+}
+
+/// How many of `elements`, counted up to `limit`, have the hash of an element
+/// of a mutable set. Runs no Python code.
+pub unsafe fn known_hashes(
+	set: *mut PyObject,
+	elements: &Elements,
+	limit: usize,
+) -> Result<usize, String> {
+	let _guard = crate::sync::begin_critical_section(set);
+	unsafe { ensure_set_buckets(set)? };
+	let storage = unsafe { set_ref(set)? };
+	let is_known = |hash: isize| {
+		let mut bucket = bucket_index(hash, storage.buckets.len());
+		// All buckets can be in use by elements and removed ones.
+		for _ in 0..storage.buckets.len() {
+			let Some(index) = storage.buckets[bucket] else {
+				break;
+			};
+			if index != DELETED && storage.hashes[index] == hash {
+				return true;
+			}
+			bucket = (bucket + 1) & (storage.buckets.len() - 1);
+		}
+		false
+	};
+	Ok(elements
+		.hashes
+		.iter()
+		.filter(|&&hash| is_known(hash))
+		.take(limit)
+		.count())
 }
 
 /// Whether every element of one set or frozenset is in another.
