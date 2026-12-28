@@ -32,8 +32,9 @@ waits for participating threads to publish a GC-safe state before tracing and
 resumes them afterward.
 
 Roots can come from explicit runtime root sources and stack information. The
-baseline tier uses conservative stack scanning with a register-flush
-safepoint; typed compiled frames can provide precise Cranelift stack maps.
+baseline JIT tier registers precise Cranelift stack maps for its frames. Tier-1,
+AoT and native frames are scanned conservatively, with a register flush at the
+safepoint.
 Foreign frames and temporary runtime values must not disappear from the root
 set while a collection can occur.
 

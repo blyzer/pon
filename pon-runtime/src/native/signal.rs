@@ -87,9 +87,9 @@ const POSIX_CONSTANTS: &[(&str, i64)] = &[
 	("ITIMER_REAL", 0),
 	("ITIMER_VIRTUAL", 1),
 	("SIGIOT", libc::SIGABRT as i64),
-	("SIG_BLOCK", 1),
-	("SIG_SETMASK", 3),
-	("SIG_UNBLOCK", 2),
+	("SIG_BLOCK", libc::SIG_BLOCK as i64),
+	("SIG_SETMASK", libc::SIG_SETMASK as i64),
+	("SIG_UNBLOCK", libc::SIG_UNBLOCK as i64),
 ];
 
 static WAKEUP_FD: AtomicI32 = AtomicI32::new(-1);

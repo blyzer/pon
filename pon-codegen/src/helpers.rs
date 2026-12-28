@@ -46,6 +46,8 @@ pub struct HelperRefs {
 	pub number_inplace:        FuncId,
 	/// `pon_is_true(value) -> i32`.
 	pub is_true:               FuncId,
+	/// `pon_small_int(value) -> *mut PyObject`.
+	pub small_int:             FuncId,
 	/// `pon_contains(container, item) -> i32`.
 	pub contains:              FuncId,
 	/// `pon_call(callee, argv, argc) -> *mut PyObject`.
@@ -1196,6 +1198,7 @@ pub fn declare_helpers<M: Module>(module: &mut M) -> ModuleResult<HelperRefs> {
 		number_binary: declare_one(module, "pon_number_binary")?,
 		number_inplace: declare_one(module, "pon_number_inplace")?,
 		is_true: declare_one(module, "pon_is_true")?,
+		small_int: declare_one(module, "pon_small_int")?,
 		contains: declare_one(module, "pon_contains")?,
 		call: declare_one(module, "pon_call")?,
 		call_ex: declare_one(module, "pon_call_ex")?,

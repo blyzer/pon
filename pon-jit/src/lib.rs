@@ -7,7 +7,7 @@ use cranelift_frontend::FunctionBuilderContext;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module as ClifModule, ModuleError, default_libcall_names};
 use pon_codegen::{
-	baseline::{CodegenError, NameMap, compile_function},
+	baseline::{CodeKind, CodegenError, NameMap, compile_function},
 	helpers::declare_helpers,
 	isa::{OptLevel, make_isa},
 };
@@ -33,7 +33,6 @@ pub struct JitEngine {
 	module: JITModule,
 	ctx:    Context,
 	fctx:   FunctionBuilderContext,
-	tierup: Box<tierup::TierUpDriver>,
 }
 
 /// Opaque dynamic-execution handle for the runtime eval/exec seam.
@@ -123,10 +122,9 @@ impl JitEngine {
 		let module = JITModule::new(builder);
 		let ctx = module.make_context();
 		let fctx = FunctionBuilderContext::new();
-		let tierup = Box::new(tierup::TierUpDriver::new());
-		let mut engine = Self { module, ctx, fctx, tierup };
-		tierup::register_runtime_hook(engine.tierup.as_mut());
-		engine
+		// Installs the runtime hook with the first engine.
+		tierup::process_driver();
+		Self { module, ctx, fctx }
 	}
 
 	/// Compile every lowered IR function and return the finalized `__main__`
@@ -157,6 +155,7 @@ impl JitEngine {
 				&mut self.ctx,
 				&mut self.fctx,
 				true,
+				CodeKind::baseline(ir_module, index),
 			)?;
 			self
 				.module
@@ -209,9 +208,7 @@ impl JitEngine {
 		}
 		pon_runtime::stackmap::register_stack_map_index(map_index);
 
-		self
-			.tierup
-			.register_module(ir_module, &func_ids, &self.module);
+		tierup::process_driver().register_module(ir_module, &func_ids, &self.module);
 
 		let main_id = func_ids
 			.get(ir_module.main.0 as usize)
@@ -319,12 +316,6 @@ pub unsafe fn execute(
 impl Default for JitEngine {
 	fn default() -> Self {
 		Self::new()
-	}
-}
-
-impl Drop for JitEngine {
-	fn drop(&mut self) {
-		tierup::unregister_runtime_hook(self.tierup.as_ref());
 	}
 }
 

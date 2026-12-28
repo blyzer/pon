@@ -45,7 +45,7 @@ AST ──> PON IR (pon-ir, one IR for every tier)
    │
    ├── pon run:   pon-codegen ──> cranelift-jit ──> native code in process
    │                 tier-0 baseline (all boxed)
-   │                 tier-1 typed: inline caches, OSR, background compile
+   │                 tier-1 (off by default): inline small ints, OSR, background compile
    │
    └── pon build: pon-codegen ──> cranelift-object ──> object file ──> linked executable
    │
@@ -53,11 +53,11 @@ pon-runtime  (object model, builtins, NULL-sentinel pon_* ABI)
 pon-gc       (Green Tea garbage collector)
 ```
 
-**Object model:** CPython's heap object layout minus the refcount header. Errors cross the ABI as NULL sentinels, not unwinding. Integers are arbitrary-precision (`num-bigint` behind `PyLong`); a tagged small-int fast path is landing in the typed tier.
+**Object model:** CPython's heap object layout minus the refcount header. Errors cross the ABI as NULL sentinels, not unwinding. Integers are arbitrary-precision (`num-bigint` behind `PyLong`); small ints are tagged words, which the optimizing tier handles inline.
 
-**Tiering:** tier-0 compiles everything boxed with no type feedback and is the correctness baseline. The optimizing tier is experimental and off by default, because it still miscompiles some ordinary code; `PON_OPTIMIZE=1` turns it on, also for `pon build --opt`. Runtime helpers feed `FeedbackCell` type profiles from the first execution; with it on, hot functions recompile on a background thread and running loops enter the optimized code via on-stack replacement.
+**Tiering:** tier-0 compiles everything boxed with no type feedback and is the correctness baseline. The optimizing tier adds inline paths for small ints. It is experimental and off by default; `PON_OPTIMIZE=1` turns it on, also for `pon build --opt`. Runtime helpers feed `FeedbackCell` type profiles from the first execution; with it on, hot functions recompile on a background thread and running loops enter the optimized code via on-stack replacement.
 
-**GC:** the Green Tea collector owns all Python objects. Tier-0 uses conservative stack scanning with a register-flush trampoline at safepoints; the typed tier upgrades to precise Cranelift user stack maps.
+**GC:** the Green Tea collector owns all Python objects. Tier-0 JIT frames are scanned precisely through Cranelift user stack maps. Tier-1, AoT and native frames are scanned conservatively, with a register-flush trampoline at safepoints.
 
 For a source-oriented walkthrough, see the [codebase guide](docs/codebase/README.md):
 it maps every workspace crate, records the AST → IR → native-code shape, and

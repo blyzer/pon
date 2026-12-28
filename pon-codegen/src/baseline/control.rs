@@ -6,9 +6,9 @@ use cranelift_codegen::ir::{
 use cranelift_frontend::FunctionBuilder;
 use pon_ir::ir::{BlockId, Function, Terminator};
 
-use super::emit_poll;
 use super::{
-	CodegenError, HelperFuncRefs, LowerState, call_pyobject_helper, offset_i32, osr_live_values,
+	CodegenError, HelperFuncRefs, LowerState, call_pyobject_helper, emit_poll, offset_i32,
+	osr_live_values, small_int,
 };
 
 /// Lower the Phase-A `None` singleton through `pon_none`.
@@ -333,8 +333,17 @@ fn lower_conditional_branch(
 	then_block: BlockId,
 	else_block: BlockId,
 ) -> Result<(), CodegenError> {
-	let cond = state.value(cond)?;
-	let truth = call_is_true(builder, helpers.is_true, cond, exception_exit);
+	let truth = match state.branch_truth {
+		Some((compare, truth)) if compare == cond => truth,
+		_ => {
+			let cond = state.value(cond)?;
+			if state.inline_ints {
+				small_int::lower_truth(builder, helpers.is_true, cond, exception_exit)?
+			} else {
+				call_is_true(builder, helpers.is_true, cond, exception_exit)
+			}
+		},
+	};
 	let then_target = clif_block(block_map, then_block)?;
 	let else_target = clif_block(block_map, else_block)?;
 	let instrument_backedges = true;
@@ -378,7 +387,7 @@ fn lower_conditional_branch(
 	Ok(())
 }
 
-fn call_is_true(
+pub(super) fn call_is_true(
 	builder: &mut FunctionBuilder<'_>,
 	is_true: FuncRef,
 	value: ir::Value,

@@ -21,7 +21,7 @@ pub struct BuildOptions {
 	pub out_path:      PathBuf,
 	/// Permit runtime dynamic-code support in the produced executable.
 	pub allow_dynamic: bool,
-	/// Enable typed AoT optimizations, if `PON_OPTIMIZE` allows them.
+	/// Enable AoT optimizations, if `PON_OPTIMIZE` allows them.
 	pub opt:           bool,
 	/// Target triple to compile for. `None` targets the current host.
 	pub target:        Option<Triple>,
@@ -33,15 +33,14 @@ pub struct BuildOptions {
 /// the entry module exports the zero-argument `pon_module_main` wrapper, and
 /// every other reachability unit becomes its own object file whose body the
 /// generated `pon_aot_init_modules` registrar announces to the runtime import
-/// machinery. `--opt` seeds type metadata per unit when available, then falls
-/// back to the same boxed baseline lowering for functions the typed path cannot
-/// cover.
+/// machinery. `--opt` uses the optimizing tier for the functions it covers, and the
+/// baseline for the others.
 pub fn build(entry_path: &Path, opts: &BuildOptions) -> anyhow::Result<PathBuf> {
 	let resolver = reachable::PathImportResolver::with_runtime_import_order(
 		pon_runtime::import::source_search_roots(),
 		pon_runtime::import::import_shadowed_from_source,
 	);
-	let mut reachability = reachable::module_closure_with_options(
+	let reachability = reachable::module_closure_with_options(
 		entry_path,
 		&resolver,
 		&reachable::ReachabilityOptions {
@@ -71,9 +70,6 @@ pub fn build(entry_path: &Path, opts: &BuildOptions) -> anyhow::Result<PathBuf> 
 	let optimize = opts.opt && pon_codegen::optimizing_tier_enabled();
 	if opts.opt && !optimize {
 		eprintln!("pon: note: `--opt` has no effect unless PON_OPTIMIZE=1 is set");
-	}
-	if optimize {
-		prepare_optimized_modules(&mut reachability.units);
 	}
 	let requires_dynamic_runtime = reachability.requires_dynamic_runtime;
 	let mut units = reachability.units.into_iter();
@@ -218,36 +214,6 @@ fn aot_runtime_name_snapshot(module_names: &[String]) -> Vec<String> {
 		let _ = pon_runtime::intern::intern(name);
 	}
 	pon_runtime::intern::snapshot()
-}
-
-fn prepare_optimized_modules(units: &mut [reachable::CompileUnit]) {
-	for unit in units {
-		match optimized_ir_module(&unit.path, &unit.source) {
-			Ok(module) => unit.module = module,
-			Err(error) => {
-				eprintln!(
-					"pon: warning: optimized AoT preparation for module `{}` failed; using \
-					 baseline IR for that unit: {error:#}",
-					unit.module_name
-				);
-			},
-		}
-	}
-}
-
-fn optimized_ir_module(path: &Path, source: &str) -> anyhow::Result<pon_ir::Module> {
-	let parsed = pon_ir::parse_module_source(source)
-		.with_context(|| format!("failed to parse `{}` for typed AoT", path.display()))?;
-	let annotations = pon_codegen::read_module_annotations(&parsed).with_context(|| {
-		format!("failed to read type annotations from `{}`", path.display())
-	})?;
-	let mut lowerable = parsed.clone();
-	pon_codegen::strip_annotations_for_lowering(&mut lowerable);
-
-	let mut module = pon_ir::lower_module(&lowerable, Some(source))
-		.with_context(|| format!("failed to lower `{}` for typed AoT", path.display()))?;
-	pon_codegen::infer_module_types(&mut module, &annotations);
-	Ok(module)
 }
 
 fn object_path_for(out_path: &Path) -> PathBuf {

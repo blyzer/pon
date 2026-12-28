@@ -17,7 +17,7 @@ flowchart LR
     PARSE --> DESUGAR[Desugar and lower]
     DESUGAR --> IR[Shared PON IR]
     IR --> BASE[Boxed baseline codegen]
-    IR --> OPT[Typed optimizing codegen]
+    IR --> OPT[Optimizing codegen]
     BASE --> JIT[Cranelift JIT]
     OPT --> JIT
     IR --> OBJ[Cranelift object emission]
@@ -32,8 +32,8 @@ flowchart LR
 
 The baseline and optimizing paths are code-generation tiers, not bytecode
 interpreters. The baseline uses boxed values as the broad-coverage path. The
-typed path applies supported native operations and falls back where it cannot
-cover a function or region. `pon-jit` owns in-process compilation and tier-up;
+optimizing path adds inline paths for small ints, and calls the same helpers for
+everything else. `pon-jit` owns in-process compilation and tier-up;
 `pon-aot` emits object files and links them with a static runtime archive.
 The current tier-up, background compilation, and OSR lifecycle is mapped in
 the [JIT tier-up and OSR design](jit-tiering-osr.md).
@@ -45,7 +45,7 @@ the [JIT tier-up and OSR design](jit-tiering-osr.md).
 | Python syntax or source locations | `pon-ir/src/parse.rs`, `desugar.rs`, `lower.rs` | Parser/lowering tests and a differential corpus case. |
 | Shared operation or control-flow representation | `pon-ir/src/ir.rs` and its lowering/codegen consumers | IR tests plus baseline JIT and AoT execution. |
 | Boxed operation semantics | `pon-codegen/src/baseline.rs`, `pon-runtime/src/abi.rs` | Runtime-helper tests and differential JIT/AoT results. |
-| Typed optimization | `pon-codegen/src/optimizing.rs`, `infer.rs`, `region.rs` | Guard/fallback tests, tier-0 comparison, and JIT/AoT parity. |
+| Inline small-int paths | `pon-codegen/src/baseline/small_int.rs`, `optimizing.rs` | Tier-0 comparison, and JIT/AoT parity. |
 | Hotness, recompilation, or OSR | `pon-jit/src/` | Tiering tests and behavior comparison with tier 0. |
 | Static module closure or executable linking | `pon-aot/src/` | Reachability diagnostics and the AoT parity suite. |
 | Dynamic `eval`/`exec` in an AoT image | `pon-aot-dynamic/src/` plus `pon-aot/src/reachable.rs` | Positive opt-in test and a negative default-build test. |
@@ -65,7 +65,7 @@ must not cross an exported C boundary. See the
 [runtime helper ABI contract](../contracts/runtime-abi.md) and separate
 [C-extension contract](../contracts/capi.md).
 
-Typed optimization runs only with `PON_OPTIMIZE=1`. Comparing with and without
+The optimizing tier runs only with `PON_OPTIMIZE=1`. Comparing with and without
 it shows whether a problem is specific to that tier or in shared semantics. A tier-0 pass alone does
 not qualify AoT linking, dynamic-code hooks, or native extensions.
 
@@ -77,8 +77,8 @@ adding backend-specific code first:
 1. Define parsing/lowering behavior and represent it in PON IR.
 2. Implement the broad-coverage behavior in baseline codegen or a runtime
    helper, preserving the established exception and object rules.
-3. Add a typed fast path only when its guards, boxing/materialization, and
-   fallback are explicit.
+3. Add an inline fast path only when its guards, boxing, and fallback are
+   explicit.
 4. Verify JIT behavior, then compile and run the same case through AoT.
 5. Add the case to the ratcheted corpus only after byte-exact comparison with
    the pinned CPython reference.

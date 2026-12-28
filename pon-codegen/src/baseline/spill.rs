@@ -34,7 +34,7 @@ use cranelift_frontend::FunctionBuilder;
 use pon_ir::ir::{BlockId, Function, InstKind, Terminator, Value as IrValue};
 
 use super::{CodegenError, LowerState, block_exception_entry_stacks, successors};
-use crate::region::{inst_operands, terminator_operands};
+use crate::operands::{inst_operands, terminator_operands};
 
 /// Per-function spill schedule: which SSA temporaries must be rooted in
 /// frame memory across which instruction, plus the shared slot pool they
@@ -252,8 +252,7 @@ impl TempSpillPlan {
 			let Some(&clif) = state.values.get(value) else {
 				continue;
 			};
-			// Only boxed object pointers can be roots; the cold twin seeds
-			// shared lowering state with raw unboxed values too.
+			// Only object words can be roots.
 			if builder.func.dfg.value_type(clif) != ptr_ty {
 				continue;
 			}

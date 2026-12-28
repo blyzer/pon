@@ -158,7 +158,7 @@ unsafe extern "C" fn faulthandler_dump_traceback_later(
 	let generation = DUMP_LATER_GENERATION
 		.fetch_add(1, Ordering::SeqCst)
 		.wrapping_add(1);
-	std::thread::spawn(move || {
+	let watch = move || {
 		loop {
 			std::thread::sleep(Duration::from_secs_f64(seconds));
 			if DUMP_LATER_GENERATION.load(Ordering::SeqCst) != generation {
@@ -181,7 +181,8 @@ unsafe extern "C" fn faulthandler_dump_traceback_later(
 				return;
 			}
 		}
-	});
+	};
+	crate::thread::start_without_signals(|| std::thread::spawn(watch));
 	none()
 }
 

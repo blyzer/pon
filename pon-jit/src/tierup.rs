@@ -7,43 +7,42 @@
 //! executable module alive for as long as the owning [`TierUpDriver`] lives.
 
 use std::{
-	collections::HashSet,
+	collections::{HashMap, HashSet},
 	ffi::c_void,
 	ptr,
 	sync::{
 		Arc, LazyLock, Mutex, OnceLock,
-		atomic::{AtomicBool, AtomicPtr, Ordering},
+		atomic::{AtomicBool, Ordering},
 		mpsc,
 	},
 	thread::JoinHandle,
 };
 
-use cranelift_codegen::ir::AbiParam;
+use cranelift_codegen::ir::{AbiParam, Signature};
 use cranelift_frontend::FunctionBuilderContext;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module as ClifModule, ModuleError, default_libcall_names};
 use pon_codegen::{
-	ModuleAnnotations, OptimizingPlan,
 	baseline::{
-		CodegenError, NameMap, compile_function as compile_baseline_function, compile_osr_function,
-		osr_live_values,
+		CodeKind, CodegenError, NameMap, compile_function as compile_baseline_function,
+		compile_osr_function, osr_live_values,
 	},
+	can_optimize,
 	helpers::declare_helpers,
-	infer_module_types,
 	isa::{OptLevel, make_isa},
-	lowering_steps, optimizing, plan_function,
 };
 use pon_ir::ir::{BlockId, Function, Module as IrModule};
 use pon_runtime::{
 	abi::{
 		HELPERS, TIER1_CALL_THRESHOLD, TIER1_LOOP_THRESHOLD, TierUpRootVisit, pon_tierup_set_hook,
-		pon_tierup_set_root_hook,
+		pon_tierup_set_root_hook, set_tierup_fork_hook,
 	},
 	feedback::{FeedbackVec, TypeTag},
 	object::{
 		PyFunction, PyObject, TIER_STATE_DISABLED, TIER_STATE_QUEUED, TIER_STATE_TIER0,
 		TIER_STATE_TIER1, Tier1Code,
 	},
+	thread::start_without_signals,
 };
 
 /// Function-entry hotness threshold mirrored from the runtime probe.
@@ -51,7 +50,6 @@ pub const CALL_THRESHOLD: u32 = TIER1_CALL_THRESHOLD;
 /// Loop-backedge hotness threshold mirrored from the runtime probe.
 pub const LOOP_THRESHOLD: u32 = TIER1_LOOP_THRESHOLD;
 
-static ACTIVE_DRIVER: AtomicPtr<TierUpDriver> = AtomicPtr::new(ptr::null_mut());
 static SYNC_TIERUP: LazyLock<bool> = LazyLock::new(|| match std::env::var_os("PON_SYNC_TIERUP") {
 	Some(value) => !value.as_os_str().is_empty(),
 	None => false,
@@ -66,42 +64,48 @@ static TIER_SPAWN_FAILURE_LOGGED: AtomicBool = AtomicBool::new(false);
 pub struct TierUpDriver {
 	shared:        Arc<Mutex<DriverShared>>,
 	pins:          Arc<Mutex<HashSet<usize>>>,
-	compiler:      OnceLock<Option<Compiler>>,
+	compiler:      Mutex<Option<Compiler>>,
 	shutting_down: Arc<AtomicBool>,
 }
 
 struct Compiler {
-	tx:     mpsc::Sender<CompileRequest>,
-	handle: JoinHandle<()>,
+	/// `None` if the thread could not be started.
+	thread: Option<(mpsc::Sender<CompileRequest>, JoinHandle<()>)>,
 }
 
 struct DriverShared {
 	modules:   Vec<RegisteredModule>,
 	functions: Vec<RegisteredFunction>,
 	installed: Vec<Box<Tier1Compilation>>,
+	/// The latest entry of `functions` for each tier-0 entry point.
+	by_entry:  HashMap<usize, IrSnapshotId>,
+	/// Where `installed` has the code of a function for a reason to compile it.
+	compiled:  HashMap<(IrSnapshotId, CompileReason), usize>,
 }
 
 impl DriverShared {
 	fn new() -> Self {
-		Self { modules: Vec::new(), functions: Vec::new(), installed: Vec::new() }
+		Self {
+			modules:   Vec::new(),
+			functions: Vec::new(),
+			installed: Vec::new(),
+			by_entry:  HashMap::new(),
+			compiled:  HashMap::new(),
+		}
 	}
 }
 
 #[derive(Clone)]
 struct RegisteredFunction {
-	tier0_entry:    *const u8,
 	module_index:   usize,
 	function_index: usize,
 	feedback_len:   usize,
 }
 
-// SAFETY: Registered tier-0 entry pointers are immutable executable addresses
-// produced by Cranelift finalization and are used only for identity
-// comparisons.
-unsafe impl Send for RegisteredFunction {}
-
 struct RegisteredModule {
-	ir: Arc<IrModule>,
+	ir:      Arc<IrModule>,
+	/// The tier-0 entry points of its functions, by index.
+	entries: Arc<Vec<usize>>,
 }
 
 #[allow(
@@ -116,8 +120,6 @@ struct Tier1Compilation {
 	osr_loop_header: Option<BlockId>,
 	function_index:  usize,
 	feedback_len:    usize,
-	plan:            OptimizingPlan,
-	lowering_steps:  Vec<pon_codegen::LoweringStep>,
 	feedback:        Vec<Option<(TypeTag, TypeTag)>>,
 }
 
@@ -159,59 +161,55 @@ impl TierUpDriver {
 		let shared = Arc::new(Mutex::new(DriverShared::new()));
 		let pins = Arc::new(Mutex::new(HashSet::new()));
 		let shutting_down = Arc::new(AtomicBool::new(false));
-		Self { shared, pins, compiler: OnceLock::new(), shutting_down }
+		Self { shared, pins, compiler: Mutex::new(None), shutting_down }
 	}
 
-	fn start_compiler(&self) -> Option<Compiler> {
+	fn start_compiler(&self) -> Option<(mpsc::Sender<CompileRequest>, JoinHandle<()>)> {
 		let (tx, rx) = mpsc::channel();
 		let shared = Arc::clone(&self.shared);
 		let pins = Arc::clone(&self.pins);
 		let shutdown = Arc::clone(&self.shutting_down);
-		let handle = match std::thread::Builder::new()
-			.name("pon-tierup".to_owned())
-			.spawn(move || compiler_loop(shared, pins, shutdown, rx))
-		{
+		let compiler = std::thread::Builder::new().name("pon-tierup".to_owned());
+		let handle = match start_without_signals(move || {
+			compiler.spawn(move || compiler_loop(shared, pins, shutdown, rx))
+		}) {
 			Ok(handle) => handle,
 			Err(error) => {
 				log_spawn_failure_once(&error);
 				return None;
 			},
 		};
-		Some(Compiler { tx, handle })
+		Some((tx, handle))
 	}
 
 	/// Record finalized tier-0 entrypoints for a just-compiled IR module, both
 	/// in this driver's registry and in the process-wide inspection registry.
-	pub fn register_module(
-		&mut self,
-		ir_module: &IrModule,
-		func_ids: &[FuncId],
-		module: &JITModule,
-	) {
+	pub fn register_module(&self, ir_module: &IrModule, func_ids: &[FuncId], module: &JITModule) {
 		let ir = Arc::new(ir_module.clone());
 		let mut inspect_entries = Vec::new();
+		let mut entries = Vec::with_capacity(func_ids.len());
 		{
 			let mut shared = self.shared.lock().expect("tier-up registry mutex poisoned");
 			let module_index = shared.modules.len();
+
+			for (function_index, function) in ir_module.functions.iter().enumerate() {
+				let Some(func_id) = func_ids.get(function_index) else {
+					continue;
+				};
+				let tier0_entry = module.get_finalized_function(*func_id);
+				inspect_entries.push((function_index, tier0_entry));
+				entries.push(tier0_entry.expose_provenance());
+				let id = IrSnapshotId(shared.functions.len() as u32);
+				shared.by_entry.insert(tier0_entry.addr(), id);
+				shared.functions.push(RegisteredFunction {
+					module_index,
+					function_index,
+					feedback_len: feedback_len(function),
+				});
+			}
 			shared
 				.modules
-				.push(RegisteredModule { ir: Arc::clone(&ir) });
-
-			shared
-				.functions
-				.extend(ir_module.functions.iter().enumerate().filter_map(
-					|(function_index, function)| {
-						let func_id = *func_ids.get(function_index)?;
-						let tier0_entry = module.get_finalized_function(func_id);
-						inspect_entries.push((function_index, tier0_entry));
-						Some(RegisteredFunction {
-							tier0_entry,
-							module_index,
-							function_index,
-							feedback_len: feedback_len(function),
-						})
-					},
-				));
+				.push(RegisteredModule { ir: Arc::clone(&ir), entries: Arc::new(entries) });
 		}
 		crate::inspect::register_functions(&ir, inspect_entries);
 	}
@@ -231,14 +229,28 @@ impl TierUpDriver {
 		let Some(request) = (unsafe { self.prepare_request(function, reason) }) else {
 			return;
 		};
-		let Some(compiler) = self.compiler.get_or_init(|| self.start_compiler()) else {
-			retire_queued_to_tier0(request.function.as_ptr());
-			unpin(&self.pins, request.function.as_ptr());
-			return;
-		};
-		if compiler.tx.send(request).is_err() {
+		let mut compiler = self.compiler.lock().expect("tier-up compiler poisoned");
+		let compiler = compiler.get_or_insert_with(|| Compiler { thread: self.start_compiler() });
+		let sent = compiler
+			.thread
+			.as_ref()
+			.is_some_and(|(tx, _)| tx.send(request).is_ok());
+		if !sent {
 			retire_queued_to_tier0(function);
 			unpin(&self.pins, function);
+		}
+	}
+
+	/// A forked child has no compiler thread, so what the parent had queued
+	/// stays undone there. Lets go of that. Functions that are still hot queue
+	/// again, and the child then starts its own thread.
+	fn leave_parent_compiler(&self) {
+		let mut compiler = self.compiler.lock().expect("tier-up compiler poisoned");
+		// There is no thread to join or detach.
+		std::mem::forget(compiler.take());
+		let mut pins = self.pins.lock().expect("tier-up pin mutex poisoned");
+		for function in pins.drain() {
+			retire_queued_to_tier0(function as *mut PyFunction);
 		}
 	}
 
@@ -280,14 +292,7 @@ impl TierUpDriver {
 
 	fn find_record_id(&self, tier0_entry: *const u8) -> Option<IrSnapshotId> {
 		let shared = self.shared.lock().expect("tier-up registry mutex poisoned");
-		shared
-			.functions
-			.iter()
-			.enumerate()
-			.rev()
-			.find_map(|(index, record)| {
-				(record.tier0_entry == tier0_entry).then_some(IrSnapshotId(index as u32))
-			})
+		shared.by_entry.get(&tier0_entry.addr()).copied()
 	}
 }
 
@@ -300,66 +305,47 @@ impl Default for TierUpDriver {
 impl Drop for TierUpDriver {
 	fn drop(&mut self) {
 		self.shutting_down.store(true, Ordering::Release);
-		if let Some(Some(compiler)) = self.compiler.take() {
-			drop(compiler.tx);
-			let _ = compiler.handle.join();
+		let compiler = self.compiler.get_mut().expect("tier-up compiler poisoned");
+		if let Some((tx, handle)) = compiler.take().and_then(|compiler| compiler.thread) {
+			drop(tx);
+			let _ = handle.join();
 		}
 	}
 }
 
-/// Install this driver's runtime hook.
+/// The driver of this process. Every engine registers its modules here, because
+/// functions of any module can become hot, whichever was compiled last.
 ///
-/// The driver should be heap allocated before registration so the pointer
-/// remains stable across moves of the owning JIT engine.
-pub fn register_runtime_hook(driver: &mut TierUpDriver) {
-	ACTIVE_DRIVER.store(driver as *mut TierUpDriver, Ordering::Release);
-	unsafe { pon_tierup_set_root_hook((tierup_pin_roots as *const ()).cast_mut()) };
-	if std::env::var_os("PON_TIER0_ONLY").is_some() || !pon_codegen::optimizing_tier_enabled() {
-		unsafe { pon_tierup_set_hook(ptr::null_mut()) };
-	} else {
-		unsafe { pon_tierup_set_hook((tierup_hook as *const ()).cast_mut()) };
-	}
-}
-
-/// Clear the runtime hook if it still points at `driver`.
-pub fn unregister_runtime_hook(driver: &TierUpDriver) {
-	let expected = driver as *const TierUpDriver as *mut TierUpDriver;
-	if ACTIVE_DRIVER
-		.compare_exchange(expected, ptr::null_mut(), Ordering::AcqRel, Ordering::Acquire)
-		.is_ok()
-	{
-		unsafe {
-			pon_tierup_set_hook(ptr::null_mut());
-			pon_tierup_set_root_hook(ptr::null_mut());
+/// The first call installs the runtime hooks.
+pub fn process_driver() -> &'static TierUpDriver {
+	static DRIVER: OnceLock<TierUpDriver> = OnceLock::new();
+	DRIVER.get_or_init(|| {
+		unsafe { pon_tierup_set_root_hook((tierup_pin_roots as *const ()).cast_mut()) };
+		if std::env::var_os("PON_TIER0_ONLY").is_none() && pon_codegen::optimizing_tier_enabled() {
+			unsafe { pon_tierup_set_hook((tierup_hook as *const ()).cast_mut()) };
 		}
-	}
+		set_tierup_fork_hook(|| process_driver().leave_parent_compiler());
+		TierUpDriver::new()
+	})
 }
 
 unsafe extern "C" fn tierup_hook(function: *mut PyFunction, reason: u32) {
-	let driver = ACTIVE_DRIVER.load(Ordering::Acquire);
-	if driver.is_null() {
-		if !function.is_null() {
-			retire_queued_to_tier0(function);
-		}
-		return;
-	}
-
+	let driver = process_driver();
 	let reason = decode_reason(reason);
 	unsafe {
 		if *SYNC_TIERUP {
-			(*driver).compile_and_install(function, reason);
+			driver.compile_and_install(function, reason);
 		} else {
-			(*driver).enqueue(function, reason);
+			driver.enqueue(function, reason);
 		}
 	};
 }
 
 unsafe extern "C" fn tierup_pin_roots(visit: TierUpRootVisit, ctx: *mut c_void) {
-	let driver = ACTIVE_DRIVER.load(Ordering::Acquire);
-	if driver.is_null() {
-		return;
-	}
-	let pins = unsafe { (*driver).pins.lock().expect("tier-up pin mutex poisoned") };
+	let pins = process_driver()
+		.pins
+		.lock()
+		.expect("tier-up pin mutex poisoned");
 	for address in pins.iter().copied() {
 		unsafe { visit(address as *mut u8, ctx) };
 	}
@@ -411,39 +397,45 @@ fn process_request(
 		return;
 	}
 
-	let Some((record, mut ir_module)) = clone_registered_ir(shared, request.ir_snapshot_id) else {
+	let Some((record, ir_module, entries)) = registered_ir(shared, request.ir_snapshot_id) else {
 		disable_queued(function_ref);
 		unpin(pins, function);
 		return;
 	};
-	infer_module_types(&mut ir_module, &ModuleAnnotations::default());
-	let Some(ir_function) = ir_module.functions.get(record.function_index) else {
+	let optimizable = ir_module
+		.functions
+		.get(record.function_index)
+		.is_some_and(can_optimize);
+	if !optimizable {
 		disable_queued(function_ref);
 		unpin(pins, function);
 		return;
-	};
-	let Some(plan) = plan_function(ir_function) else {
-		disable_queued(function_ref);
+	}
+	// Every closure of a function runs the same code.
+	let key = (request.ir_snapshot_id, request.reason);
+	if install_compiled(shared, key, function_ref) {
 		unpin(pins, function);
 		return;
+	}
+	let compile = |reason| {
+		let feedback = request.feedback_snapshot.clone();
+		compile_tier1_module(
+			&ir_module,
+			&entries,
+			record.function_index,
+			record.feedback_len,
+			feedback,
+			reason,
+		)
 	};
-	let steps = lowering_steps(&plan);
-	let compile_result = compile_tier1_module(
-		&ir_module,
-		record.function_index,
-		record.feedback_len,
-		request.feedback_snapshot,
-		request.reason,
-		plan,
-		steps,
-	);
+	let compile_result = compile(request.reason).or_else(|error| match request.reason {
+		// The loop may be one that cannot be entered half-way. Later calls can
+		// still use the function's own entry.
+		CompileReason::LoopBackEdge(_) => compile(CompileReason::Call),
+		CompileReason::Call => Err(error),
+	});
 	match compile_result {
-		Ok(compilation) if compilation.entry != record.tier0_entry => {
-			install_compilation(shared, function_ref, compilation);
-		},
-		Ok(_) => {
-			disable_queued(function_ref);
-		},
+		Ok(compilation) => install_compilation(shared, key, function_ref, compilation),
 		Err(error) => {
 			log_compile_disable_once(record.function_index, request.reason, &error);
 			disable_queued(function_ref);
@@ -452,35 +444,58 @@ fn process_request(
 	unpin(pins, function);
 }
 
-fn clone_registered_ir(
+fn registered_ir(
 	shared: &Arc<Mutex<DriverShared>>,
 	snapshot: IrSnapshotId,
-) -> Option<(RegisteredFunction, IrModule)> {
+) -> Option<(RegisteredFunction, Arc<IrModule>, Arc<Vec<usize>>)> {
 	let shared = shared.lock().expect("tier-up registry mutex poisoned");
 	let record = shared.functions.get(snapshot.0 as usize)?.clone();
-	// Deep clone: the tier-1 pipeline mutates its module copy (type inference).
-	let module = shared.modules.get(record.module_index)?.ir.as_ref().clone();
-	Some((record, module))
+	let module = shared.modules.get(record.module_index)?;
+	Some((record, Arc::clone(&module.ir), Arc::clone(&module.entries)))
 }
 
 fn install_compilation(
 	shared: &Arc<Mutex<DriverShared>>,
+	key: (IrSnapshotId, CompileReason),
 	function: &PyFunction,
 	compilation: Tier1Compilation,
+) {
+	{
+		let mut shared = shared.lock().expect("tier-up registry mutex poisoned");
+		let index = shared.installed.len();
+		shared.installed.push(Box::new(compilation));
+		shared.compiled.insert(key, index);
+	}
+	install_compiled(shared, key, function);
+}
+
+/// Points a queued function to code compiled earlier, and returns whether there
+/// is any.
+fn install_compiled(
+	shared: &Arc<Mutex<DriverShared>>,
+	key: (IrSnapshotId, CompileReason),
+	function: &PyFunction,
 ) -> bool {
+	let shared = shared.lock().expect("tier-up registry mutex poisoned");
+	let Some(compilation) = shared
+		.compiled
+		.get(&key)
+		.map(|index| &shared.installed[*index])
+	else {
+		return false;
+	};
 	if function
 		.tier_state
 		.compare_exchange(TIER_STATE_QUEUED, TIER_STATE_TIER1, Ordering::AcqRel, Ordering::Acquire)
 		.is_err()
 	{
-		return false;
+		return true;
 	}
 
-	let mut compilation = Box::new(compilation);
 	let entry = compilation.entry;
 	let osr_entry = compilation.osr_entry;
 	let osr_loop_header = compilation.osr_loop_header;
-	let handle = (&mut *compilation as *mut Tier1Compilation).cast::<c_void>();
+	let handle = (&raw const **compilation).cast_mut().cast::<c_void>();
 
 	unsafe {
 		*function.tier1.get() = Some(Tier1Code { entry, handle });
@@ -495,25 +510,24 @@ fn install_compilation(
 	} else {
 		function.osr_entry.store(ptr::null_mut(), Ordering::Release);
 	}
-
-	shared
-		.lock()
-		.expect("tier-up registry mutex poisoned")
-		.installed
-		.push(compilation);
 	true
 }
 
+/// Compiles one function. Functions that it makes start in their tier-0 code,
+/// at the entry points in `entries`.
 fn compile_tier1_module(
 	ir_module: &IrModule,
+	entries: &[usize],
 	function_index: usize,
 	feedback_len: usize,
 	feedback: Vec<Option<(TypeTag, TypeTag)>>,
 	reason: CompileReason,
-	plan: OptimizingPlan,
-	lowering_steps: Vec<pon_codegen::LoweringStep>,
 ) -> Result<Tier1Compilation, TierUpCompileError> {
-	let mut module = make_tier1_module();
+	let function = ir_module
+		.functions
+		.get(function_index)
+		.ok_or(TierUpCompileError::MissingFunction { function_index })?;
+	let mut module = make_tier1_module(entries);
 	let helpers = declare_helpers(&mut module)?;
 	let func_ids = declare_tier1_functions(&mut module, ir_module)?;
 	let osr = prepare_osr_entry(&mut module, ir_module, function_index, reason)?;
@@ -521,41 +535,25 @@ fn compile_tier1_module(
 	let entry_arg_counts = pon_codegen::baseline::entry_arg_counts(ir_module);
 	let mut ctx = module.make_context();
 	let mut fctx = FunctionBuilderContext::new();
-	for (index, function) in ir_module.functions.iter().enumerate() {
-		if index == function_index {
-			optimizing::compile_function(
-				&mut module,
-				&helpers,
-				&func_ids,
-				&names,
-				function,
-				&plan,
-				&mut ctx,
-				&mut fctx,
-			)?;
-		} else {
-			compile_baseline_function(
-				&mut module,
-				&helpers,
-				&func_ids,
-				&ir_module.functions,
-				&names,
-				function,
-				entry_arg_counts[index],
-				&mut ctx,
-				&mut fctx,
-				// Tier-1 modules never register safepoint maps; keep their
-				// baseline companions on the conservative scan path.
-				false,
-			)?;
-		}
-		module.define_function(func_ids[index], &mut ctx)?;
-	}
+	let entry_id =
+		module.declare_function("__pon_tier1_fn", Linkage::Local, &tier1_signature(&module))?;
+	compile_baseline_function(
+		&mut module,
+		&helpers,
+		&func_ids,
+		&ir_module.functions,
+		&names,
+		function,
+		entry_arg_counts[function_index],
+		&mut ctx,
+		&mut fctx,
+		// Tier-1 modules never register safepoint maps; keep them on the
+		// conservative scan path.
+		false,
+		CodeKind::Optimized,
+	)?;
+	module.define_function(entry_id, &mut ctx)?;
 	if let Some((osr_id, header, live_values)) = &osr {
-		let function = ir_module
-			.functions
-			.get(function_index)
-			.ok_or(TierUpCompileError::MissingFunction { function_index })?;
 		compile_osr_function(
 			&mut module,
 			&helpers,
@@ -571,10 +569,7 @@ fn compile_tier1_module(
 		module.define_function(*osr_id, &mut ctx)?;
 	}
 	module.finalize_definitions()?;
-	let func_id = *func_ids
-		.get(function_index)
-		.ok_or(TierUpCompileError::MissingFunction { function_index })?;
-	let entry = module.get_finalized_function(func_id);
+	let entry = module.get_finalized_function(entry_id);
 	let (osr_entry, osr_loop_header) = osr
 		.as_ref()
 		.map(|(id, header, _)| (module.get_finalized_function(*id), Some(*header)))
@@ -587,13 +582,11 @@ fn compile_tier1_module(
 		osr_loop_header,
 		function_index,
 		feedback_len,
-		plan,
 		feedback,
-		lowering_steps,
 	})
 }
 
-fn make_tier1_module() -> JITModule {
+fn make_tier1_module(entries: &[usize]) -> JITModule {
 	let isa = make_isa(OptLevel::Speed, false);
 	let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
 	for helper in HELPERS {
@@ -602,25 +595,32 @@ fn make_tier1_module() -> JITModule {
 	builder
 		.symbol(pon_runtime::abi::CURRENT_LINE_SYMBOL, pon_runtime::abi::current_line_cell_address());
 	crate::register_threading_symbols(&mut builder);
+	for (index, entry) in entries.iter().enumerate() {
+		builder.symbol(format!("__pon_fn_{index}"), ptr::with_exposed_provenance(*entry));
+	}
 	JITModule::new(builder)
+}
+
+fn tier1_signature(module: &JITModule) -> Signature {
+	let mut sig = module.make_signature();
+	let ptr_ty = module.target_config().pointer_type();
+	sig.params.push(AbiParam::new(ptr_ty));
+	sig.params.push(AbiParam::new(ptr_ty));
+	sig.returns.push(AbiParam::new(ptr_ty));
+	sig
 }
 
 pub(crate) fn declare_tier1_functions(
 	module: &mut JITModule,
 	ir_module: &IrModule,
 ) -> Result<Vec<FuncId>, ModuleError> {
-	let mut sig = module.make_signature();
-	let ptr_ty = module.target_config().pointer_type();
-	sig.params.push(AbiParam::new(ptr_ty));
-	sig.params.push(AbiParam::new(ptr_ty));
-	sig.returns.push(AbiParam::new(ptr_ty));
-
+	let sig = tier1_signature(module);
 	ir_module
 		.functions
 		.iter()
 		.enumerate()
 		.map(|(index, _function)| {
-			module.declare_function(&format!("__pon_tier1_fn_{index}"), Linkage::Local, &sig)
+			module.declare_function(&format!("__pon_fn_{index}"), Linkage::Import, &sig)
 		})
 		.collect()
 }
@@ -829,7 +829,7 @@ impl SendPtr {
 }
 
 /// Why a function was submitted for tier-1 compilation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[allow(dead_code, reason = "J0.5 pin: consumed by O1 in a later wave")]
 pub enum CompileReason {
 	/// The function-entry hotness probe crossed [`CALL_THRESHOLD`].
@@ -841,7 +841,7 @@ pub enum CompileReason {
 
 /// Stable identity of a registered IR snapshot: an index into the driver's
 /// append-only `functions` registry (which names its module and function).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[allow(dead_code, reason = "J0.5 pin: consumed by O1 in a later wave")]
 pub struct IrSnapshotId(pub u32);
 
@@ -908,110 +908,51 @@ mod tests {
 		time::{Duration, Instant},
 	};
 
-	use pon_codegen::{ModuleAnnotations, infer_module_types, plan_function};
-	use pon_ir::{
-		Type,
-		ir::{
-			BinOp, Block, BlockId, Function, FunctionId, Inst, InstKind, LocalId, Module as IrModule,
-			NameId, PyConst, Terminator, Value,
-		},
+	use pon_ir::ir::{
+		BinOp, Block, BlockId, Function, FunctionId, Inst, InstKind, LocalId, Module as IrModule,
+		NameId, PyConst, Terminator, Value,
 	};
 
 	use super::*;
 
+	fn register_test_function(driver: &TierUpDriver, tier0_entry: *const u8) {
+		let mut shared = driver.shared.lock().expect("test tier-up mutex");
+		shared.modules.push(RegisteredModule {
+			ir:      Arc::new(arithmetic_range_loop_module()),
+			entries: Arc::new(vec![tier0_entry.addr()]),
+		});
+		shared.functions.push(RegisteredFunction {
+			module_index:   0,
+			function_index: 0,
+			feedback_len:   0,
+		});
+		shared.by_entry.insert(tier0_entry.addr(), IrSnapshotId(0));
+	}
+
 	#[test]
-	fn tier_up_infers_cloned_ir_before_planning_range_loop() {
-		let ir_module = arithmetic_range_loop_module();
-		assert!(
-			plan_function(&ir_module.functions[0]).is_none(),
-			"raw tier-0 IR must not already carry enough metadata for an optimizing plan"
-		);
-
-		let mut inferred_module = ir_module.clone();
-		infer_module_types(&mut inferred_module, &ModuleAnnotations::default());
-		let inferred_plan = plan_function(&inferred_module.functions[0])
-			.expect("fixture should plan once the existing inference pass seeds metadata");
-		assert!(
-			inferred_plan
-				.fast_path
-				.values
-				.iter()
-				.any(|value| value.value == Value(7) && value.ty == Type::IntI64),
-			"inference should make the arithmetic body an IntI64 fast-path candidate: \
-			 {inferred_plan:?}"
-		);
-
+	fn closures_of_one_function_share_the_compiled_code() {
 		let tier0_entry = 1_usize as *const u8;
 		let driver = TierUpDriver::new();
-		{
-			let mut shared = driver.shared.lock().expect("test tier-up mutex");
-			shared
-				.modules
-				.push(RegisteredModule { ir: Arc::new(ir_module) });
-			shared.functions.push(RegisteredFunction {
-				tier0_entry,
-				module_index: 0,
-				function_index: 0,
-				feedback_len: 0,
-			});
-		}
-
-		let mut function = PyFunction::new(std::ptr::null(), tier0_entry, 0, 0);
-		function
-			.tier_state
-			.store(TIER_STATE_QUEUED, Ordering::Release);
-		function.hotness.store(CALL_THRESHOLD, Ordering::Release);
-
-		unsafe { driver.compile_and_install(&mut function, CompileReason::Call) };
-
-		assert_eq!(
-			inferred_type(&driver.shared.lock().expect("test tier-up mutex").modules[0].ir, Value(7)),
-			Type::Bottom,
-			"tier-up should infer a cloned module and leave the registered tier-0 IR raw"
-		);
-		assert_eq!(
-			function.tier_state.load(Ordering::Acquire),
-			TIER_STATE_TIER1,
-			"tier-up should install tier-1 code when clone-local inference enables planning"
-		);
-		assert_ne!(
-			function.tier_state.load(Ordering::Acquire),
-			TIER_STATE_DISABLED,
-			"successful tier-up must not leave the function permanently disabled"
-		);
+		register_test_function(&driver, tier0_entry);
+		let entries = [(); 3].map(|()| {
+			let mut function = PyFunction::new(std::ptr::null(), tier0_entry, 0, 0);
+			function
+				.tier_state
+				.store(TIER_STATE_QUEUED, Ordering::Release);
+			unsafe { driver.compile_and_install(&mut function, CompileReason::Call) };
+			assert_eq!(function.tier_state.load(Ordering::Acquire), TIER_STATE_TIER1);
+			function.entry.load(Ordering::Acquire)
+		});
+		assert!(entries.iter().all(|entry| *entry == entries[0]));
 		let shared = driver.shared.lock().expect("test tier-up mutex");
-		let compilation = shared
-			.installed
-			.first()
-			.expect("typed clone should produce an optimizing tier-1 compilation");
-		assert!(
-			compilation
-				.plan
-				.fast_path
-				.values
-				.iter()
-				.any(|value| value.value == Value(7) && value.ty == Type::IntI64),
-			"installed plan should come from inferred arithmetic metadata: {:?}",
-			compilation.plan
-		);
+		assert_eq!(shared.installed.len(), 1);
 	}
 
 	#[test]
 	fn synchronous_compile_preserves_loop_backedge_reason_for_osr() {
 		let tier0_entry = 1_usize as *const u8;
 		let driver = TierUpDriver::new();
-		{
-			let mut shared = driver.shared.lock().expect("test tier-up mutex");
-			shared
-				.modules
-				.push(RegisteredModule { ir: Arc::new(arithmetic_range_loop_module()) });
-			shared.functions.push(RegisteredFunction {
-				tier0_entry,
-				module_index: 0,
-				function_index: 0,
-				feedback_len: 0,
-			});
-		}
+		register_test_function(&driver, tier0_entry);
 
 		let mut function = PyFunction::new(std::ptr::null(), tier0_entry, 0, 0);
 		function
@@ -1039,18 +980,7 @@ mod tests {
 		let tier0_entry = 1_usize as *const u8;
 		let unknown_entry = 2_usize as *const u8;
 		let driver = TierUpDriver::new();
-		{
-			let mut shared = driver.shared.lock().expect("test tier-up mutex");
-			shared
-				.modules
-				.push(RegisteredModule { ir: Arc::new(arithmetic_range_loop_module()) });
-			shared.functions.push(RegisteredFunction {
-				tier0_entry,
-				module_index: 0,
-				function_index: 0,
-				feedback_len: 0,
-			});
-		}
+		register_test_function(&driver, tier0_entry);
 
 		let mut function = PyFunction::new(std::ptr::null(), unknown_entry, 0, 0);
 		function
@@ -1079,26 +1009,15 @@ mod tests {
 	fn background_queue_installs_and_unpins_function() {
 		let tier0_entry = 1_usize as *const u8;
 		let driver = TierUpDriver::new();
-		{
-			let mut shared = driver.shared.lock().expect("test tier-up mutex");
-			shared
-				.modules
-				.push(RegisteredModule { ir: Arc::new(arithmetic_range_loop_module()) });
-			shared.functions.push(RegisteredFunction {
-				tier0_entry,
-				module_index: 0,
-				function_index: 0,
-				feedback_len: 0,
-			});
-		}
+		register_test_function(&driver, tier0_entry);
 
 		let mut function = PyFunction::new(std::ptr::null(), tier0_entry, 0, 0);
 		function
 			.tier_state
 			.store(TIER_STATE_QUEUED, Ordering::Release);
-		assert!(driver.compiler.get().is_none());
+		assert!(driver.compiler.lock().unwrap().is_none());
 		unsafe { driver.enqueue(&mut function, CompileReason::Call) };
-		assert!(matches!(driver.compiler.get(), Some(Some(_))));
+		assert!(driver.compiler.lock().unwrap().is_some());
 
 		let deadline = Instant::now() + Duration::from_secs(5);
 		while function.tier_state.load(Ordering::Acquire) == TIER_STATE_QUEUED
@@ -1129,18 +1048,13 @@ mod tests {
 		let tier1_entry = 2_usize as *const u8;
 		let osr_entry = 3_usize as *const u8;
 		let driver = TierUpDriver::new();
-		let mut inferred_module = arithmetic_range_loop_module();
-		infer_module_types(&mut inferred_module, &ModuleAnnotations::default());
-		let plan = plan_function(&inferred_module.functions[0]).expect("fixture should plan");
 		let compilation = Tier1Compilation {
-			module: make_tier1_module(),
+			module: make_tier1_module(&[]),
 			entry: tier1_entry,
 			osr_entry,
 			osr_loop_header: Some(BlockId(1)),
 			function_index: 0,
 			feedback_len: 0,
-			plan,
-			lowering_steps: Vec::new(),
 			feedback: Vec::new(),
 		};
 		let function = PyFunction::new(std::ptr::null(), tier0_entry, 0, 0);
@@ -1148,7 +1062,8 @@ mod tests {
 			.tier_state
 			.store(TIER_STATE_QUEUED, Ordering::Release);
 
-		assert!(install_compilation(&driver.shared, &function, compilation));
+		let key = (IrSnapshotId(0), CompileReason::LoopBackEdge(BlockId(1)));
+		install_compilation(&driver.shared, key, &function, compilation);
 		assert_eq!(function.tier_state.load(Ordering::Acquire), TIER_STATE_TIER1);
 		assert_eq!(function.entry.load(Ordering::Acquire).cast_const(), tier1_entry);
 		assert_eq!(function.osr_loop_header.load(Ordering::Relaxed), 1);
@@ -1256,15 +1171,5 @@ mod tests {
 			main:      FunctionId(0),
 			names:     vec!["range".to_owned()],
 		}
-	}
-
-	fn inferred_type(module: &IrModule, value: Value) -> Type {
-		module
-			.functions
-			.iter()
-			.flat_map(|function| function.blocks.iter())
-			.flat_map(|block| block.insts.iter())
-			.find_map(|inst| (inst.result == value).then_some(inst.inferred_type))
-			.expect("fixture value should exist")
 	}
 }

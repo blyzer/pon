@@ -1440,7 +1440,11 @@ pub unsafe extern "C" fn builtin_id(argv: *mut *mut PyObject, argc: usize) -> *m
 	let Some(args) = (unsafe { exact_args(argv, argc, 1, "id") }) else {
 		return ptr::null_mut();
 	};
-	unsafe { abi::pon_const_int(args[0] as i64) }
+	// Boxed and tagged forms of an `int` are the same object, so they share the
+	// id of the tagged form.
+	let tagged = unsafe { abi::number::pon_small_int(args[0]) };
+	let object = if tagged.is_null() { args[0] } else { tagged };
+	crate::types::int::from_bigint(num_bigint::BigInt::from(object.addr()))
 }
 
 /// `hash()`-builtin value domain, shared by the boxed entry point and the

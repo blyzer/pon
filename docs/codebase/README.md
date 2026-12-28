@@ -66,7 +66,7 @@ inventory when symbols change.
 Start with the [frontend/IR sheet](diagrams/frontend-ir.svg), then the
 [execution tiers sheet](diagrams/execution-tiers.svg). Follow the solid path
 from `pon-ir/src/parse.rs` through `pon-ir/src/ir.rs` and then split at
-`pon-codegen`: the same project IR feeds the boxed baseline tier and the typed
+`pon-codegen`: the same project IR feeds the boxed baseline tier and the
 optimizing tier. The JIT path ends in `pon-jit`; the AoT path continues through
 `pon-aot/src/object_module.rs` and `pon-aot/src/link.rs`.
 
