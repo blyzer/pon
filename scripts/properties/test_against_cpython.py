@@ -161,11 +161,12 @@ class_parts = st.tuples(
     ),
 )
 number_parts = st.tuples(
-    st.sampled_from(["object", "int", "int"]),
+    st.sampled_from(["object", "int", "float"]),
     st.one_of(st.none(), st.integers(0, 5)),
     st.dictionaries(
         st.sampled_from(
-            "__sub__ __rsub__ __isub__ __lt__ __gt__ __le__ __eq__ __neg__ __abs__".split()
+            "__sub__ __rsub__ __isub__ __truediv__ __rtruediv__ __lt__ __gt__ __le__ __eq__ "
+            "__neg__ __abs__ __float__ __int__ __bool__ __hash__".split()
         ),
         st.sampled_from(["answer", "decline", "raise", "none", "super", "super"]),
         max_size=4,
@@ -181,7 +182,7 @@ def method(name, how):
         if name == "__index__": return 2
         return NotImplemented if how == "decline" else name
     return classmethod(run) if how == "classmethod" else run
-VALUES = {list: [7], tuple: (7,), str: "a", bytes: b"a", bytearray: b"a", int: 1}
+VALUES = {list: [7], tuple: (7,), str: "a", bytes: b"a", bytearray: b"a", int: 1, float: 2.5}
 def instances(C):
     return [C()] + [C(value) for base, value in VALUES.items() if issubclass(C, base)]
 def run(a, b, statement):
@@ -280,7 +281,9 @@ class AgainstCPython(unittest.TestCase):
                 st.sampled_from([
                     "s.add({k})", "s.discard({k})", "s.remove({k})", "{k} in s",
                     "same(s | set({o}))", "same(s & set({o}))", "same(s - set({o}))",
-                    "same(s ^ set({o}))", "s.update({o})", "s.intersection_update({o})",
+                    "same(s ^ set({o}))", "change(s, '|=', set({o}))", "change(s, '&=', set({o}))",
+                    "change(s, '-=', set({o}))", "change(s, '^=', frozenset({o}))",
+                    "change(s, '|=', {o})", "s & {o}", "s.update({o})", "s.intersection_update({o})",
                     "s.difference_update({o})", "s.symmetric_difference_update({o})",
                     "s <= set({o})", "s > set({o})", "s == set({o})", "s.isdisjoint({o})",
                     "s.issubset({o})", "s.issuperset({o})", "same(frozenset(s) | set({o}))",
@@ -297,6 +300,10 @@ class AgainstCPython(unittest.TestCase):
         setup = (
             "plain = lambda k: k + 0.0 if isinstance(k, (int, float)) else k\n"
             "same = lambda s: sorted(repr(plain(k)) for k in s)\n"
+            "def change(s, operator, other):\n"
+            "    names = {'s': s, 'other': other}\n"
+            "    exec(f's {operator} other', names)\n"
+            "    return names['s'] is s\n"
             f"s = set({start!r})"
         )
         self.same(steps((setup, "same(s)"), operations))
@@ -506,8 +513,9 @@ class AgainstCPython(unittest.TestCase):
                 a=st.integers(0, 40),
                 b=st.integers(0, 40),
                 operator=st.sampled_from([
-                    "a - b", "a -= b", "a < b", "a >= b", "a == b", "a != b", "-a", "abs(a)",
-                    "[a] == [b]", "a in [b]", "[type(x).__name__ for x in sorted([a, b])]",
+                    "a - b", "a -= b", "a / b", "a < b", "a >= b", "a == b", "a != b", "-a", "abs(a)",
+                    "[a] == [b]", "a in [b]", "float(a)", "int(a)", "bool(a)", "{a: [1]}.get(b)",
+                    "[hash(a) == hash(1), hash(a) == hash(2.5)]", "[type(x).__name__ for x in sorted([a, b])]",
                     "[type(x).__name__ for x in sorted([a, b], reverse=True)]",
                 ]),
             ),

@@ -5,7 +5,13 @@ use std::sync::LazyLock;
 
 use num_bigint::BigInt;
 
-use crate::object::{PyNumberMethods, PyObject, PyObjectHeader, PyType};
+use crate::{
+	abstract_op::{
+		BINARY_ADD, BINARY_DIV, BINARY_FLOORDIV, BINARY_MOD, BINARY_MUL, BINARY_POW, BINARY_SUB,
+		RICH_EQ, RICH_GE, RICH_GT, RICH_LE, RICH_LT, RICH_NE,
+	},
+	object::{PyNumberMethods, PyObject, PyObjectHeader, PyType},
+};
 
 #[repr(C)]
 #[derive(Debug)]
@@ -44,17 +50,21 @@ pub fn from_f64(value: f64) -> *mut PyObject {
 /// Returns true for exact `float` objects.
 #[must_use]
 pub unsafe fn is_exact_float(object: *mut PyObject) -> bool {
-	unsafe { crate::types::int::type_name_is(object, "float") }
+	!object.is_null()
+		&& crate::tag::is_heap(object)
+		&& unsafe { (*object).ob_type == float_type().cast_const() }
 }
 
-/// Extracts a float payload from an exact `float`.
+/// The value of a `float` or of an instance of a class derived from it.
 #[must_use]
 pub unsafe fn to_f64(object: *mut PyObject) -> Option<f64> {
-	if unsafe { is_exact_float(object) } {
-		Some(unsafe { (*object.cast::<PyFloat>()).value })
+	let value = if unsafe { is_exact_float(object) } {
+		object
 	} else {
-		None
-	}
+		unsafe { crate::types::type_::payload_subclass_value(object) }
+			.filter(|&value| unsafe { is_exact_float(value) })?
+	};
+	Some(unsafe { (*value.cast::<PyFloat>()).value })
 }
 
 /// Formats an `f64` using CPython's `repr(float)` rules.
@@ -383,6 +393,14 @@ pub(crate) fn ensure_float_type_methods_installed(ty: *mut PyType) {
 			unsafe { (&mut *namespace).set(interned, function) };
 		}
 	}
+	crate::types::int::install_native_methods(namespace, FLOAT_METHODS);
+	for name in ["real", "imag"] {
+		let interned = crate::intern::intern(name);
+		if unsafe { (&*namespace).get(interned) }.is_none() {
+			let descriptor = crate::descr::new_number_getset_descriptor(interned, ty);
+			unsafe { (&mut *namespace).set(interned, descriptor) };
+		}
+	}
 	unsafe {
 		(*ty).tp_dict = namespace.cast::<PyObject>();
 	}
@@ -556,13 +574,24 @@ pub(crate) fn scale(mut value: f64, mut exponent: i32) -> f64 {
 	value
 }
 
+/// The value of an instance of a type derived from `float` by a C extension,
+/// which begins like a `float`.
+unsafe fn extension_value(object: *mut PyObject) -> Option<f64> {
+	if object.is_null() || !crate::tag::is_heap(object) {
+		return None;
+	}
+	let ty = unsafe { (*object).ob_type.cast_mut() };
+	(unsafe { crate::capi::is_capi_class(ty) && crate::mro::is_subtype(ty, float_type()) })
+		.then(|| unsafe { (*object.cast::<PyFloat>()).value })
+}
+
 fn float_receiver(argv: *mut *mut PyObject, argc: usize, name: &str) -> Result<f64, *mut PyObject> {
 	if argv.is_null() || argc != 1 {
 		let given = argc.saturating_sub(1);
 		return Err(raise_type_error(&format!("float.{name}() takes no arguments ({given} given)")));
 	}
 	let receiver = crate::tag::untag_arg(unsafe { *argv });
-	unsafe { to_f64(receiver) }.ok_or_else(|| {
+	unsafe { to_f64(receiver).or_else(|| extension_value(receiver)) }.ok_or_else(|| {
 		let got = unsafe { crate::types::dict::type_name(receiver) }.unwrap_or("object");
 		raise_type_error(&format!(
 			"descriptor '{name}' for 'float' objects doesn't apply to a '{got}' object"
@@ -600,6 +629,191 @@ unsafe extern "C" fn float_divmod_entry<const REFLECTED: bool>(
 		crate::abi::number::divmod_objects(other, receiver)
 	} else {
 		crate::abi::number::divmod_objects(receiver, other)
+	}
+}
+
+/// The methods behind the operators and conversions of `float`.
+const FLOAT_METHODS: &[(&str, crate::types::int::Entry)] = &[
+	("__add__", float_operator::<BINARY_ADD, false>),
+	("__radd__", float_operator::<BINARY_ADD, true>),
+	("__sub__", float_operator::<BINARY_SUB, false>),
+	("__rsub__", float_operator::<BINARY_SUB, true>),
+	("__mul__", float_operator::<BINARY_MUL, false>),
+	("__rmul__", float_operator::<BINARY_MUL, true>),
+	("__truediv__", float_operator::<BINARY_DIV, false>),
+	("__rtruediv__", float_operator::<BINARY_DIV, true>),
+	("__floordiv__", float_operator::<BINARY_FLOORDIV, false>),
+	("__rfloordiv__", float_operator::<BINARY_FLOORDIV, true>),
+	("__mod__", float_operator::<BINARY_MOD, false>),
+	("__rmod__", float_operator::<BINARY_MOD, true>),
+	("__pow__", float_operator::<BINARY_POW, false>),
+	("__rpow__", float_operator::<BINARY_POW, true>),
+	("__lt__", float_comparison::<RICH_LT>),
+	("__le__", float_comparison::<RICH_LE>),
+	("__eq__", float_comparison::<RICH_EQ>),
+	("__ne__", float_comparison::<RICH_NE>),
+	("__gt__", float_comparison::<RICH_GT>),
+	("__ge__", float_comparison::<RICH_GE>),
+	("__neg__", float_neg_entry),
+	("__pos__", float_value_entry),
+	("__abs__", float_abs_entry),
+	("__float__", float_value_entry),
+	("__hash__", float_hash_entry),
+	("__bool__", float_bool_entry),
+	("__int__", float_int_entry),
+	("__trunc__", float_int_entry),
+	("__floor__", float_floor_entry),
+	("__ceil__", float_ceil_entry),
+	("__round__", float_round_entry),
+	("__getnewargs__", float_getnewargs_entry),
+];
+
+/// `real` or `imag` of a `float`.
+pub(crate) unsafe fn component(object: *mut PyObject, name: u32) -> Option<*mut PyObject> {
+	let value = unsafe { to_f64(crate::tag::untag_arg(object)) }?;
+	match crate::intern::resolve(name)?.as_str() {
+		"real" => Some(from_f64(value)),
+		"imag" => Some(from_f64(0.0)),
+		_ => None,
+	}
+}
+
+/// Whether `object` is an operand that the methods of `float` accept.
+unsafe fn is_real(object: *mut PyObject) -> bool {
+	unsafe {
+		to_f64(object).is_some() || crate::types::int::to_bigint_including_bool(object).is_some()
+	}
+}
+
+/// The receiver of a method and its operands, of which there may be `most`.
+unsafe fn float_operands<'a>(
+	argv: *mut *mut PyObject,
+	argc: usize,
+	name: &str,
+	most: usize,
+) -> Result<(*mut PyObject, &'a [*mut PyObject]), *mut PyObject> {
+	let value = float_receiver(argv, argc.min(1), name)?;
+	if argc < 2 || argc - 1 > most {
+		return Err(raise_type_error(&format!("expected 1 argument, got {}", argc - 1)));
+	}
+	let args = unsafe { core::slice::from_raw_parts(argv, argc) };
+	let receiver = match unsafe { to_f64(args[0]) } {
+		Some(_) => args[0],
+		None => from_f64(value),
+	};
+	Ok((receiver, &args[1..]))
+}
+
+unsafe extern "C" fn float_operator<const OP: u8, const REFLECTED: bool>(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	let most = if OP == BINARY_POW { 2 } else { 1 };
+	let (receiver, operands) = match unsafe { float_operands(argv, argc, "operator", most) } {
+		Ok(operands) => operands,
+		Err(raised) => return raised,
+	};
+	if let Some(&modulus) = operands.get(1)
+		&& unsafe { crate::types::dict::type_name(modulus) } != Some("NoneType")
+	{
+		return raise_type_error("pow() 3rd argument not allowed unless all arguments are integers");
+	}
+	let other = crate::tag::untag_arg(operands[0]);
+	if !unsafe { is_real(other) } {
+		return unsafe { crate::abi::pon_not_implemented() };
+	}
+	let (left, right) = if REFLECTED {
+		(other, receiver)
+	} else {
+		(receiver, other)
+	};
+	unsafe { crate::abi::number::pon_binary_numeric_slot(OP, left, right) }
+}
+
+unsafe extern "C" fn float_comparison<const OP: u8>(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	let (receiver, operands) = match unsafe { float_operands(argv, argc, "comparison", 1) } {
+		Ok(operands) => operands,
+		Err(raised) => return raised,
+	};
+	let other = crate::tag::untag_arg(operands[0]);
+	if !unsafe { is_real(other) } {
+		return unsafe { crate::abi::pon_not_implemented() };
+	}
+	unsafe { crate::abstract_op::rich_compare_numeric(OP, receiver, other) }
+		.unwrap_or_else(|| unsafe { crate::abi::pon_not_implemented() })
+}
+
+unsafe extern "C" fn float_neg_entry(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	float_receiver(argv, argc, "__neg__").map_or_else(|raised| raised, |value| from_f64(-value))
+}
+
+unsafe extern "C" fn float_abs_entry(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	float_receiver(argv, argc, "__abs__").map_or_else(|raised| raised, |value| from_f64(value.abs()))
+}
+
+unsafe extern "C" fn float_value_entry(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	float_receiver(argv, argc, "__float__").map_or_else(|raised| raised, from_f64)
+}
+
+unsafe extern "C" fn float_hash_entry(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	float_receiver(argv, argc, "__hash__").map_or_else(
+		|raised| raised,
+		|value| crate::types::int::from_bigint(BigInt::from(hash_f64(value))),
+	)
+}
+
+unsafe extern "C" fn float_bool_entry(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	float_receiver(argv, argc, "__bool__")
+		.map_or_else(|raised| raised, |value| crate::types::bool_::from_bool(value != 0.0))
+}
+
+fn integer_entry(
+	argv: *mut *mut PyObject,
+	argc: usize,
+	name: &str,
+	round: fn(f64) -> f64,
+) -> *mut PyObject {
+	float_receiver(argv, argc, name)
+		.map_or_else(|raised| raised, |value| crate::types::int::from_f64_trunc(round(value)))
+}
+
+unsafe extern "C" fn float_int_entry(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	integer_entry(argv, argc, "__int__", f64::trunc)
+}
+
+unsafe extern "C" fn float_floor_entry(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	integer_entry(argv, argc, "__floor__", f64::floor)
+}
+
+unsafe extern "C" fn float_ceil_entry(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	integer_entry(argv, argc, "__ceil__", f64::ceil)
+}
+
+unsafe extern "C" fn float_round_entry(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	let value = match float_receiver(argv, argc.min(1), "__round__") {
+		Ok(value) => value,
+		Err(raised) => return raised,
+	};
+	if argc > 2 {
+		return raise_type_error(&format!("__round__ expected at most 1 argument, got {}", argc - 1));
+	}
+	let ndigits = (argc == 2).then(|| unsafe { *argv.add(1) });
+	crate::native::builtins_batch::round_float(value, ndigits)
+}
+
+unsafe extern "C" fn float_getnewargs_entry(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	match float_receiver(argv, argc, "__getnewargs__") {
+		Ok(value) => {
+			let mut items = [from_f64(value)];
+			unsafe { crate::abi::seq::pon_build_tuple(items.as_mut_ptr(), items.len()) }
+		},
+		Err(raised) => raised,
 	}
 }
 

@@ -1011,7 +1011,11 @@ pub unsafe fn hash_object(object: *mut PyObject) -> Result<isize, String> {
 	if object.is_null() {
 		return Err("cannot hash NULL object".to_owned());
 	}
-	let hash = match unsafe { numeric_hash_object(object) } {
+	let own_hash = unsafe {
+		crate::abstract_op::is_number_instance(object)
+			&& crate::descr::class_defines((*object).ob_type.cast_mut(), &["__hash__"])
+	};
+	let hash = match unsafe { numeric_hash_object(object) }.filter(|_| !own_hash) {
 		Some(hash) => hash,
 		None => hash_object_non_numeric(object)?,
 	};
@@ -1062,6 +1066,22 @@ fn hash_object_non_numeric(object: *mut PyObject) -> Result<isize, String> {
 	if !hook.is_null() {
 		return unsafe { dispatch_user_hash(object, hook) };
 	}
+	hash_by_layout(object)
+}
+
+/// The hash of `object` without the `__hash__` of its class.
+pub(crate) unsafe fn hash_builtin_part(object: *mut PyObject) -> Result<isize, String> {
+	let hash = match unsafe { numeric_hash_object(object) } {
+		Some(hash) => hash,
+		None if unsafe { crate::types::weakref::is_weakref(object) } => unsafe {
+			hash_object(object)?
+		},
+		None => hash_by_layout(object)?,
+	};
+	Ok(normalize_hash(hash))
+}
+
+fn hash_by_layout(object: *mut PyObject) -> Result<isize, String> {
 	// Dict-layout objects are unhashable exactly like exact dicts (CPython:
 	// `dict.__hash__` is None, inherited by subclasses).  Checked before the
 	// name match so subclass type names don't fall into the identity default.
@@ -1077,7 +1097,9 @@ fn hash_object_non_numeric(object: *mut PyObject) -> Result<isize, String> {
 		}
 	}
 	if let Some(value) = unsafe { crate::types::type_::payload_subclass_value(object) } {
-		if matches!(unsafe { type_name(value) }, Some("str" | "bytes")) {
+		if matches!(unsafe { type_name(value) }, Some("str" | "bytes"))
+			|| unsafe { crate::types::weakref::is_weakref(value) }
+		{
 			return unsafe { hash_object(value) };
 		}
 	}

@@ -355,6 +355,12 @@ unsafe extern "C" fn cmp_key_richcmp(
 	if result.is_null() {
 		return ptr::null_mut();
 	}
+	if unsafe { crate::abstract_op::is_number_instance(result) } {
+		// The class may have comparisons of its own.
+		return unsafe {
+			crate::abstract_op::rich_compare(op as u8, result, crate::types::int::from_i64(0))
+		};
+	}
 	let cmp = match cmp_result_value(result) {
 		Ok(value) => value,
 		Err(error) => return error,
@@ -573,10 +579,8 @@ fn json_floatstr_value(object: *mut PyObject, allow_nan: bool) -> *mut PyObject 
 	} else if value == f64::NEG_INFINITY {
 		"-Infinity".to_owned()
 	} else {
-		match super::builtins_mod::try_repr_text(object) {
-			Ok(text) => text,
-			Err(()) => return ptr::null_mut(),
-		}
+		// Not the `__repr__` of a subclass, which need not be valid JSON.
+		crate::types::float::repr_f64(value)
 	};
 	if !value.is_finite() && !allow_nan {
 		let repr = super::builtins_mod::repr_text(object);

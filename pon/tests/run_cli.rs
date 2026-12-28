@@ -3697,6 +3697,161 @@ raises(ValueError, lambda: format(0.1, '.3_n'))
 raises(ValueError, lambda: float('\x1c1'))
 assert bool(2 ** 64) and not 'a\u01c5'.islower() and not 'A\u01c5'.isupper()
 
+# An instance of a class derived from `float` has its value and methods.
+class Metres(float):
+    def __new__(cls, value, unit='m'):
+        self = super().__new__(cls, value)
+        self.unit = unit
+        return self
+    def __add__(self, other): return Metres(super().__add__(other), self.unit)
+    __radd__ = __add__
+    def __hash__(self): return 7
+    def __float__(self): return 9.5
+class Plain(float): pass
+height = Metres(2.5, 'cm')
+assert height + 1 == 3.5 == 1 + height and (1 + height).unit == 'cm' and type(height * 2) is float
+assert hash(height) == 7 and float(height) == 9.5 and hash(Plain(1)) == 1 and {1: 2}[Plain(1)] == 2
+assert repr(Plain('1.5')) == '1.5' and f'{Plain(1.5):.2f}' == '1.50' and Plain() == 0 and not Plain()
+assert float.__sub__(height, 1) == 1.5 and (1.5).__add__('a') is NotImplemented
+assert Plain(7) // 2 == 3 and divmod(Plain(7), 2) == (3, 1) and sorted([Plain(2), 1])[0] == 1
+raises(OverflowError, lambda: int(Plain('inf')))
+raises(TypeError, lambda: float(1, 2))
+
+import functools, itertools, json, marshal, math
+class Tens(float):
+    def __init__(self, value, unit=None): self.unit = unit
+    def __mul__(self, other): return 10
+    __rmul__ = __radd__ = __mul__
+    def __lt__(self, other): return True
+    def __int__(self): return 7
+    def __complex__(self): return 3j
+    def __repr__(self): return 'not JSON'
+    def __hash__(self): return super().__hash__()
+class Ten(int): pass
+assert math.prod([2.0, Tens(1)]) == 10 and list(itertools.accumulate([1.5, Tens(1)])) == [1.5, 10]
+assert list(itertools.islice(itertools.count(1.5, Tens(1)), 2)) == [1.5, 10]
+assert Tens(2, unit='m').unit == 'm' and '%d' % Tens(1) == '7' and b'%d' % Tens(1) == b'7'
+assert complex(Tens(1)) == 3j and json.dumps([Tens(1)]) == '[1.0]' and hash(Tens(1)) == 1
+assert sorted([1, 2], key=functools.cmp_to_key(lambda a, b: Tens(1))) == [2, 1]
+raises(ValueError, lambda: marshal.dumps(Tens(1)))
+class Text(str): pass
+swapped = Plain(1.5)
+swapped.__class__ = Tens
+assert type(swapped) is Tens and swapped - 1 == 0.5
+def swap(instance, cls): instance.__class__ = cls
+raises(TypeError, lambda: swap(Plain(1), Ten))
+raises(TypeError, lambda: swap(Text('a'), Plain))
+class Own:
+    def __hash__(self): return super().__hash__()
+own = Own()
+assert {own: 1}[own] == 1
+
+# Operators on a set change it in place, and decline what is not a set.
+group = shared = {1, 2}
+group |= {3}
+group &= {2, 3, 4}
+group ^= {4}
+group -= {2}
+assert group is shared and shared == {3, 4}
+group ^= group
+assert group is shared and shared == set()
+class Removes:
+    def __init__(self, number): self.number = number
+    def __hash__(self): return self.number
+    def __eq__(self, other): return self is other
+class Leaves(Removes):
+    def __hash__(self):
+        source.discard(first)
+        return self.number
+source, first = set(), Removes(9)
+source = {Leaves(number) for number in range(1, 5)}
+target = set()
+source.add(first)
+target |= source
+assert len(target) == 5
+# A loop over a set sees each element once, and an error if the size changes.
+def visit(change):
+    names = {'group': {1, 2, 3, 4}, 'seen': []}
+    exec(f"for item in group:\n    seen.append(item)\n    {change}", names)
+    return sorted(names['seen'])
+for change in 'group -= {item}; group |= {item}', 'group.discard(item); group.add(item)':
+    assert visit(change) == [1, 2, 3, 4], change
+for change in 'group |= {item + 10}', 'group -= {item}', 'group.add(item + 10)', 'group.clear()':
+    raises(RuntimeError, lambda: visit(change))
+# Also when it is the next element that moves to the end.
+letters = list('abcdefghij')
+moves = set(letters)
+order, seen = list(moves), []
+for item in moves:
+    seen.append(item)
+    place = order.index(item) + 1
+    if place < len(order):
+        moves.discard(order[place])
+        moves.add(order[place])
+assert sorted(seen) == letters, seen
+# Another thread may change a set that is read in one step.
+import threading, time
+shared, stop = set(range(300)), False
+def mutate():
+    number = 1000
+    while not stop:
+        shared.add(number)
+        shared.discard(number)
+        number += 1
+thread = threading.Thread(target=mutate)
+thread.start()
+try:
+    end = time.monotonic() + 0.5
+    while time.monotonic() < end:
+        assert len(list(shared)) in (300, 301)
+        assert sorted(shared)[:300] == list(range(300))
+        assert sum(shared) >= 44850
+        assert len([*shared]) in (300, 301)
+        try:
+            for item in shared: break
+        except RuntimeError: pass
+finally:
+    stop = True
+    thread.join()
+# An element is found by identity even if its hash has changed.
+class Mutable:
+    def __init__(self, number): self.number = number
+    def __hash__(self): return self.number
+moved = Mutable(1)
+holds = {moved, Mutable(2)}
+moved.number = 7
+assert holds.issubset(holds) and len(holds.intersection(holds)) == 2
+class Registry(dict): __hash__ = object.__hash__
+registry = Registry()
+assert {registry: 1}[registry] == 1
+class Slotted(Text): __slots__ = 'slot',
+raises(TypeError, lambda: swap(Text('a'), Slotted))
+class Private:
+    __slots__ = '__value',
+    def __init__(self): self.__value = 3
+    def read(self): return self.__value
+assert Private().read() == 3 and '_Private__value' in vars(Private)
+class Here: __slots__ = 'left', 'right'
+class There: __slots__ = 'right', 'left'
+moved = Here()
+moved.left, moved.right = 1, 2
+moved.__class__ = There
+assert (moved.left, moved.right) == (1, 2)
+class Fixed: __slots__ = 'left', 'right'
+Fixed.left = property(lambda self: 5)
+moved.__class__ = Fixed
+assert (moved.left, moved.right) == (5, 2)
+many = set(range(20000))
+many &= {1, 2}
+assert many == {1, 2}
+named_set = type('set', (), {})
+raises(TypeError, lambda: {1} | named_set())
+class Joins:
+    def __ror__(self, other): return 'joined'
+assert {1} | Joins() == 'joined'
+raises(TypeError, lambda: {1} & 5)
+raises(TypeError, lambda: frozenset() - [1])
+
 # Changes to an instance of a subclass are made in place.
 class Bytes(bytearray): pass
 data = same = Bytes(b'abc')

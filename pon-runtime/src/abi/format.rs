@@ -1439,6 +1439,11 @@ fn object_to_repr(value: *mut PyObject) -> Result<String, String> {
 	if crate::tag::is_small_int(value) {
 		return Ok(crate::tag::untag_small_int(value).to_string());
 	}
+	if unsafe { crate::types::type_::is_payload_subclass_instance(value) } {
+		// The class may have a `__repr__` of its own.
+		return crate::native::builtins_mod::try_repr_text(value)
+			.map_err(|()| "repr raised".to_owned());
+	}
 	let ty = unsafe { (*value).ob_type };
 	if bytes_type::is_bytes_type(ty) {
 		let bytes = unsafe { &*value.cast::<bytes_type::PyBytes>() };
@@ -1751,9 +1756,19 @@ unsafe fn percent_int_operand(
 		return Ok(value);
 	}
 	if allow_float {
-		if let Some(value) = unsafe { float_type::to_f64(arg) } {
+		if unsafe { float_type::is_exact_float(arg) }
+			&& let Some(value) = unsafe { float_type::to_f64(arg) }
+		{
 			return BigInt::from_f64(value.trunc())
 				.ok_or_else(|| "cannot convert float infinity or NaN to integer".to_owned());
+		}
+		match unsafe { percent_long_bigint(arg) } {
+			Ok(Some(value)) => return Ok(value),
+			Ok(None) => {},
+			Err(PercentOperandError::Message(message) | PercentOperandError::Overflow(message)) => {
+				return Err(message);
+			},
+			Err(PercentOperandError::Propagated) => return Err("operand raised".to_owned()),
 		}
 		return Err(format!("%{ty} format: a real number is required, not {}", type_name(arg)));
 	}
@@ -1850,7 +1865,9 @@ unsafe fn bytes_percent_int_operand(
 		return Ok(value);
 	}
 	if allow_float {
-		if let Some(value) = unsafe { float_type::to_f64(arg) } {
+		if unsafe { float_type::is_exact_float(arg) }
+			&& let Some(value) = unsafe { float_type::to_f64(arg) }
+		{
 			return BigInt::from_f64(value.trunc()).ok_or_else(|| {
 				PercentOperandError::Message(
 					"cannot convert float infinity or NaN to integer".to_owned(),

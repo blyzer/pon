@@ -34,16 +34,61 @@ pub struct PySet {
 	pub version: u64,
 }
 
-/// Iterator over a set or frozenset snapshot.
+/// Iterator over a set or frozenset.
+///
+/// The elements of a set are in insertion order, so one that is removed and
+/// added again moves to the end. The iterator therefore remembers the element
+/// that comes next, and returns no more elements than there were at first.
 #[repr(C)]
 #[derive(Debug)]
 pub struct PySetIter {
 	/// Common object header; this field must remain first.
 	pub ob_base: PyObjectHeader,
-	/// Traversed set/frozenset object.
+	/// Traversed set/frozenset object, or null once it is exhausted.
 	pub set:     *mut PyObject,
-	/// Next insertion-order index.
+	/// Index of the next element, as of `version`.
 	pub index:   usize,
+	/// The element returned last, or null before the first one.
+	pub current: *mut PyObject,
+	/// The next element, or null before the first one and at the end.
+	pub next:    *mut PyObject,
+	/// The set's version when `index` was stored.
+	pub version: u64,
+	/// The set's size at the start, or `usize::MAX` after it has changed.
+	pub used:    usize,
+	/// How many more elements to return.
+	pub left:    usize,
+}
+
+impl PySetIter {
+	/// The next element of the set, which has `entries` as of `version`, or
+	/// null at the end.
+	pub fn advance(&mut self, entries: &[*mut PyObject], version: u64) -> *mut PyObject {
+		if self.version != version && !self.current.is_null() {
+			// Removals move the elements after them to the left. If the next
+			// element itself was removed, go on from the one before it, or
+			// assume that both were.
+			let position = |object, end: usize| {
+				let end = entries.len().min(end);
+				entries[..end].iter().rposition(|&entry| entry == object)
+			};
+			self.index = position(self.next, self.index.saturating_add(1))
+				.or_else(|| Some(position(self.current, self.index)? + 1))
+				.unwrap_or_else(|| self.index.saturating_sub(1));
+		}
+		self.version = version;
+		let Some(&value) = entries.get(self.index).filter(|_| self.left != 0) else {
+			self.set = ptr::null_mut();
+			self.current = ptr::null_mut();
+			self.next = ptr::null_mut();
+			return ptr::null_mut();
+		};
+		self.current = value;
+		self.index += 1;
+		self.left -= 1;
+		self.next = entries.get(self.index).copied().unwrap_or(ptr::null_mut());
+		value
+	}
 }
 
 /// Builds the runtime type object for mutable sets.
@@ -59,6 +104,10 @@ pub fn set_type(type_type: *const PyType) -> *mut PyType {
 		number.nb_and = Some(set_intersection_slot);
 		number.nb_xor = Some(set_symmetric_difference_slot);
 		number.nb_subtract = Some(set_difference_slot);
+		number.nb_inplace_or = Some(set_inplace_union_slot);
+		number.nb_inplace_and = Some(set_inplace_intersection_slot);
+		number.nb_inplace_xor = Some(set_inplace_symmetric_difference_slot);
+		number.nb_inplace_subtract = Some(set_inplace_difference_slot);
 		let mut ty = PyType::new(ptr::null(), "set", size_of::<PySet>());
 		// CPython MRO parity: `set` derives `object`, so instance and class
 		// lookups inherit the object dunder surface (`__reduce_ex__` backs
@@ -126,8 +175,10 @@ pub unsafe extern "C" fn trace_set_iter(object: *mut u8, visitor: &mut dyn FnMut
 		return;
 	}
 	let iter = unsafe { &*object.cast::<PySetIter>() };
-	if !iter.set.is_null() {
-		visitor(iter.set.cast::<u8>());
+	for object in [iter.set, iter.current, iter.next] {
+		if !object.is_null() {
+			visitor(object.cast::<u8>());
+		}
 	}
 }
 
@@ -145,22 +196,43 @@ pub unsafe fn init_set(ptr: *mut PySet, ob_type: *const PyType, capacity: usize)
 }
 
 /// Initializes a freshly allocated set iterator.
-pub unsafe fn init_set_iter(ptr: *mut PySetIter, ob_type: *const PyType, set: *mut PyObject) {
+pub unsafe fn init_set_iter(
+	ptr: *mut PySetIter,
+	ob_type: *const PyType,
+	set: *mut PyObject,
+	len: usize,
+) {
 	unsafe {
-		ptr::write(ptr, PySetIter { ob_base: PyObjectHeader::new(ob_type), set, index: 0 });
+		ptr::write(ptr, PySetIter {
+			ob_base: PyObjectHeader::new(ob_type),
+			set,
+			index: 0,
+			current: ptr::null_mut(),
+			next: ptr::null_mut(),
+			version: 0,
+			used: len,
+			left: len,
+		});
 	}
 }
 
 /// Returns whether `object` is an exact mutable set.
 #[must_use]
 pub unsafe fn is_set(object: *mut PyObject) -> bool {
-	(unsafe { type_name(object) }) == Some("set")
+	(unsafe { type_name(object) }) == Some("set") && !unsafe { is_class_instance(object) }
+}
+
+/// Whether the type of `object` comes from a class statement, so that its name
+/// says nothing about its layout.
+pub(crate) unsafe fn is_class_instance(object: *mut PyObject) -> bool {
+	crate::tag::is_heap(object)
+		&& crate::types::type_::type_dispatches_python_dunders(unsafe { (*object).ob_type })
 }
 
 /// Returns whether `object` is a mutable set or frozenset.
 #[must_use]
 pub unsafe fn is_any_set(object: *mut PyObject) -> bool {
-	matches!(unsafe { type_name(object) }, Some("set" | "frozenset"))
+	unsafe { is_set(object) || crate::types::frozenset::is_frozenset(object) }
 }
 
 /// Borrows an exact mutable set mutably.
@@ -182,11 +254,13 @@ pub unsafe fn set_ref(object: *mut PyObject) -> Result<&'static PySet, String> {
 /// Returns an insertion-order snapshot of any supported set flavor.
 pub unsafe fn entries_snapshot(object: *mut PyObject) -> Result<Rooted<*mut PyObject>, String> {
 	match unsafe { type_name(object) } {
-		Some("set") => {
+		Some("set") if unsafe { is_set(object) } => {
 			let _guard = crate::sync::begin_critical_section(object);
 			Ok(unsafe { set_ref(object)? }.entries.clone().into())
 		},
-		Some("frozenset") => unsafe { crate::types::frozenset::entries_snapshot(object) },
+		Some("frozenset") if unsafe { crate::types::frozenset::is_frozenset(object) } => unsafe {
+			crate::types::frozenset::entries_snapshot(object)
+		},
 		_ => Err("expected set or frozenset object".to_owned()),
 	}
 }
@@ -697,28 +771,58 @@ unsafe extern "C" fn set_iter_next_slot(iterator: *mut PyObject) -> *mut PyObjec
 }
 
 unsafe extern "C" fn set_union_slot(left: *mut PyObject, right: *mut PyObject) -> *mut PyObject {
-	unsafe { crate::abi::map::pon_set_union(left, right) }
+	unsafe { crate::abi::map::set_operator(crate::abi::map::pon_set_union, left, right) }
 }
 
 unsafe extern "C" fn set_intersection_slot(
 	left: *mut PyObject,
 	right: *mut PyObject,
 ) -> *mut PyObject {
-	unsafe { crate::abi::map::pon_set_intersection(left, right) }
+	unsafe { crate::abi::map::set_operator(crate::abi::map::pon_set_intersection, left, right) }
 }
 
 unsafe extern "C" fn set_difference_slot(
 	left: *mut PyObject,
 	right: *mut PyObject,
 ) -> *mut PyObject {
-	unsafe { crate::abi::map::pon_set_difference(left, right) }
+	unsafe { crate::abi::map::set_operator(crate::abi::map::pon_set_difference, left, right) }
 }
 
 unsafe extern "C" fn set_symmetric_difference_slot(
 	left: *mut PyObject,
 	right: *mut PyObject,
 ) -> *mut PyObject {
-	unsafe { crate::abi::map::pon_set_symmetric_difference(left, right) }
+	unsafe {
+		crate::abi::map::set_operator(crate::abi::map::pon_set_symmetric_difference, left, right)
+	}
+}
+
+unsafe extern "C" fn set_inplace_union_slot(
+	set: *mut PyObject,
+	other: *mut PyObject,
+) -> *mut PyObject {
+	unsafe { crate::abi::map::set_inplace_operator("update", set, other) }
+}
+
+unsafe extern "C" fn set_inplace_intersection_slot(
+	set: *mut PyObject,
+	other: *mut PyObject,
+) -> *mut PyObject {
+	unsafe { crate::abi::map::set_inplace_operator("intersection_update", set, other) }
+}
+
+unsafe extern "C" fn set_inplace_symmetric_difference_slot(
+	set: *mut PyObject,
+	other: *mut PyObject,
+) -> *mut PyObject {
+	unsafe { crate::abi::map::set_inplace_operator("symmetric_difference_update", set, other) }
+}
+
+unsafe extern "C" fn set_inplace_difference_slot(
+	set: *mut PyObject,
+	other: *mut PyObject,
+) -> *mut PyObject {
+	unsafe { crate::abi::map::set_inplace_operator("difference_update", set, other) }
 }
 
 unsafe extern "C" fn set_getattro_slot(

@@ -138,15 +138,41 @@ pub unsafe extern "C" fn builtin_divmod(argv: *mut *mut PyObject, argc: usize) -
 	let answers = |result: &*mut PyObject| {
 		result.is_null() || !unsafe { abstract_op::is_not_implemented(*result) }
 	};
+	let class =
+		|object| crate::tag::is_heap(object).then(|| unsafe { (*object).ob_type.cast_mut() });
+	let (left, right) = (class(args[0]), class(args[1]));
+	// The class of a number may have a `__rdivmod__` of its own.
+	let mut reflected = left != right
+		&& unsafe { abstract_op::is_number_instance(args[1]) }
+		&& right.is_some_and(|ty| unsafe { crate::descr::class_defines(ty, &["__rdivmod__"]) });
+	let boxed_left = left.or_else(|| class(crate::tag::untag_arg(args[0])));
+	if reflected
+		&& let (Some(left), Some(right)) = (boxed_left, right)
+		&& unsafe { abstract_op::is_subtype(right, left) }
+	{
+		reflected = false;
+		if let Some(result) =
+			unsafe { call_divmod_method(args[1], args[0], "__rdivmod__") }.filter(answers)
+		{
+			return result;
+		}
+	}
 	if let Some(result) =
 		unsafe { call_divmod_method(args[0], args[1], "__divmod__") }.filter(answers)
 	{
 		return result;
 	}
+	if reflected
+		&& unsafe {
+			numeric_value(args[0]).is_some() && !abstract_op::number_accepts(args[0], args[1])
+		} && let Some(result) =
+		unsafe { call_divmod_method(args[1], args[0], "__rdivmod__") }.filter(answers)
+	{
+		return result;
+	}
 	if unsafe { numeric_value(args[0]).is_none() || numeric_value(args[1]).is_none() } {
-		let class = |object| crate::tag::is_heap(object).then(|| unsafe { (*object).ob_type });
 		// CPython asks for it only if the types differ.
-		if class(args[0]) != class(args[1])
+		if left != right
 			&& let Some(result) =
 				unsafe { call_divmod_method(args[1], args[0], "__rdivmod__") }.filter(answers)
 		{
@@ -185,6 +211,29 @@ pub unsafe extern "C" fn builtin_pow(argv: *mut *mut PyObject, argc: usize) -> *
 	unsafe { abi::number::pon_binary_op(abstract_op::BINARY_POW, args[0], args[1], ptr::null_mut()) }
 }
 
+/// `round(value, ndigits)`.
+pub(crate) fn round_float(value: f64, ndigits: Option<*mut PyObject>) -> *mut PyObject {
+	let ndigits = ndigits.filter(|&ndigits| !unsafe { is_none(ndigits) });
+	match ndigits {
+		Some(ndigits) => match unsafe { index_bigint(ndigits) }.and_then(|n| n.to_i64()) {
+			Some(n) => match round_float_ndigits(value, n) {
+				rounded if rounded.is_infinite() && value.is_finite() => {
+					abi::number::raise_too_large_for_float("rounded value too large to represent")
+				},
+				rounded => float::from_f64(rounded),
+			},
+			None => raise_unless_pending(&index_type_error(ndigits)),
+		},
+		None => match round_float_to_bigint(value) {
+			Some(value) => int::from_bigint(value),
+			None if value.is_infinite() => {
+				abi::number::raise_too_large_for_float("cannot convert float infinity to integer")
+			},
+			None => raise_value_error("cannot convert float NaN to integer"),
+		},
+	}
+}
+
 pub unsafe extern "C" fn builtin_round(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
 	let Some(args) = (unsafe { argv_slice(argv, argc) }) else {
 		return raise_type_error("round() received a null argv pointer");
@@ -197,6 +246,17 @@ pub unsafe extern "C" fn builtin_round(argv: *mut *mut PyObject, argc: usize) ->
 		.copied()
 		.filter(|value| !unsafe { is_none(*value) });
 
+	let object = args[0];
+	if unsafe { abstract_op::is_number_instance(object) }
+		&& unsafe { crate::descr::class_defines((*object).ob_type.cast_mut(), &["__round__"]) }
+		&& let Some(method) = unsafe { abstract_op::conversion_method(object, "__round__") }
+	{
+		if method.is_null() {
+			return ptr::null_mut();
+		}
+		let mut operands = ndigits.map_or_else(Vec::new, |value| vec![value]);
+		return unsafe { abi::pon_call(method, operands.as_mut_ptr(), operands.len()) };
+	}
 	if let Some(value) = unsafe { object_to_integer(args[0]) } {
 		return match ndigits {
 			Some(ndigits) => match unsafe { index_bigint(ndigits) }.and_then(|n| n.to_i64()) {
@@ -207,24 +267,7 @@ pub unsafe extern "C" fn builtin_round(argv: *mut *mut PyObject, argc: usize) ->
 		};
 	}
 	if let Some(value) = unsafe { float::to_f64(args[0]) } {
-		return match ndigits {
-			Some(ndigits) => match unsafe { index_bigint(ndigits) }.and_then(|n| n.to_i64()) {
-				Some(n) => match round_float_ndigits(value, n) {
-					rounded if rounded.is_infinite() && value.is_finite() => {
-						abi::number::raise_too_large_for_float("rounded value too large to represent")
-					},
-					rounded => float::from_f64(rounded),
-				},
-				None => raise_unless_pending(&index_type_error(ndigits)),
-			},
-			None => match round_float_to_bigint(value) {
-				Some(value) => int::from_bigint(value),
-				None if value.is_infinite() => {
-					abi::number::raise_too_large_for_float("cannot convert float infinity to integer")
-				},
-				None => raise_value_error("cannot convert float NaN to integer"),
-			},
-		};
+		return round_float(value, ndigits);
 	}
 
 	if let Some(round_method) = unsafe { try_get_attr(args[0], "__round__") } {
@@ -1083,7 +1126,7 @@ unsafe fn call_divmod_method(
 	Some(result)
 }
 
-pub(super) unsafe fn try_get_attr(object: *mut PyObject, name: &str) -> Option<*mut PyObject> {
+pub(crate) unsafe fn try_get_attr(object: *mut PyObject, name: &str) -> Option<*mut PyObject> {
 	let result = unsafe { abi::pon_get_attr(object, intern(name), ptr::null_mut()) };
 	if result.is_null() {
 		if pon_err_occurred() {
@@ -1096,7 +1139,7 @@ pub(super) unsafe fn try_get_attr(object: *mut PyObject, name: &str) -> Option<*
 }
 
 pub(super) fn collect_iterable(object: *mut PyObject) -> Result<Rooted<*mut PyObject>, String> {
-	if let Some(entries) = super::collections::deque_entries(object) {
+	if let Some(entries) = super::collections::whole_entries(object) {
 		return Ok(entries);
 	}
 	let iter = unsafe { abi::pon_get_iter(object, ptr::null_mut()) };

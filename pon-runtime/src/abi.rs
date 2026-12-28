@@ -3719,6 +3719,16 @@ unsafe fn mro_new_override(cls: *mut PyType) -> *mut PyObject {
 	user_new
 }
 
+/// Whether `new` is `float.__new__` and `cls` a subclass with an `__init__`.
+unsafe fn float_new_ignores_keywords(cls: *mut PyType, new: *mut PyObject) -> bool {
+	let float_type = crate::types::float::float_type();
+	let init = unsafe { crate::descr::lookup_in_type(cls, crate::intern::intern("__init__")) };
+	cls != float_type
+		&& new == unsafe { mro_new_override(float_type) }
+		&& !init.is_null()
+		&& init != OBJECT_DUNDER_INIT_CARRIER.load(Ordering::Acquire)
+}
+
 /// `object.__new__(cls, *args)` — the generic instance allocator, exposed as
 /// a Python-visible staticmethod carrier.  Excess arguments are tolerated
 /// (CPython tolerates them whenever `__init__` is overridden — mirroring the
@@ -3973,10 +3983,18 @@ pub(super) unsafe fn call_type_with_keywords(
 		let mut new_argv = Vec::with_capacity(args.len().saturating_add(1));
 		new_argv.push(callee);
 		new_argv.extend_from_slice(args);
-		let instance = if function::function_record(callable).is_some() {
-			unsafe { call_phase_b_function(callable, &new_argv, keywords, None, None) }
+		// `float.__new__` leaves the keywords to the `__init__` of a subclass.
+		let new_keywords = if unsafe { float_new_ignores_keywords(cls, user_new) } {
+			function::KeywordArgs { names: &[], values: &[] }
 		} else {
-			match unsafe { function::call_bound_function(callable, &new_argv, keywords, None, None) } {
+			keywords
+		};
+		let instance = if function::function_record(callable).is_some() {
+			unsafe { call_phase_b_function(callable, &new_argv, new_keywords, None, None) }
+		} else {
+			match unsafe {
+				function::call_bound_function(callable, &new_argv, new_keywords, None, None)
+			} {
 				Ok(result) => result,
 				Err(message) => return return_null_with_error(message),
 			}
@@ -5055,9 +5073,9 @@ fn auto_collection_due(debt: usize, reachable_bytes: usize) -> bool {
 	debt >= AUTO_COLLECT_MIN_DEBT && debt >= reachable_bytes
 }
 
-/// `PON_GC_STRESS=N`: force a collection on every N-th call or loop iteration, whether
-/// or not the allocation-debt trigger fired. A value needed by running code
-/// but invisible to the collector (a missing root) is then freed within N
+/// `PON_GC_STRESS=N`: force a collection on every N-th call or loop iteration,
+/// whether or not the allocation-debt trigger fired. A value needed by running
+/// code but invisible to the collector (a missing root) is then freed within N
 /// calls and shows up as a wrong value or a crash, instead of waiting for
 /// 64 MiB of garbage. Unset, empty, `0` or unparsable disables it.
 fn gc_stress_tick() -> bool {
@@ -8090,6 +8108,15 @@ unsafe extern "C" fn int_dunder_new_native(argv: *mut *mut PyObject, argc: usize
 	}
 }
 
+unsafe extern "C" fn float_dunder_new_native(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	unsafe {
+		data_type_dunder_new_common("float", crate::native::builtins_mod::builtin_float, argv, argc)
+	}
+}
+
 unsafe extern "C" fn bool_dunder_new_native(
 	argv: *mut *mut PyObject,
 	argc: usize,
@@ -8232,7 +8259,8 @@ fn install_data_type_dunders(runtime: &mut Runtime) {
 			}
 		}
 	}
-	let entries: [(*mut PyType, *const u8, bool); 4] = [
+	let entries: [(*mut PyType, *const u8, bool); 5] = [
+		(float::float_type(), float_dunder_new_native as *const u8, false),
 		(long_type, int_dunder_new_native as *const u8, false),
 		(unicode_type, str_dunder_new_native as *const u8, true),
 		(bytes_type, bytes_dunder_new_native as *const u8, false),
@@ -8289,10 +8317,7 @@ fn install_data_type_dunders(runtime: &mut Runtime) {
 		}
 	}
 
-	// `__format__` rides the same surface plus `float` (which keeps its own
-	// `tp_new`, so it stays out of the loop above).
-	let float_type = unsafe { (*float::from_f64(0.0)).ob_type.cast_mut() };
-	for ty in [long_type, unicode_type, float_type] {
+	for ty in [long_type, unicode_type, float::float_type()] {
 		if ty.is_null() {
 			continue;
 		}

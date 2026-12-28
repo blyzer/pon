@@ -1106,7 +1106,7 @@ fn sequence_item_raw(object: *mut PyObject, index: isize) -> Result<*mut PyObjec
 }
 
 pub(crate) fn sequence_to_vec(object: *mut PyObject) -> Result<Rooted<*mut PyObject>, String> {
-	if let Some(entries) = crate::native::collections::deque_entries(object) {
+	if let Some(entries) = crate::native::collections::whole_entries(object) {
 		return Ok(entries);
 	}
 	let iter = unsafe { super::iter::pon_get_iter(object, ptr::null_mut()) };
