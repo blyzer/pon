@@ -11,7 +11,10 @@ use crate::{
 	object::{PyNumberMethods, PyObject, PyObjectHeader, PySequenceMethods, PyType},
 	rooted::Rooted,
 	types::{
-		dict::{dispatch_user_eq, hash_object, object_equal, object_equal_structural, type_name},
+		dict::{
+			dict_entries_snapshot, dispatch_user_eq, hash_object, object_equal,
+			object_equal_structural, type_name,
+		},
 		type_,
 	},
 };
@@ -26,8 +29,7 @@ pub struct PySet {
 	pub entries: Vec<*mut PyObject>,
 	/// Open-addressed element index table. Buckets store indexes into `entries`.
 	pub buckets: Vec<Option<usize>>,
-	/// Hash of each element while `buckets` is not empty. An empty table is
-	/// built on the next lookup, because hashing can run Python code.
+	/// The hash of each entry, from when it was added.
 	pub hashes:  Vec<isize>,
 	/// Counts changes to the elements, so a lookup that ran Python code can tell
 	/// whether its indexes are still valid.
@@ -164,9 +166,9 @@ pub unsafe extern "C" fn finalize_set(object: *mut u8) {
 		return;
 	}
 	let set = unsafe { &mut *object.cast::<PySet>() };
-	unsafe { ptr::drop_in_place(ptr::addr_of_mut!(set.entries)) };
-	unsafe { ptr::drop_in_place(ptr::addr_of_mut!(set.buckets)) };
-	unsafe { ptr::drop_in_place(ptr::addr_of_mut!(set.hashes)) };
+	set.entries = Vec::new();
+	set.buckets = Vec::new();
+	set.hashes = Vec::new();
 }
 
 /// Traces the set retained by a set iterator.
@@ -276,14 +278,23 @@ pub unsafe fn set_add(set: *mut PyObject, item: *mut PyObject) -> Result<(), Str
 		return Err("set item is NULL".to_owned());
 	}
 	let hash = unsafe { hash_set_element(item)? };
+	unsafe { set_add_hashed(set, item, hash) }
+}
+
+/// As [`set_add`], for an element with a known hash.
+pub unsafe fn set_add_hashed(
+	set: *mut PyObject,
+	item: *mut PyObject,
+	hash: isize,
+) -> Result<(), String> {
 	if unsafe { find_set_index(set, item, hash)? }.is_none() {
 		let storage = unsafe { set_mut(set)? };
-		ensure_set_insert_capacity(storage)?;
+		ensure_set_insert_capacity(storage);
 		let index = storage.entries.len();
 		storage.entries.push(item);
 		storage.hashes.push(hash);
 		storage.version += 1;
-		insert_bucket_hashed(&mut storage.buckets, hash, index)?;
+		insert_bucket_hashed(&mut storage.buckets, hash, index);
 	}
 	Ok(())
 }
@@ -302,45 +313,270 @@ pub unsafe fn hash_set_element(item: *mut PyObject) -> Result<isize, String> {
 	})
 }
 
-/// Phase-1 accumulator for set displays (`pon_build_set`): hashes and dedups
-/// BEFORE the runtime lock is taken — user `__hash__`/`__eq__` re-enter
-/// runtime helpers that take the runtime mutex, so they must never run
-/// inside `with_runtime`.  First occurrence wins (CPython set semantics).
-/// `entries` is caller-local, so hook re-entrancy cannot touch it.
-pub unsafe fn collect_prehashed_element(
-	entries: &mut Vec<(*mut PyObject, isize)>,
-	item: *mut PyObject,
-) -> Result<(), String> {
-	if item.is_null() {
-		return Err("set item is NULL".to_owned());
-	}
-	let hash = unsafe { hash_set_element(item)? };
-	for (entry, entry_hash) in entries.iter() {
-		if *entry_hash == hash && unsafe { object_equal(*entry, item)? } {
-			return Ok(());
-		}
-	}
-	entries.push((item, hash));
-	Ok(())
+/// Elements with the hashes they were added with, outside any set. They are
+/// distinct unless [`Elements::push`] is used to add one that is there already.
+///
+/// No other code can reach them, so they stay the same while a comparison runs
+/// Python code.
+#[derive(Clone, Default)]
+pub struct Elements {
+	entries: Rooted<*mut PyObject>,
+	hashes:  Vec<isize>,
+	/// Lookup table, empty until it is needed.
+	buckets: Vec<Option<usize>>,
 }
 
-/// Phase-2 bulk fill for `pon_build_set`, safe under the runtime lock:
-/// entries and buckets are built from the pre-computed hashes with NO rehash,
-/// which would re-enter user `__hash__` inside `with_runtime`.
-pub unsafe fn set_fill_prehashed(
-	set: *mut PyObject,
-	elements: &[(*mut PyObject, isize)],
-) -> Result<(), String> {
-	let storage = unsafe { set_mut(set)? };
-	storage
-		.entries
-		.extend(elements.iter().map(|(item, _)| *item));
-	storage
-		.hashes
-		.extend(elements.iter().map(|(_, hash)| *hash));
-	storage.version += 1;
-	rebuild_set_buckets(storage)?;
-	Ok(())
+impl Elements {
+	/// The elements of a set or frozenset, all from one moment.
+	pub unsafe fn of_set(set: *mut PyObject) -> Result<Self, String> {
+		Ok(unsafe { Self::of_set_version(set)? }.0)
+	}
+
+	/// As [`Elements::of_set`], with the version of a mutable set.
+	pub unsafe fn of_set_version(set: *mut PyObject) -> Result<(Self, u64), String> {
+		let _guard = crate::sync::begin_critical_section(set);
+		let (entries, hashes, version) = unsafe {
+			if is_set(set) {
+				let set = set_ref(set)?;
+				(&set.entries, &set.hashes, set.version)
+			} else {
+				let set = crate::types::frozenset::frozenset_ref(set)?;
+				(&set.entries, &set.hashes, 0)
+			}
+		};
+		let elements =
+			Self { entries: entries.clone().into(), hashes: hashes.clone(), buckets: Vec::new() };
+		Ok((elements, version))
+	}
+
+	/// The keys of an exact dict, all from one moment.
+	pub unsafe fn of_dict(dict: *mut PyObject) -> Result<Self, String> {
+		let entries = unsafe { dict_entries_snapshot(dict)? };
+		Ok(Self {
+			entries: entries
+				.iter()
+				.map(|entry| entry.key)
+				.collect::<Vec<_>>()
+				.into(),
+			hashes:  entries.iter().map(|entry| entry.hash).collect(),
+			buckets: Vec::new(),
+		})
+	}
+
+	/// Hashes `items`, which may be equal.
+	pub unsafe fn hashed(items: Rooted<*mut PyObject>) -> Result<Self, String> {
+		let hashes = items
+			.iter()
+			.map(|&item| unsafe { hash_set_element(item) })
+			.collect::<Result<_, _>>()?;
+		Ok(Self { entries: items, hashes, buckets: Vec::new() })
+	}
+
+	/// The first of each group of equal `items`. The caller keeps them alive.
+	pub unsafe fn distinct(items: &[*mut PyObject]) -> Result<Self, String> {
+		let mut elements =
+			Self { entries: Vec::with_capacity(items.len()).into(), ..Self::default() };
+		for &item in items {
+			unsafe { elements.insert_item(item)? };
+		}
+		Ok(elements)
+	}
+
+	#[must_use]
+	pub fn len(&self) -> usize {
+		self.entries.len()
+	}
+
+	#[must_use]
+	pub fn is_empty(&self) -> bool {
+		self.entries.is_empty()
+	}
+
+	pub fn iter(&self) -> impl Iterator<Item = (*mut PyObject, isize)> + '_ {
+		self
+			.entries
+			.iter()
+			.copied()
+			.zip(self.hashes.iter().copied())
+	}
+
+	/// Whether an element equal to `item`, which has `hash`, is among them.
+	pub unsafe fn contains(&mut self, item: *mut PyObject, hash: isize) -> Result<bool, String> {
+		Ok(unsafe { self.position(item, hash)? }.is_some())
+	}
+
+	unsafe fn position(
+		&mut self,
+		item: *mut PyObject,
+		hash: isize,
+	) -> Result<Option<usize>, String> {
+		unsafe { self.position_where(item, hash, |_| true) }
+	}
+
+	/// As [`Elements::position`], among the elements whose index `is_there`.
+	unsafe fn position_where(
+		&mut self,
+		item: *mut PyObject,
+		hash: isize,
+		is_there: impl Fn(usize) -> bool,
+	) -> Result<Option<usize>, String> {
+		if self.buckets.is_empty() {
+			if self.len() <= SEARCHED_IN_ORDER {
+				for index in 0..self.len() {
+					if self.hashes[index] == hash
+						&& is_there(index)
+						&& unsafe { object_equal(self.entries[index], item)? }
+					{
+						return Ok(Some(index));
+					}
+				}
+				return Ok(None);
+			}
+			self.buckets = bucket_table(&self.hashes, self.len());
+		}
+		unsafe { table_position(&self.entries, &self.hashes, &self.buckets, item, hash, is_there) }
+	}
+
+	/// Removes what is in `other`, and passes each element of `other` that is
+	/// not among these to `missing`.
+	///
+	/// The elements of `other` are the ones looked up, which matters to an
+	/// `__eq__` in Python. As each one is removed at once, no later one is
+	/// compared with it.
+	unsafe fn remove_shared(
+		mut self,
+		other: &Self,
+		mut missing: impl FnMut(*mut PyObject, isize),
+	) -> Result<Self, String> {
+		let mut removed = Vec::new();
+		for (item, hash) in other.iter() {
+			let is_there = |index| !removed.get(index).is_some_and(|&removed| removed);
+			if let Some(index) = unsafe { self.position_where(item, hash, is_there)? } {
+				removed.resize(self.len(), false);
+				removed[index] = true;
+			} else {
+				missing(item, hash);
+			}
+		}
+		if !removed.is_empty() {
+			let mut entries = removed.iter();
+			self.entries.retain(|_| entries.next() == Some(&false));
+			let mut hashes = removed.iter();
+			self.hashes.retain(|_| hashes.next() == Some(&false));
+			self.buckets = Vec::new();
+		}
+		Ok(self)
+	}
+
+	/// The elements that are not in `other`.
+	pub unsafe fn without(self, other: &Self) -> Result<Self, String> {
+		unsafe { self.remove_shared(other, |_, _| {}) }
+	}
+
+	/// The elements that are not in `other`, and those of `other` that are not
+	/// among these.
+	pub unsafe fn split(self, other: &Self) -> Result<(Self, Self), String> {
+		let mut missing = Self::default();
+		let rest = unsafe { self.remove_shared(other, |item, hash| missing.push(item, hash))? };
+		Ok((rest, missing))
+	}
+
+	/// The first of each group of elements that are equal by now.
+	pub unsafe fn into_distinct(self) -> Result<Self, String> {
+		let mut elements = Self::default();
+		for (item, hash) in self.iter() {
+			unsafe { elements.insert(item, hash)? };
+		}
+		Ok(elements)
+	}
+
+	/// Adds the elements of `other`, which the caller knows to be missing.
+	pub fn append(mut self, other: &Self) -> Self {
+		for (item, hash) in other.iter() {
+			self.push(item, hash);
+		}
+		self
+	}
+
+	/// Hashes `item` and adds it unless it is already there.
+	pub unsafe fn insert_item(&mut self, item: *mut PyObject) -> Result<(), String> {
+		if item.is_null() {
+			return Err("set item is NULL".to_owned());
+		}
+		let hash = unsafe { hash_set_element(item)? };
+		unsafe { self.insert(item, hash) }
+	}
+
+	/// Adds `item`, which has `hash`, unless it is already there.
+	pub unsafe fn insert(&mut self, item: *mut PyObject, hash: isize) -> Result<(), String> {
+		if !unsafe { self.contains(item, hash)? } {
+			self.push(item, hash);
+		}
+		Ok(())
+	}
+
+	/// Adds `item` without looking whether it is there already.
+	pub fn push(&mut self, item: *mut PyObject, hash: isize) {
+		let index = self.len();
+		self.entries.push(item);
+		self.hashes.push(hash);
+		if self.buckets.is_empty() {
+			return;
+		}
+		if self.buckets.len() < bucket_capacity(index + 1) {
+			self.buckets = bucket_table(&self.hashes, index + 1);
+		} else {
+			insert_bucket_hashed(&mut self.buckets, hash, index);
+		}
+	}
+
+	/// The elements for which `keep` holds.
+	pub fn filter(
+		&self,
+		mut keep: impl FnMut(*mut PyObject, isize) -> Result<bool, String>,
+	) -> Result<Self, String> {
+		let mut kept = Self::default();
+		for (item, hash) in self.iter() {
+			if keep(item, hash)? {
+				kept.push(item, hash);
+			}
+		}
+		Ok(kept)
+	}
+
+	/// The elements and their hashes, to be stored in an object at once: they
+	/// are no longer collection roots.
+	pub(crate) fn into_parts(self) -> (Vec<*mut PyObject>, Vec<isize>) {
+		(self.entries.into_vec(), self.hashes)
+	}
+}
+
+/// Up to this many elements are looked up without a table.
+const SEARCHED_IN_ORDER: usize = 8;
+
+/// The index of an element equal to `item`, which has `hash`, in a table that
+/// cannot change meanwhile, if the index `is_there`. Comparing may run Python
+/// code.
+pub(crate) unsafe fn table_position(
+	entries: &[*mut PyObject],
+	hashes: &[isize],
+	buckets: &[Option<usize>],
+	item: *mut PyObject,
+	hash: isize,
+	is_there: impl Fn(usize) -> bool,
+) -> Result<Option<usize>, String> {
+	if buckets.is_empty() {
+		return Ok(None);
+	}
+	let mut bucket = bucket_index(hash, buckets.len());
+	while let Some(index) = buckets[bucket] {
+		if hashes[index] == hash && is_there(index) && unsafe { object_equal(entries[index], item)? }
+		{
+			return Ok(Some(index));
+		}
+		bucket = (bucket + 1) & (buckets.len() - 1);
+	}
+	Ok(None)
 }
 
 /// Removes an element from a mutable set if present.
@@ -357,7 +593,16 @@ pub unsafe fn set_remove(set: *mut PyObject, item: *mut PyObject) -> Result<bool
 	if item.is_null() {
 		return Err("set item is NULL".to_owned());
 	}
-	let hash = unsafe { hash_set_element(item)? };
+	let hash = unsafe { hash_lookup(item)? };
+	unsafe { set_remove_hashed(set, item, hash) }
+}
+
+/// As [`set_remove`], for an element with a known hash.
+pub unsafe fn set_remove_hashed(
+	set: *mut PyObject,
+	item: *mut PyObject,
+	hash: isize,
+) -> Result<bool, String> {
 	if let Some(index) = unsafe { find_set_index(set, item, hash)? } {
 		unsafe { remove_entry(set, index)? };
 		Ok(true)
@@ -374,15 +619,11 @@ pub unsafe fn set_pop(set: *mut PyObject) -> Result<Option<*mut PyObject>, Strin
 	unsafe { remove_entry(set, 0) }.map(Some)
 }
 
-/// Replaces every element of a mutable set by `entries`, which must be unique.
-pub unsafe fn replace_entries(
-	set: *mut PyObject,
-	entries: Vec<*mut PyObject>,
-) -> Result<(), String> {
+/// Replaces every element of a mutable set.
+pub unsafe fn replace_elements(set: *mut PyObject, elements: Elements) -> Result<(), String> {
 	let storage = unsafe { set_mut(set)? };
-	storage.entries = entries;
+	(storage.entries, storage.hashes) = elements.into_parts();
 	storage.buckets.clear();
-	storage.hashes.clear();
 	storage.version += 1;
 	Ok(())
 }
@@ -397,11 +638,11 @@ unsafe fn remove_entry(set: *mut PyObject, index: usize) -> Result<*mut PyObject
 		return Err("set entry index is out of range".to_owned());
 	}
 	let value = storage.entries.remove(index);
+	storage.hashes.remove(index);
 	storage.version += 1;
 	if storage.buckets.is_empty() {
 		return Ok(value);
 	}
-	storage.hashes.remove(index);
 	let buckets = &mut storage.buckets;
 	let mut used = 0;
 	let mut removed = None;
@@ -431,7 +672,7 @@ unsafe fn remove_entry(set: *mut PyObject, index: usize) -> Result<*mut PyObject
 	}
 	// With few free buckets left, probing slows down.
 	if used * 4 > buckets.len() * 3 {
-		rebuild_set_buckets(storage)?;
+		rebuild_set_buckets(storage);
 	}
 	Ok(value)
 }
@@ -451,40 +692,86 @@ pub unsafe fn set_contains(set: *mut PyObject, item: *mut PyObject) -> Result<bo
 	if item.is_null() {
 		return Err("set item is NULL".to_owned());
 	}
-	let hash = unsafe { hash_set_element(item)? };
+	let hash = unsafe { hash_lookup(item)? };
+	unsafe { set_contains_hashed(set, item, hash) }
+}
+
+/// The hash to look `item` up with. As in CPython, a set finds an equal
+/// frozenset.
+unsafe fn hash_lookup(item: *mut PyObject) -> Result<isize, String> {
+	if unsafe { is_set(item) } {
+		let _guard = crate::sync::begin_critical_section(item);
+		return Ok(crate::types::frozenset::hash_of_elements(unsafe { &set_ref(item)?.hashes }));
+	}
+	unsafe { hash_set_element(item) }
+}
+
+/// As [`set_contains`], for an element with a known hash.
+pub unsafe fn set_contains_hashed(
+	set: *mut PyObject,
+	item: *mut PyObject,
+	hash: isize,
+) -> Result<bool, String> {
 	if unsafe { is_set(set) } {
+		let _guard = crate::sync::begin_critical_section(set);
 		Ok(unsafe { find_set_index(set, item, hash)? }.is_some())
-	} else if unsafe { crate::types::frozenset::is_frozenset(set) } {
-		unsafe { crate::types::frozenset::frozenset_contains(set, item) }
 	} else {
-		let entries = unsafe { entries_snapshot(set)? };
-		Ok(unsafe { find_element_index(&entries, item)? }.is_some())
+		unsafe { crate::types::frozenset::frozenset_contains(set, item, hash) }
 	}
 }
 
-/// Computes set equality for any supported set flavor.
-pub unsafe fn set_equal(left: *mut PyObject, right: *mut PyObject) -> Result<bool, String> {
-	let left_entries = unsafe { entries_snapshot(left)? };
-	let right_entries = unsafe { entries_snapshot(right)? };
-	if left_entries.len() != right_entries.len() {
+/// The number of elements of a set or frozenset.
+pub unsafe fn set_len(set: *mut PyObject) -> Result<usize, String> {
+	if unsafe { is_set(set) } {
+		let _guard = crate::sync::begin_critical_section(set);
+		Ok(unsafe { set_ref(set)? }.entries.len())
+	} else {
+		Ok(unsafe { crate::types::frozenset::frozenset_ref(set)? }
+			.entries
+			.len())
+	}
+}
+
+/// How many of `elements`, counted up to `limit`, have the hash of an element
+/// of a mutable set. Runs no Python code.
+pub unsafe fn known_hashes(
+	set: *mut PyObject,
+	elements: &Elements,
+	limit: usize,
+) -> Result<usize, String> {
+	let _guard = crate::sync::begin_critical_section(set);
+	unsafe { ensure_set_buckets(set)? };
+	let storage = unsafe { set_ref(set)? };
+	let is_known = |hash: isize| {
+		let mut bucket = bucket_index(hash, storage.buckets.len());
+		// All buckets can be in use by elements and removed ones.
+		for _ in 0..storage.buckets.len() {
+			let Some(index) = storage.buckets[bucket] else {
+				break;
+			};
+			if index != DELETED && storage.hashes[index] == hash {
+				return true;
+			}
+			bucket = (bucket + 1) & (storage.buckets.len() - 1);
+		}
+		false
+	};
+	Ok(elements
+		.hashes
+		.iter()
+		.filter(|&&hash| is_known(hash))
+		.take(limit)
+		.count())
+}
+
+/// Whether every element of one set or frozenset is in another.
+pub unsafe fn set_is_subset(left: *mut PyObject, right: *mut PyObject) -> Result<bool, String> {
+	let _guard = crate::sync::begin_critical_section2(left, right);
+	if unsafe { set_len(left)? > set_len(right)? } {
 		return Ok(false);
 	}
-	for item in left_entries {
-		if unsafe { find_element_index(&right_entries, item)? }.is_none() {
-			return Ok(false);
-		}
-	}
-	Ok(true)
-}
-
-/// Returns whether every element of `left_entries` is present in
-/// `right_entries`.
-pub unsafe fn entries_subset(
-	left_entries: &[*mut PyObject],
-	right_entries: &[*mut PyObject],
-) -> Result<bool, String> {
-	for item in left_entries {
-		if unsafe { find_element_index(right_entries, *item)? }.is_none() {
+	for (item, hash) in unsafe { Elements::of_set(left)? }.iter() {
+		if !unsafe { set_contains_hashed(right, item, hash)? } {
 			return Ok(false);
 		}
 	}
@@ -517,66 +804,24 @@ unsafe fn set_richcmp_bool(
 ) -> Result<bool, String> {
 	use crate::abstract_op::{RICH_EQ, RICH_GE, RICH_GT, RICH_LE, RICH_LT, RICH_NE};
 
-	let left_entries = unsafe { entries_snapshot(left)? };
-	let right_entries = unsafe { entries_snapshot(right)? };
+	let _guard = crate::sync::begin_critical_section2(left, right);
+	let (left_len, right_len) = unsafe { (set_len(left)?, set_len(right)?) };
 	let op = u8::try_from(op).map_err(|_| "unknown rich comparison operation".to_owned())?;
-	match op {
-		RICH_EQ | RICH_NE => {
-			let equal = left_entries.len() == right_entries.len()
-				&& unsafe { entries_subset(&left_entries, &right_entries)? };
-			Ok(if op == RICH_EQ { equal } else { !equal })
-		},
-		RICH_LE => unsafe { entries_subset(&left_entries, &right_entries) },
-		RICH_GE => unsafe { entries_subset(&right_entries, &left_entries) },
-		RICH_LT => Ok(left_entries.len() < right_entries.len()
-			&& unsafe { entries_subset(&left_entries, &right_entries)? }),
-		RICH_GT => Ok(right_entries.len() < left_entries.len()
-			&& unsafe { entries_subset(&right_entries, &left_entries)? }),
-		_ => Err("unknown rich comparison operation".to_owned()),
-	}
-}
-
-/// Adds every element from `other_entries` into `target_entries`.
-pub unsafe fn insert_unique_entries(
-	target_entries: &mut Vec<*mut PyObject>,
-	other_entries: &[*mut PyObject],
-) -> Result<(), String> {
-	for item in other_entries {
-		let _ = unsafe { hash_set_element(*item)? };
-		if unsafe { find_element_index(target_entries, *item)? }.is_none() {
-			target_entries.push(*item);
+	unsafe {
+		match op {
+			RICH_EQ => Ok(left_len == right_len && set_is_subset(left, right)?),
+			RICH_NE => Ok(left_len != right_len || !set_is_subset(left, right)?),
+			RICH_LE => set_is_subset(left, right),
+			RICH_GE => set_is_subset(right, left),
+			RICH_LT => Ok(left_len < right_len && set_is_subset(left, right)?),
+			RICH_GT => Ok(right_len < left_len && set_is_subset(right, left)?),
+			_ => Err("unknown rich comparison operation".to_owned()),
 		}
 	}
-	Ok(())
-}
-
-/// Finds an element by its hash and Python equality.
-pub unsafe fn find_element_index(
-	entries: &[*mut PyObject],
-	item: *mut PyObject,
-) -> Result<Option<usize>, String> {
-	let mut item_hash = None;
-	for (index, &entry) in entries.iter().enumerate() {
-		let equal = match unsafe { object_equal_structural(entry, item) } {
-			Some(equal) => equal?,
-			// An `__eq__` in Python only decides between equal hashes.
-			None => {
-				let hash = match item_hash {
-					Some(hash) => hash,
-					None => *item_hash.insert(unsafe { hash_set_element(item)? }),
-				};
-				hash == unsafe { hash_set_element(entry)? } && unsafe { dispatch_user_eq(entry, item)? }
-			},
-		};
-		if equal {
-			return Ok(Some(index));
-		}
-	}
-	Ok(None)
 }
 
 /// Locates `item`'s entry index for `hash`, building the bucket table first if
-/// needed.
+/// needed. The caller holds the critical section of the set.
 ///
 /// Like the dict lookup: comparisons that need Python code run with no storage
 /// borrow held, a match is checked against the storage again, and a change to
@@ -665,69 +910,41 @@ fn position_of_entry(storage: &PySet, entry: *mut PyObject, hash: isize) -> Opti
 
 /// Gives the set a bucket table with room for its elements.
 unsafe fn ensure_set_buckets(set: *mut PyObject) -> Result<(), String> {
-	loop {
-		let storage = unsafe { set_mut(set)? };
-		if !storage.buckets.is_empty() || storage.entries.is_empty() {
-			if storage.buckets.len() < bucket_capacity(storage.entries.len()) {
-				rebuild_set_buckets(storage)?;
-			}
-			return Ok(());
-		}
-		// Hashing can run Python code that changes the set.
-		let version = storage.version;
-		let entries = unsafe { entries_snapshot(set)? };
-		let mut hashes = Vec::with_capacity(entries.len());
-		for &entry in &entries {
-			hashes.push(unsafe { hash_set_element(entry)? });
-		}
-		let storage = unsafe { set_mut(set)? };
-		if storage.version == version && storage.buckets.is_empty() {
-			storage.hashes = hashes;
-			return rebuild_set_buckets(storage);
-		}
+	let storage = unsafe { set_mut(set)? };
+	if storage.buckets.len() < bucket_capacity(storage.entries.len()) {
+		rebuild_set_buckets(storage);
 	}
+	Ok(())
 }
 
-fn ensure_set_insert_capacity(set: &mut PySet) -> Result<(), String> {
+fn ensure_set_insert_capacity(set: &mut PySet) {
 	let occupied_after_insert = set.entries.len().saturating_add(1);
 	if occupied_after_insert.saturating_mul(3) >= set.buckets.len().saturating_mul(2) {
-		rebuild_set_buckets_with_capacity(set, bucket_capacity(occupied_after_insert))?;
+		set.buckets = bucket_table(&set.hashes, occupied_after_insert);
 	}
-	Ok(())
 }
 
-fn rebuild_set_buckets(set: &mut PySet) -> Result<(), String> {
-	rebuild_set_buckets_with_capacity(set, bucket_capacity(set.entries.len()))
+fn rebuild_set_buckets(set: &mut PySet) {
+	set.buckets = bucket_table(&set.hashes, set.entries.len());
 }
 
-fn rebuild_set_buckets_with_capacity(set: &mut PySet, capacity: usize) -> Result<(), String> {
-	let mut buckets = vec![None; capacity];
-	for (index, &hash) in set.hashes.iter().enumerate() {
-		insert_bucket_hashed(&mut buckets, hash, index)?;
+/// A table of the elements with these `hashes`, with room for `len` elements.
+pub(crate) fn bucket_table(hashes: &[isize], len: usize) -> Vec<Option<usize>> {
+	let mut buckets = vec![None; bucket_capacity(len)];
+	for (index, &hash) in hashes.iter().enumerate() {
+		insert_bucket_hashed(&mut buckets, hash, index);
 	}
-	set.buckets = buckets;
-	Ok(())
+	buckets
 }
 
 /// Places `index` into the bucket chain for a known hash. Runs no Python code,
-/// so it is usable under the runtime lock.
-fn insert_bucket_hashed(
-	buckets: &mut [Option<usize>],
-	hash: isize,
-	index: usize,
-) -> Result<(), String> {
-	if buckets.is_empty() {
-		return Err("set bucket table is empty".to_owned());
-	}
+/// so it is usable under the runtime lock. The table must have a free bucket.
+fn insert_bucket_hashed(buckets: &mut [Option<usize>], hash: isize, index: usize) {
 	let mut bucket = bucket_index(hash, buckets.len());
-	for _ in 0..buckets.len() {
-		if matches!(buckets[bucket], None | Some(DELETED)) {
-			buckets[bucket] = Some(index);
-			return Ok(());
-		}
+	while !matches!(buckets[bucket], None | Some(DELETED)) {
 		bucket = (bucket + 1) & (buckets.len() - 1);
 	}
-	Err("set bucket table is full".to_owned())
+	buckets[bucket] = Some(index);
 }
 
 /// Marks the bucket of a removed entry, so that probing goes on past it.
@@ -886,73 +1103,39 @@ mod tests {
 	}
 
 	#[test]
-	fn set_prehash_collect_dedups_and_keeps_first_occurrence() {
+	fn distinct_elements_keep_the_first_of_equal_items() {
 		let _guard = test_state_lock();
 		unsafe {
 			assert_eq!(pon_runtime_init(), 0);
 
-			let x_first = str_object("x");
-			let x2 = str_object("x2");
-			let x_dup = str_object("x");
-			assert_ne!(x_first, x_dup, "duplicate element must be a distinct object");
-
-			let mut elements: Vec<(*mut PyObject, isize)> = Vec::new();
-			collect_prehashed_element(&mut elements, x_first).expect("collect first 'x'");
-			collect_prehashed_element(&mut elements, x2).expect("collect 'x2'");
-			collect_prehashed_element(&mut elements, x_dup).expect("collect duplicate 'x'");
-
-			assert_eq!(elements.len(), 2);
-			assert_eq!(elements[0].0, x_first, "duplicate element must keep the FIRST object");
-			assert_eq!(elements[1].0, x2);
+			let items = [str_object("x"), str_object("x2"), str_object("x")];
+			assert_ne!(items[0], items[2], "equal items must be distinct objects");
+			let elements = Elements::distinct(&items).expect("distinct elements");
+			let entries: Vec<_> = elements.iter().map(|(item, _)| item).collect();
+			assert_eq!(entries, items[..2]);
 		}
 	}
 
 	#[test]
-	fn set_prehash_fill_round_trips_lookups_from_collected_hashes() {
-		let _guard = test_state_lock();
-		unsafe {
-			assert_eq!(pon_runtime_init(), 0);
-
-			let mut elements: Vec<(*mut PyObject, isize)> = Vec::new();
-			collect_prehashed_element(&mut elements, str_object("x")).expect("collect 'x'");
-			collect_prehashed_element(&mut elements, str_object("x2")).expect("collect 'x2'");
-			collect_prehashed_element(&mut elements, str_object("x")).expect("collect duplicate 'x'");
-
-			let set = pon_build_set(core::ptr::null_mut(), 0);
-			assert!(!set.is_null());
-			set_fill_prehashed(set, &elements).expect("fill prehashed elements");
-
-			assert_eq!(set_ref(set).expect("set ref").entries.len(), 2);
-			assert!(set_contains(set, str_object("x")).expect("probe fresh 'x'"));
-			assert!(set_contains(set, str_object("x2")).expect("probe fresh 'x2'"));
-			assert!(!set_contains(set, str_object("absent")).expect("probe absent element"));
-		}
-	}
-
-	#[test]
-	fn set_prehash_fill_uses_given_hash_verbatim_and_never_rehashes() {
-		// Deadlock contract: the set layout stores no hashes, so
-		// `set_fill_prehashed` must build buckets from the GIVEN hashes —
-		// rehashing would re-enter user `__hash__` inside `with_runtime`.  A
-		// deliberately skewed hash parks the element in the wrong bucket
-		// chain, so an equal probe (hashed correctly) must MISS; a regression
-		// that rehashes during the fill would find it.
+	fn elements_keep_the_hashes_they_were_added_with() {
+		// A set never hashes an element again. With a wrong hash, an equal probe
+		// must miss, before and after the element is copied to another set.
 		let _guard = test_state_lock();
 		unsafe {
 			assert_eq!(pon_runtime_init(), 0);
 
 			let element = str_object("x");
-			let skewed_hash = hash_set_element(element).expect("hash 'x'").wrapping_add(1);
-
-			let set = pon_build_set(core::ptr::null_mut(), 0);
-			assert!(!set.is_null());
-			set_fill_prehashed(set, &[(element, skewed_hash)]).expect("fill with skewed hash");
-
-			assert_eq!(set_ref(set).expect("set ref").entries.len(), 1);
-			assert!(
-				!set_contains(set, str_object("x")).expect("probe fresh 'x'"),
-				"fill must place buckets by the GIVEN hash, not a recomputed one"
-			);
+			let hash = hash_set_element(element).expect("hash 'x'").wrapping_add(1);
+			let mut set = pon_build_set(core::ptr::null_mut(), 0);
+			for _ in 0..2 {
+				let mut elements = Elements::default();
+				elements.push(element, hash);
+				replace_elements(set, elements).expect("replace elements");
+				assert!(!set_contains(set, str_object("x")).expect("probe 'x'"));
+				assert!(set_contains_hashed(set, element, hash).expect("probe with the hash"));
+				set = crate::abi::map::pon_set_union(set, set);
+				assert!(!set.is_null());
+			}
 		}
 	}
 }

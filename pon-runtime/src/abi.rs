@@ -2404,6 +2404,7 @@ fn register_gc_types(heap: &Heap) {
 	] {
 		heap.register_code_finalizer(type_id, crate::types::weakref::DEL_FINALIZER);
 	}
+	heap.register_weak_references(crate::types::weakref::WEAK_REFERENCES);
 	for (type_id, finalizer) in crate::capi::CODE_FINALIZERS {
 		heap.register_code_finalizer(type_id, finalizer);
 	}

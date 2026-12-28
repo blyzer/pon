@@ -1631,6 +1631,200 @@ fn assert_script_passes_with(tag: &str, source: &str, variables: &[(&str, &str)]
 }
 
 #[test]
+fn weak_references_to_dead_objects_are_cleared_first() {
+	let source = r#"
+import gc, os, sys, weakref
+
+stress = "PON_GC_STRESS" in os.environ
+class Plain:
+    def __init__(self, n): self.n = n
+class Table(dict): pass
+class Items(list): pass
+class Slotted:
+    __slots__ = ("n", "__weakref__")
+    def __init__(self, n): self.n = n
+def function(n):
+    def inner(): return n
+    return inner
+makers = [Plain, lambda n: Table({n: [n]}), lambda n: Items([n, [n]]), Slotted, function]
+
+def whole(value):
+    if isinstance(value, Table): return [[n] for n in value] == list(value.values()) != []
+    if isinstance(value, Items): return value[1] == [value[0]]
+    return isinstance(value() if callable(value) else value.n, int)
+
+def clear_stack(n):
+    if n: a = b = c = d = None; return clear_stack(n - 1)
+
+kept, seen = [], []
+class Reader:
+    def __init__(self, ref): self.ref = ref
+    def __del__(self):
+        seen.append("del")
+        kept.append(self.ref())
+class Ref(weakref.ref):
+    __slots__ = ("key",)
+
+def by_del(make):
+    for n in range(40):
+        value = make(n)
+        reader = Reader(weakref.ref(value))
+        reader.cycle = reader
+def by_callback(make):
+    for n in range(40):
+        first, second = make(n), make(n)
+        other = weakref.ref(second)
+        def called(ref, other=other): seen.append("callback"); kept.append(other()); kept.append(ref())
+        refs.append(weakref.ref(first, called))
+def by_subclass(make):
+    for n in range(40):
+        first, second = make(n), make(n)
+        other = weakref.ref(second)
+        def called(ref, other=other): seen.append(ref.key); kept.append(other()); kept.append(ref())
+        ref = Ref(first, called); ref.key = "key"; refs.append(ref)
+
+for make in makers:
+    for case, name in ((by_del, "del"), (by_callback, "callback"), (by_subclass, "key")):
+        refs = []
+        seen.clear()
+        case(make)
+        [0] * 1000
+        for _ in range(4): gc.collect()
+        assert seen.count(name) >= 38, (case, seen)
+        # Under stress a collection can come while a value is still in use.
+        assert stress or all(value is None for value in kept), (case, make)
+        for _ in range(3): gc.collect()
+        for value in kept: assert value is None or whole(value), (case, make)
+        kept.clear()
+
+# What a `__del__` holds itself is still whole, and so is what it saves.
+class Owner:
+    def __init__(self, n): self.child = Plain(n); self.ref = weakref.ref(self.child); self.n = n
+    def __del__(self): kept.append((self.n, self.child, self.ref()))
+def owners():
+    for n in range(40): Owner(n)
+owners()
+for _ in range(4): gc.collect()
+assert len(kept) >= 38
+for n, child, found in kept: assert child.n == n and (found is child or found is None)
+
+# The callback of a weak reference that is dead itself does not run.
+def both():
+    for n in range(40):
+        value = Plain(n)
+        value.me = value
+        value.ref = Ref(value, seen.append)
+seen.clear()
+both()
+for _ in range(4): gc.collect()
+assert not seen, seen
+cache = {}
+def fill(live):
+    for n in live:
+        cache[n] = weakref.KeyedRef(live[n], lambda ref: cache.pop(ref.key), n)
+def replace(live):
+    for n in list(live): live[n] = Plain(n)
+    fill(live)
+live = {n + 0.5: Plain(n) for n in range(30)}
+fill(live)
+for wait in 0, 1, 2:
+    for _ in range(wait): gc.collect()
+    replace(live)
+    for _ in range(4): gc.collect()
+    assert len(cache) == 30 and all(cache[n]() is live[n] for n in live), len(cache)
+live.clear()
+for _ in range(4): gc.collect()
+assert len(cache) <= 2, len(cache)
+
+# New weak references to a dead value do not keep it, nor its callbacks, waiting.
+seen.clear()
+refs = []
+def touch():
+    for ref in refs:
+        value = ref()
+        if value is not None: weakref.KeyedRef(value, seen.append, 0)
+def add(n):
+    value = Plain(n)
+    refs.append(Ref(value, lambda ref: seen.append(ref.key)))
+    refs[-1].key = n
+for n in range(30):
+    add(n)
+    touch()
+    clear_stack(10)
+    gc.collect()
+    assert len(seen) >= n - 8, (n, seen)
+for _ in range(4): gc.collect()
+assert set(range(28)) <= set(seen) <= set(range(30)) and len(seen) == len(set(seen)), seen
+
+# What still leads to such a reference finds a whole one.
+class Closes:
+    def __del__(self): seen.append(weakref.getweakrefs(target))
+target = Plain(0)
+def drop():
+    for n in range(30):
+        ref = Ref(target)
+        ref.key = n + 0.5
+        closes = Closes()
+        closes.me = closes
+seen.clear()
+drop()
+for _ in range(4):
+    gc.collect()
+    seen.append(weakref.getweakrefs(target))
+for refs in seen:
+    for ref in refs: assert ref() is target and ref.key % 1 == 0.5
+class Dies(Plain):
+    def __del__(self): pass
+def closing():
+    for n in range(30):
+        value = Dies(n)
+        ref = Ref(value, seen.append)
+        ref.key = n + 0.5
+seen.clear()
+refs = None
+closing()
+for _ in range(4): gc.collect()
+for ref in seen: assert ref.key % 1 == 0.5
+
+# Callbacks run after the `__del__` methods of the same collection, in order.
+class Resource(Plain):
+    open = True
+    def __del__(self): self.open = False
+def resources():
+    for n in range(20):
+        first, resource = Plain(n), Resource(n)
+        refs.append(weakref.ref(first, lambda _, other=weakref.ref(resource): kept.append(other())))
+        weakref.finalize(first, seen.append, n)
+refs = []
+kept.clear()
+seen.clear()
+resources()
+for _ in range(4): gc.collect()
+assert len(seen) >= 18 and (stress or seen == sorted(seen)), seen
+assert stress or all(value is None or value.open for value in kept)
+
+# A callback can get a value that is too new to be collected, whole.
+def recent(refs):
+    old, first = Plain({"k": [1, 2]}), Plain(0)
+    for _ in range(2): gc.collect()
+    new = Plain(old)
+    refs.append(weakref.ref(first, lambda _, new=weakref.ref(new): kept.append(new())))
+for _ in range(20):
+    refs = []
+    kept.clear()
+    recent(refs)
+    clear_stack(30)
+    for _ in range(3): gc.collect()
+    for value in kept: assert value is None or value.n.n == {"k": [1, 2]}
+"#;
+	assert_script_passes("pon-weakref-order", source);
+	assert_script_passes_with("pon-weakref-order-stress", source, &[
+		("PON_GC_STRESS", "50"),
+		("PON_GC_POISON", "1"),
+	]);
+}
+
+#[test]
 fn handlers_still_catch_errors_after_many_calls() {
 	const SOURCE: &str = r#"
 import time
@@ -3167,6 +3361,296 @@ else:
 }
 
 #[cfg(unix)]
+#[test]
+fn set_operations_use_the_stored_hashes() {
+	assert_script_passes(
+		"set-operations",
+		r##"import operator, time
+
+log = []
+
+class Key:
+    def __init__(self, value):
+        self.value = value
+    def __hash__(self):
+        log.append("hash")
+        return hash(self.value)
+    def __eq__(self, other):
+        log.append("eq")
+        return isinstance(other, Key) and self.value == other.value
+
+# Elements are hashed when they are added, and never again.
+a, b = {Key(1), Key(2)}, {Key(2), Key(3)}
+frozen = frozenset(a)
+sizes = {"and_": 1, "or_": 3, "sub": 1, "xor": 2, "iand": 1, "ior": 3, "isub": 1, "ixor": 2}
+methods = "intersection union difference symmetric_difference issubset issuperset isdisjoint".split()
+log.clear()
+for left in (a, frozen):
+    for name, size in sizes.items():
+        assert len(getattr(operator, name)(left.copy(), b)) == size, name
+        assert len(getattr(operator, name)(type(left)(left), frozenset(b))) == size, name
+    for name in "eq ne le lt ge gt".split():
+        assert getattr(operator, name)(left, b) is (name == "ne"), name
+    for name in methods:
+        getattr(left, name)(b)
+    assert left == a and left <= a and left >= a
+hash(frozen)
+for name in ("update", "intersection_update", "difference_update", "symmetric_difference_update"):
+    getattr(set(a), name)(b)
+assert "hash" not in log, log
+
+# An element whose hash has changed since is still the same element.
+key = Key(5)
+s = {key}
+t = set(s)
+key.value = 6
+assert s == t and s <= t and s & t == s and not s - t and not s ^ t and len(s | t) == 1
+s -= t
+assert not s
+
+# The result has the elements of the shorter set, or of the right one.
+assert repr({1} & {1.0}) == "{1.0}" and repr({1} & {1.0, 2.0}) == "{1}"
+assert repr({1, 2} & {1.0}) == "{1.0}" and repr({1, 2}.intersection([1.0])) == "{1.0}"
+assert repr({1} | {1.0}) == "{1}" and repr({1, 2} - {2.0}) == "{1}"
+
+# An iterable is read only as far as needed, also up to an error.
+def read(*items):
+    for item in items:
+        seen.append(item)
+        yield item
+
+for method, items, count, result in [
+    ("issubset", (2, 1, 3), 2, True),
+    ("intersection", (2, 1, 3), 2, {1}),
+    ("issuperset", (1, 2, 3), 2, False),
+    ("isdisjoint", (2, 1, 3), 2, False),
+]:
+    seen = []
+    assert getattr({1}, method)(read(*items)) == result, method
+    assert len(seen) == count, (method, seen)
+for method, left in [("difference_update", {2}), ("intersection_update", {1, 2}),
+                     ("symmetric_difference_update", {1, 2})]:
+    s, seen = {1, 2}, []
+    try:
+        getattr(s, method)(read(1, [], 2))
+    except TypeError:
+        pass
+    else:
+        raise AssertionError(method)
+    assert s == left and len(seen) == 2, (method, s, seen)
+
+# The first removal compares after an error, which must not disturb it.
+class Failing(Exception):
+    pass
+
+def fail():
+    yield Key(1)
+    raise Failing
+
+s = {Key(1), Key(2)}
+try:
+    s.difference_update(fail())
+except Failing:
+    pass
+assert [key.value for key in s] == [2]
+
+# The items of an iterable are not compared with each other, only looked up.
+class Same(Key):
+    __hash__ = Key.__hash__
+    def __eq__(self, other):
+        raise Failing
+
+s = {7}
+s.difference_update([Same(5), Same(5), 7])
+assert not s and {7}.difference(read(Same(5), Same(5), 7)) == set()
+assert not {7: 1}.keys() - [Same(5), Same(5), 7]
+
+# An element is removed at once: no later item is compared with it, and one item
+# removes only one of two elements that have become equal.
+class Value(Key):
+    def __hash__(self):
+        return 1
+    def __eq__(self, other):
+        return self.value == other.value
+
+class Fails(Value):
+    __hash__ = Value.__hash__
+    def __eq__(self, other):
+        raise Failing
+
+def equal_by_now():
+    first, second = Value(1), Value(2)
+    pair = {first: 0, second: 0}
+    second.value = 1
+    return pair
+
+value = Value(1)
+for more in ([], list(range(100, 120))):
+    s = {value}
+    s.difference_update([value, Fails(1)] + more)
+    assert not s and not {value}.difference([value, Fails(1)] + more)
+    assert not {value: 0}.keys() - ([value, Fails(1)] + more)
+    pair = {Value(1), Value(2)}
+    for element in pair:
+        element.value = 1
+    assert len(pair) == 2 and len(pair.difference([Value(1)] + more)) == 1
+    assert not pair.difference([Value(1), Value(1)] + more)
+    assert len(pair.symmetric_difference([Value(1)])) == len(pair ^ {Value(1)}) == 1
+
+# The keys of a dict are compared again, but keep their hashes.
+assert len(set(equal_by_now())) == len(frozenset(equal_by_now())) == 1
+assert len({7}.symmetric_difference(equal_by_now())) == 2
+key = Key(5)
+d = {key: 0}
+key.value = 6
+assert len(d.keys() - [key]) == 1 and len(d.keys() | [key]) == len(d.keys() ^ [key]) == 2
+
+try:
+    set(1, 2)
+except TypeError as error:
+    assert str(error) == "set expected at most 1 argument, got 2"
+
+# The operand whose `__eq__` runs does not depend on the sizes.
+class Always(Key):
+    __hash__ = Key.__hash__
+    def __eq__(self, other):
+        return True
+
+class Never(Key):
+    __hash__ = Key.__hash__
+    def __eq__(self, other):
+        return False
+
+for extra in (0, 20):
+    more = set(range(100, 100 + extra))
+    for first, second in ((Always, Never), (Never, Always)):
+        equal = first is Always
+        left, right = {first(1)} | more, {second(1)} | more
+        for op in (operator.isub, operator.ixor):
+            result = op(left.copy(), right)
+            assert not any(isinstance(x, first) for x in result) is equal, (extra, op, first)
+        assert len(left.difference(list(right))) == (not equal)
+        view = dict.fromkeys(right).keys()
+        assert len(left - view) == (not equal)
+        assert len(dict.fromkeys(left).keys() - right) == (not equal)
+        assert len(left ^ view) == 2 * (not equal)
+        assert len(dict.fromkeys(left).keys() ^ right) == 2 * (not equal)
+
+# The argument is read before the receiver is, which that may change.
+def changing():
+    yield 3
+    s.add(9)
+
+s = {3, 5}
+assert s.symmetric_difference(changing()) == {5, 9}
+
+# Items are hashed as they are read, but the keys of a dict are not hashed again.
+for call in (set, frozenset, set().union, lambda x: {1: 1}.keys() & x, lambda x: {1: 1}.keys() - x):
+    seen = []
+    try:
+        call(read(1, [], 2, 3))
+    except TypeError:
+        pass
+    else:
+        raise AssertionError(call)
+    assert len(seen) == 2, (call, seen)
+d = {Key(1): 1}
+log.clear()
+for call in (set, frozenset, set().union, set().update, set().symmetric_difference, {1}.difference):
+    call(d)
+assert "hash" not in log, log
+
+# A set finds the frozenset that is equal to it.
+s = {frozenset([1, 2]), 5}
+assert {2, 1} in s and {1} not in s and {1, 2} in frozenset(s)
+s.discard({1, 2})
+assert s == {5}
+
+# Elements that a comparison adds meanwhile are kept.
+class Adding(Key):
+    __hash__ = Key.__hash__
+    def __eq__(self, other):
+        target.add("new")
+        return Key.__eq__(self, other)
+
+for name in ("difference_update", "symmetric_difference_update"):
+    target = {Adding(value) for value in range(20)}
+    getattr(target, name)({Adding(value) for value in range(10, 30)})
+    assert "new" in target, name
+
+# A set that another thread changes is seen in one state: it always has 0 or 1.
+import threading
+
+shared, done = {0, *range(10, 40)}, False
+def swap():
+    while not done:
+        shared.add(1); shared.discard(0)
+        shared.add(0); shared.discard(1)
+
+thread = threading.Thread(target=swap)
+thread.start()
+try:
+    both, neither = {0, 1}, set(range(10, 40))
+    keys = dict.fromkeys(both).keys()
+    end = time.perf_counter() + 1
+    while time.perf_counter() < end:
+        assert len(both.difference(shared)) < 2 and both.intersection(shared)
+        assert len(both - shared) < 2 and len(keys - shared) < 2
+        assert shared != neither and not shared <= neither and not neither.issuperset(shared)
+        assert not both.isdisjoint(shared) and not shared.isdisjoint(both)
+        for argument in ([0, 1], (0, 1), {0: 0, 1: 0}, keys):
+            assert shared.intersection(argument) and not shared.isdisjoint(argument)
+        assert shared & keys and keys & shared and not keys.isdisjoint(shared)
+        copy = set(both)
+        copy -= shared
+        assert len(copy) < 2
+        copy = {0, 1, 2}
+        copy &= shared
+        assert copy
+finally:
+    done = True
+    thread.join()
+
+# An element that another thread removes and adds again meanwhile is not lost.
+other = set(range(300))
+for _ in range(200):
+    shared, started = set(range(300)), threading.Event()
+    def readd():
+        started.set()
+        for _ in range(5):
+            shared.discard(7); shared.add(7)
+    thread = threading.Thread(target=readd)
+    thread.start()
+    started.wait()
+    shared &= other
+    thread.join()
+    assert 7 in shared
+
+# Large sets, which took minutes.
+n = 100_000
+a, b, items = set(range(n)), set(range(n // 2, n + n // 2)), list(range(n // 2, n + n // 2))
+start = time.perf_counter()
+for right in (b, items, frozenset(b)):
+    assert len(a.intersection(right)) == n // 2
+    assert len(a.difference(right)) == n // 2
+    assert len(a.union(right)) == n + n // 2
+    assert len(a.symmetric_difference(right)) == n
+    assert not a.issubset(right) and not a.isdisjoint(right)
+    for name, size in [("intersection_update", n // 2), ("difference_update", n // 2),
+                       ("symmetric_difference_update", n)]:
+        s = a.copy()
+        getattr(s, name)(right)
+        assert len(s) == size
+assert a == set(range(n)) and a <= a | b and a.issuperset(range(n))
+d, e = dict.fromkeys(range(5000)), dict.fromkeys(range(2500, 7500))
+assert [len(x) for x in (d.keys() & e, d.keys() | e, d.keys() - e, d.keys() ^ e)] == [2500, 7500, 2500, 5000]
+elapsed = time.perf_counter() - start
+assert elapsed < 60, elapsed
+print("ok")
+"##,
+	);
+}
+
 #[test]
 fn cyclic_reprs_end_and_sets_survive_failing_hashes() {
 	assert_script_passes(

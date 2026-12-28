@@ -4,14 +4,14 @@ use core::{
 	mem::{offset_of, size_of},
 	ptr,
 };
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use crate::{
 	object::{PyNumberMethods, PyObject, PyObjectHeader, PySequenceMethods, PyType},
 	rooted::Rooted,
 	types::{
 		dict::type_name,
-		set_::{hash_set_element, insert_unique_entries, set_equal},
+		set_::{Elements, bucket_table, table_position},
 	},
 };
 
@@ -23,8 +23,11 @@ pub struct PyFrozenSet {
 	pub ob_base:       PyObjectHeader,
 	/// Unique elements in insertion order.
 	pub entries:       Vec<*mut PyObject>,
-	/// Open-addressed element index table. Buckets store indexes into `entries`.
-	pub buckets:       Vec<Option<usize>>,
+	/// The hash of each entry, from when it was added.
+	pub hashes:        Vec<isize>,
+	/// Open-addressed element index table, built by the first lookup. Buckets
+	/// store indexes into `entries`.
+	pub buckets:       OnceLock<Vec<Option<usize>>>,
 	/// Cached hash. Valid only when `hash_computed` is true.
 	pub hash:          isize,
 	/// Whether `hash` contains a computed value.
@@ -83,53 +86,25 @@ pub unsafe extern "C" fn finalize_frozenset(object: *mut u8) {
 		return;
 	}
 	let set = unsafe { &mut *object.cast::<PyFrozenSet>() };
-	unsafe { ptr::drop_in_place(ptr::addr_of_mut!(set.entries)) };
-	unsafe { ptr::drop_in_place(ptr::addr_of_mut!(set.buckets)) };
+	set.entries = Vec::new();
+	set.hashes = Vec::new();
+	set.buckets = OnceLock::new();
 }
 
-/// Initializes a freshly allocated frozenset from already unique entries.
-///
-/// The bucket table stays EMPTY here: building it hashes elements, and
-/// Python-level `__hash__` hooks must never run inside `with_runtime` (the
-/// allocation helpers call this under the runtime lock; user code re-enters
-/// helpers that take the same mutex).  Probe paths materialize the table
-/// lazily via [`ensure_frozenset_buckets`], outside any lock.
-pub unsafe fn init_frozenset(
-	ptr: *mut PyFrozenSet,
-	ob_type: *const PyType,
-	entries: Vec<*mut PyObject>,
-) {
+/// Initializes a freshly allocated frozenset. Runs no Python code, so it is
+/// usable under the runtime lock.
+pub unsafe fn init_frozenset(ptr: *mut PyFrozenSet, ob_type: *const PyType, elements: Elements) {
+	let (entries, hashes) = elements.into_parts();
 	unsafe {
 		ptr::write(ptr, PyFrozenSet {
 			ob_base: PyObjectHeader::new(ob_type),
 			entries,
-			buckets: Vec::new(),
+			hashes,
+			buckets: OnceLock::new(),
 			hash: 0,
 			hash_computed: false,
 		});
 	}
-}
-
-/// Builds the lazy bucket table on first probe.  Element hashing may
-/// dispatch user `__hash__`, so the build runs on an entries snapshot with
-/// no storage borrow held (frozensets are immutable — the snapshot IS the
-/// content).
-unsafe fn ensure_frozenset_buckets(object: *mut PyObject) -> Result<(), String> {
-	let entries = {
-		let set = unsafe { frozenset_ref(object)? };
-		if !set.buckets.is_empty() || set.entries.is_empty() {
-			return Ok(());
-		}
-		set.entries.clone()
-	};
-	let buckets = build_buckets(&entries)?;
-	// Another thread may have built the table, and may be reading it.
-	let _guard = crate::sync::begin_critical_section(object);
-	let set = unsafe { frozenset_mut(object)? };
-	if set.buckets.is_empty() {
-		set.buckets = buckets;
-	}
-	Ok(())
 }
 
 /// Returns whether `object` is an exact frozenset.
@@ -160,43 +135,38 @@ pub unsafe fn entries_snapshot(object: *mut PyObject) -> Result<Rooted<*mut PyOb
 	Ok(unsafe { frozenset_ref(object)? }.entries.clone().into())
 }
 
-/// Builds a unique insertion-order element vector from arbitrary values.
-pub unsafe fn unique_entries(items: &[*mut PyObject]) -> Result<Vec<*mut PyObject>, String> {
-	let mut entries = Vec::with_capacity(items.len());
-	unsafe { insert_unique_entries(&mut entries, items)? };
-	Ok(entries)
-}
-
-/// Returns true when an item is present in a frozenset.
+/// Returns true when an element equal to `item`, which has `hash`, is present.
 pub unsafe fn frozenset_contains(
 	object: *mut PyObject,
 	item: *mut PyObject,
+	hash: isize,
 ) -> Result<bool, String> {
-	let hash = unsafe { hash_set_element(item)? };
-	unsafe { ensure_frozenset_buckets(object)? };
 	let set = unsafe { frozenset_ref(object)? };
-	if set.buckets.is_empty() {
-		return Ok(false);
-	}
-	let mut bucket = bucket_index(hash, set.buckets.len());
-	for _ in 0..set.buckets.len() {
-		let Some(index) = set.buckets[bucket] else {
-			return Ok(false);
-		};
-		let entry = set.entries[index];
-		if unsafe { hash_set_element(entry)? } == hash
-			&& unsafe { crate::types::dict::object_equal(entry, item)? }
-		{
-			return Ok(true);
-		}
-		bucket = (bucket + 1) & (set.buckets.len() - 1);
-	}
-	Ok(false)
+	let buckets = set
+		.buckets
+		.get_or_init(|| bucket_table(&set.hashes, set.hashes.len()));
+	let position =
+		unsafe { table_position(&set.entries, &set.hashes, buckets, item, hash, |_| true)? };
+	Ok(position.is_some())
 }
 
-/// Computes frozenset equality.
-pub fn frozenset_equal(left: *mut PyObject, right: *mut PyObject) -> Result<bool, String> {
-	unsafe { set_equal(left, right) }
+/// The hash of a frozenset whose elements have these `hashes`.
+pub(crate) fn hash_of_elements(hashes: &[isize]) -> isize {
+	// Order-independent, content-based combiner mirroring CPython's
+	// frozenset_hash shape so equal frozensets hash equal regardless of
+	// insertion order.
+	let mut mixed: usize = 0;
+	for &item_hash in hashes {
+		mixed ^= shuffle_bits(item_hash as usize);
+	}
+	mixed ^= hashes.len().wrapping_add(1).wrapping_mul(1_927_868_237);
+	mixed ^= (mixed >> 11) ^ (mixed >> 25);
+	mixed = mixed.wrapping_mul(69069).wrapping_add(907_133_923);
+	let mut hash = mixed as isize;
+	if hash == -1 {
+		hash = 590_923_713;
+	}
+	hash
 }
 
 /// Returns the cached/computed frozenset hash.
@@ -206,27 +176,7 @@ pub unsafe fn frozenset_hash_value(object: *mut PyObject) -> Result<isize, Strin
 		return Ok(set.hash);
 	}
 
-	crate::stack_guard::check_native_stack("")?;
-
-	// Order-independent, content-based combiner mirroring CPython's
-	// frozenset_hash shape so equal frozensets hash equal regardless of
-	// insertion order.
-	let mut mixed: usize = 0;
-	for item in &set.entries {
-		let item_hash = unsafe { hash_set_element(*item)? } as usize;
-		mixed ^= shuffle_bits(item_hash);
-	}
-	mixed ^= set
-		.entries
-		.len()
-		.wrapping_add(1)
-		.wrapping_mul(1_927_868_237);
-	mixed ^= (mixed >> 11) ^ (mixed >> 25);
-	mixed = mixed.wrapping_mul(69069).wrapping_add(907_133_923);
-	let mut hash = mixed as isize;
-	if hash == -1 {
-		hash = 590_923_713;
-	}
+	let hash = hash_of_elements(&set.hashes);
 	set.hash = hash;
 	set.hash_computed = true;
 	Ok(hash)
@@ -320,30 +270,6 @@ unsafe extern "C" fn frozenset_symmetric_difference_slot(
 	unsafe {
 		crate::abi::map::set_operator(crate::abi::map::pon_set_symmetric_difference, left, right)
 	}
-}
-
-fn build_buckets(entries: &[*mut PyObject]) -> Result<Vec<Option<usize>>, String> {
-	let mut buckets = vec![None; bucket_capacity(entries.len())];
-	for index in 0..entries.len() {
-		let hash = unsafe { hash_set_element(entries[index])? };
-		let mut bucket = bucket_index(hash, buckets.len());
-		for _ in 0..buckets.len() {
-			if buckets[bucket].is_none() {
-				buckets[bucket] = Some(index);
-				break;
-			}
-			bucket = (bucket + 1) & (buckets.len() - 1);
-		}
-	}
-	Ok(buckets)
-}
-
-fn bucket_capacity(len: usize) -> usize {
-	len.saturating_mul(2).max(8).next_power_of_two()
-}
-
-fn bucket_index(hash: isize, bucket_count: usize) -> usize {
-	(hash as usize) & (bucket_count - 1)
 }
 
 unsafe fn install_type_type(ty: *mut PyType, type_type: *const PyType) {

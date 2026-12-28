@@ -37,6 +37,24 @@ where
 	}
 }
 
+impl<T: Clone> Clone for Rooted<T>
+where
+	Vec<T>: ScopedRootSource,
+{
+	fn clone(&self) -> Self {
+		self.items.to_vec().into()
+	}
+}
+
+impl<T> Default for Rooted<T>
+where
+	Vec<T>: ScopedRootSource,
+{
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
 impl<T> From<Vec<T>> for Rooted<T>
 where
 	Vec<T>: ScopedRootSource,
