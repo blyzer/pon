@@ -330,6 +330,14 @@ pub(crate) fn decimal_digit_value(ch: char) -> Option<u32> {
 	incrementing_value(&DECIMAL_RANGES, ch as u32).and_then(|value| u32::try_from(value).ok())
 }
 
+pub(crate) fn is_digit(ch: char) -> bool {
+	incrementing_value(&DIGIT_RANGES, ch as u32).is_some()
+}
+
+pub(crate) fn is_numeric(ch: char) -> bool {
+	numeric_value(ch as u32).is_some()
+}
+
 /// Numeric table value: f64 bits of the run start, +1.0 per codepoint
 /// (fractional values are singleton runs by construction).
 fn numeric_value(cp: u32) -> Option<f64> {

@@ -23,6 +23,10 @@ jobs:
         run: bash scripts/gate.sh fast
       - name: Fuzz smoke
         run: cargo run --locked -p pon-conformance -- --suite fuzz --seed 42 --count 50 --jobs 4
+      - name: Compare random programs with CPython
+        run: |
+          python3.14 -m pip install --quiet hypothesis==6.179.0
+          PON=target/debug/pon python3.14 scripts/properties/test_against_cpython.py
 
   cpython-full-shard:
     timeout-minutes: 150

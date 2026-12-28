@@ -350,6 +350,12 @@ pub unsafe fn is_dict_iter(object: *mut PyObject) -> bool {
 	(unsafe { type_name(object) }) == Some("dict_keyiterator")
 }
 
+/// Returns whether `reversed` can iterate over `object`, a dictionary or view.
+#[must_use]
+pub unsafe fn is_reversible(object: *mut PyObject) -> bool {
+	unsafe { has_dict_storage(object) || is_dict_view(object) }
+}
+
 /// Returns whether `object` is any runtime dictionary view.
 #[must_use]
 pub unsafe fn is_dict_view(object: *mut PyObject) -> bool {

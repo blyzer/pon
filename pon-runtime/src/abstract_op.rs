@@ -14,10 +14,13 @@ use core::{ffi::c_int, mem, ptr};
 
 use crate::{
 	abi,
+	descr::class_defines,
 	object::{
-		BinaryFunc, PyLong, PyObject, PyType, PyUnicode, RichCmpFunc, UnaryFunc, is_exact_type,
+		BinaryFunc, PyLong, PyObject, PySequenceMethods, PyType, PyUnicode, RichCmpFunc, UnaryFunc,
+		is_exact_type,
 	},
 	thread_state::pon_err_occurred,
+	types::type_,
 };
 
 /// Binary operation selectors shared with the Phase-B IR lowering contract.
@@ -130,6 +133,9 @@ pub(crate) unsafe fn binary_op_flavored(
 		}
 	}
 
+	if let Some(result) = unsafe { class_sequence_operator(op, inplace, a, b) } {
+		return result;
+	}
 	if op == BINARY_MUL {
 		match unsafe { try_sequence_repeat(left_type, a, b) } {
 			SlotOutcome::Value(value) => return value,
@@ -179,7 +185,8 @@ pub(crate) unsafe fn binary_op_flavored(
 	// Python-level binary dunders (heap classes: `IntFlag.__or__`, user
 	// `__add__`, ...) — native types express theirs through the slots above.
 	if let Some((forward, reflected)) = binary_dunder_names(op) {
-		if right_subtype && !same_type {
+		let reflected_first = right_subtype && unsafe { overrides(right_type, left_type, reflected) };
+		if reflected_first {
 			match unsafe { call_binary_dunder(right_type, reflected, b, a) } {
 				SlotOutcome::Value(value) => return value,
 				SlotOutcome::Error => return ptr::null_mut(),
@@ -191,7 +198,7 @@ pub(crate) unsafe fn binary_op_flavored(
 			SlotOutcome::Error => return ptr::null_mut(),
 			SlotOutcome::Missing | SlotOutcome::NotImplemented => {},
 		}
-		if !right_subtype && !same_type {
+		if !reflected_first && !same_type {
 			match unsafe { call_binary_dunder(right_type, reflected, b, a) } {
 				SlotOutcome::Value(value) => return value,
 				SlotOutcome::Error => return ptr::null_mut(),
@@ -212,7 +219,15 @@ pub(crate) unsafe fn binary_op_flavored(
 	// type, `int`-subclass `+` returning exact `int`).
 	let left_payload = unsafe { crate::types::type_::payload_subclass_value(a) };
 	let right_payload = unsafe { crate::types::type_::payload_subclass_value(b) };
-	if left_payload.is_some() || right_payload.is_some() {
+	// The methods of any other class were called above, once. Only `%` of a text
+	// takes any operand.
+	let formats =
+		op == BINARY_MOD && left_payload.is_some_and(|payload| unsafe { !is_int(payload) });
+	if (left_payload.is_some() || right_payload.is_some())
+		&& (formats
+			|| is_payload_or_builtin(left_payload, left_type)
+				&& is_payload_or_builtin(right_payload, right_type))
+	{
 		// Full numeric entry, not a bare `binary_op` recursion: the slot
 		// tables have no forward `**` wiring (`nb_power` is ternary), while
 		// `pon_binary_op` computes every numeric op directly and falls back
@@ -228,6 +243,12 @@ pub(crate) unsafe fn binary_op_flavored(
 	}
 
 	unsafe { raise_binary_unsupported(op, a, b, inplace) }
+}
+
+/// Whether an operand of type `ty` is a built-in value, or has one as
+/// `payload`.
+fn is_payload_or_builtin(payload: Option<*mut PyObject>, ty: *mut PyType) -> bool {
+	payload.is_some() || !type_::type_dispatches_python_dunders(ty)
 }
 
 /// Dispatches a Python unary operation through the numeric protocol table.
@@ -283,6 +304,9 @@ pub unsafe fn unary_op(op: u8, operand: *mut PyObject) -> *mut PyObject {
 /// ordering shape as binary operations, swapping the comparison op for the
 /// right-hand call.
 pub unsafe fn rich_compare(op: u8, a: *mut PyObject, b: *mut PyObject) -> *mut PyObject {
+	if let Some(result) = unsafe { class_number_comparison(op, a, b) } {
+		return result;
+	}
 	if let Some(result) = unsafe { rich_compare_numeric(op, a, b) } {
 		return result;
 	}
@@ -358,7 +382,12 @@ pub unsafe fn rich_compare(op: u8, a: *mut PyObject, b: *mut PyObject) -> *mut P
 	} else {
 		unsafe { rich_dunder(right_type, swapped_rich_op(op)) }
 	};
-	let distinct_right_dunder = !right_dunder.is_null() && left_dunder != right_dunder;
+	// CPython also calls the method that both operands inherit from one class. A
+	// built-in one, such as `object.__eq__`, would only give the same answer again.
+	let distinct_right_dunder = !right_dunder.is_null()
+		&& (left_dunder != right_dunder
+			|| rich_dunder_name(swapped_rich_op(op))
+				.is_some_and(|name| unsafe { class_defines(right_type, &[name]) }));
 
 	if right_subtype && distinct_right_dunder {
 		match unsafe { call_rich_dunder(right_dunder, b, a, right_type) } {
@@ -387,7 +416,11 @@ pub unsafe fn rich_compare(op: u8, a: *mut PyObject, b: *mut PyObject) -> *mut P
 	// inherits the base's `tp_richcompare`: `IntEnum.B == 2`).
 	let left_payload = unsafe { crate::types::type_::payload_subclass_value(a) };
 	let right_payload = unsafe { crate::types::type_::payload_subclass_value(b) };
-	if left_payload.is_some() || right_payload.is_some() {
+	// The methods of any other class were called above, once.
+	if (left_payload.is_some() || right_payload.is_some())
+		&& is_payload_or_builtin(left_payload, left_type)
+		&& is_payload_or_builtin(right_payload, right_type)
+	{
 		return unsafe { rich_compare(op, left_payload.unwrap_or(a), right_payload.unwrap_or(b)) };
 	}
 
@@ -408,6 +441,10 @@ pub unsafe fn rich_compare(op: u8, a: *mut PyObject, b: *mut PyObject) -> *mut P
 				if same_type && !core::ptr::eq(obj, a) {
 					continue;
 				}
+				// Built-in values have a `__ne__` of their own.
+				if unsafe { type_::is_payload_subclass_instance(obj) } {
+					continue;
+				}
 				if let Some(result) = unsafe { ne_delegates_to_eq(ty, obj, other) } {
 					return result;
 				}
@@ -415,6 +452,15 @@ pub unsafe fn rich_compare(op: u8, a: *mut PyObject, b: *mut PyObject) -> *mut P
 			const_bool_object(a != b)
 		},
 		_ => {
+			if same_type {
+				// CPython also asks the right operand if both have one type.
+				let swapped = swapped_rich_op(op);
+				match unsafe { call_rich_dunder(rich_dunder(right_type, swapped), b, a, right_type) } {
+					SlotOutcome::Value(value) => return value,
+					SlotOutcome::Error => return ptr::null_mut(),
+					SlotOutcome::Missing | SlotOutcome::NotImplemented => {},
+				}
+			}
 			let message = unsafe { rich_unsupported_message(op, a, b) };
 			raise_type_error(&message)
 		},
@@ -459,6 +505,10 @@ pub(crate) unsafe fn plain_values_equal(a: *mut PyObject, b: *mut PyObject) -> O
 					== (*b.cast::<crate::types::bytes_::PyBytes>()).as_slice()
 			});
 		}
+	}
+	if unsafe { is_int_instance(a) || is_int_instance(b) } {
+		// Its class may have an `__eq__` of its own.
+		return None;
 	}
 	if let Some(result) = unsafe { rich_compare_numeric(RICH_EQ, a, b) } {
 		return Some(result == const_bool_object(true));
@@ -604,7 +654,7 @@ fn rich_compare_int_float(op: u8, integer: &num_bigint::BigInt, float: f64) -> *
 	rich_compare_ordering(op, ordering)
 }
 
-fn rich_compare_ordering(op: u8, ordering: core::cmp::Ordering) -> *mut PyObject {
+pub(crate) fn rich_compare_ordering(op: u8, ordering: core::cmp::Ordering) -> *mut PyObject {
 	let result = match op {
 		RICH_EQ => ordering.is_eq(),
 		RICH_NE => !ordering.is_eq(),
@@ -1397,6 +1447,10 @@ pub(crate) unsafe fn try_inplace_binary(
 		SlotOutcome::Error => return Some(ptr::null_mut()),
 		SlotOutcome::Missing | SlotOutcome::NotImplemented => {},
 	}
+	let name = inplace_dunder_name(op)?;
+	if let Some(result) = unsafe { class_sequence_operator(op, true, a, b) } {
+		return Some(result);
+	}
 	// CPython `binary_iop1`'s sequence leg: `+=` consults
 	// `sq_inplace_concat` (list extend-in-place) after the numeric slot.
 	if op == BINARY_ADD {
@@ -1425,25 +1479,489 @@ pub(crate) unsafe fn try_inplace_binary(
 			SlotOutcome::Missing | SlotOutcome::NotImplemented => {},
 		}
 	}
-	if let Some(name) = inplace_dunder_name(op) {
-		match unsafe { call_binary_dunder(ty, name, a, b) } {
+	// The slot of a built-in sequence declined above, so the method of the class
+	// for `*` is next.
+	if op == BINARY_MUL && unsafe { find_method(ty, name) } == Method::Sequence {
+		return None;
+	}
+	match unsafe { call_binary_dunder(ty, name, a, b) } {
+		SlotOutcome::Value(value) => Some(value),
+		SlotOutcome::Error => Some(ptr::null_mut()),
+		SlotOutcome::Missing | SlotOutcome::NotImplemented => None,
+	}
+}
+
+macro_rules! return_result {
+	($outcome:expr) => {
+		match unsafe { $outcome } {
 			SlotOutcome::Value(value) => return Some(value),
 			SlotOutcome::Error => return Some(ptr::null_mut()),
 			SlotOutcome::Missing | SlotOutcome::NotImplemented => {},
 		}
-	}
-	None
+	};
 }
 
-unsafe fn rich_dunder(ty: *mut PyType, op: u8) -> *mut PyObject {
-	let name = match op {
+/// Where the class of an operand gets an operator method from.
+#[derive(Clone, Copy, PartialEq)]
+enum Method {
+	Missing,
+	/// A built-in sequence, whose methods for `+` and `*` are its slots.
+	Sequence,
+	/// An attribute of a class.
+	Attribute(*mut PyObject),
+}
+
+/// Whether the built-in type `ty` is a sequence with the operator method
+/// `name`.
+unsafe fn sequence_has(ty: *mut PyType, name: &str) -> bool {
+	match name {
+		"__add__" | "__mul__" | "__rmul__" => {
+			matches!(unsafe { (*ty).name() }, "list" | "tuple" | "str" | "bytes" | "bytearray")
+		},
+		"__iadd__" | "__imul__" => matches!(unsafe { (*ty).name() }, "list" | "bytearray"),
+		_ => false,
+	}
+}
+
+unsafe fn find_method(ty: *mut PyType, name: &str) -> Method {
+	if !type_::type_dispatches_python_dunders(ty) {
+		return if unsafe { sequence_has(ty, name) } {
+			Method::Sequence
+		} else {
+			Method::Missing
+		};
+	}
+	let found = unsafe { crate::descr::lookup_with_owner(ty, crate::intern::intern(name)) };
+	// Only a sequence before the class that has the attribute counts.
+	if unsafe { is_sequence_class(ty) } {
+		for base in unsafe { crate::mro::mro_entries(ty) } {
+			if base.is_null() {
+				continue;
+			}
+			if !type_::type_dispatches_python_dunders(base) && unsafe { sequence_has(base, name) } {
+				return Method::Sequence;
+			}
+			if found.is_some_and(|(owner, _)| owner == base) {
+				break;
+			}
+		}
+	}
+	let Some((owner, value)) = found else {
+		return Method::Missing;
+	};
+	// A built-in number before that class has its own operators, but none in
+	// place.
+	if !matches!(name, "__iadd__" | "__imul__")
+		&& unsafe { crate::mro::mro_entries(ty) }
+			.into_iter()
+			.take_while(|&base| base != owner)
+			.chain([owner])
+			.any(|base| {
+				!base.is_null()
+					&& !type_::type_dispatches_python_dunders(base)
+					&& matches!(unsafe { (*base).name() }, "int" | "float" | "complex")
+			}) {
+		return Method::Missing;
+	}
+	Method::Attribute(value)
+}
+
+/// Whether the class `ty` derives from a built-in sequence.
+unsafe fn is_sequence_class(ty: *mut PyType) -> bool {
+	// The layout of the instances tells most classes apart without a search.
+	if unsafe {
+		crate::types::list::type_is_list_subclass(ty)
+			|| crate::types::tuple::type_is_tuple_subclass(ty)
+	} {
+		return true;
+	}
+	if !unsafe { type_::type_is_payload_subclass(ty) } {
+		return false;
+	}
+	unsafe { crate::mro::mro_entries(ty) }
+		.into_iter()
+		.any(|base| {
+			!base.is_null()
+				&& !type_::type_dispatches_python_dunders(base)
+				&& unsafe { sequence_has(base, "__add__") }
+		})
+}
+
+/// CPython `method_is_overloaded`: whether `right` has its own `name`.
+unsafe fn overrides(right: *mut PyType, left: *mut PyType, name: &str) -> bool {
+	let method = unsafe { find_method(right, name) };
+	if let Method::Attribute(value) = method
+		&& unsafe { crate::types::dict::type_name(value) } == Some("classmethod")
+	{
+		// Bound to `right`, it differs from the same one bound to `left`.
+		return true;
+	}
+	method != Method::Missing && method != unsafe { find_method(left, name) }
+}
+
+/// The slots of a built-in sequence or of the one that a class derives from,
+/// and the object that they work on.
+unsafe fn sequence_slots(
+	object: *mut PyObject,
+) -> Option<(&'static PySequenceMethods, *mut PyObject)> {
+	let target = unsafe { type_::payload_subclass_value(object) }.unwrap_or(object);
+	let base = unsafe { crate::mro::mro_entries(object_type(target)?) }
+		.into_iter()
+		.chain([unsafe { object_type(target)? }])
+		.find(|&base| {
+			!base.is_null()
+				&& !type_::type_dispatches_python_dunders(base)
+				&& unsafe { sequence_has(base, "__add__") }
+		})?;
+	let methods = |ty: *mut PyType| unsafe { (*ty).tp_as_sequence.as_ref() };
+	let methods = match unsafe { (*base).name() } {
+		"list" => methods(abi::seq::list_type()),
+		"tuple" => methods(abi::seq::tuple_type()),
+		_ => methods(base).or_else(|| methods(unsafe { type_::canonical_type_object(base) })),
+	};
+	Some((methods?, target))
+}
+
+/// The concatenation of a built-in sequence, which declines nothing.
+unsafe fn concat_sequence(a: *mut PyObject, b: *mut PyObject, inplace: bool) -> *mut PyObject {
+	let op = BINARY_ADD;
+	let Some((methods, target)) = (unsafe { sequence_slots(a) }) else {
+		return unsafe { raise_binary_unsupported(op, a, b, inplace) };
+	};
+	let slot = if inplace {
+		methods.sq_inplace_concat
+	} else {
+		methods.sq_concat
+	};
+	let other = if unsafe { crate::abi::seq::has_list_storage(target) } {
+		b
+	} else {
+		unsafe { type_::payload_subclass_value(b) }.unwrap_or(b)
+	};
+	match unsafe { call_binary_slot(slot, target, other) } {
+		SlotOutcome::Value(value) if value == target => a,
+		SlotOutcome::Value(value) => value,
+		SlotOutcome::Error => ptr::null_mut(),
+		SlotOutcome::Missing | SlotOutcome::NotImplemented => {
+			let name = |object| unsafe { crate::types::dict::type_name(object) }.unwrap_or("object");
+			raise_type_error(&format!("can't concat {} to {}", name(b), name(a)))
+		},
+	}
+}
+
+/// CPython `sequence_repeat`.
+unsafe fn repeat_sequence(
+	sequence: *mut PyObject,
+	count: *mut PyObject,
+	inplace: bool,
+) -> *mut PyObject {
+	if !crate::types::slice_::can_index(count) {
+		let name = unsafe { crate::types::dict::type_name(count) }.unwrap_or("object");
+		return raise_type_error(&format!("can't multiply sequence by non-int of type '{name}'"));
+	}
+	let Some((methods, target)) = (unsafe { sequence_slots(sequence) }) else {
+		return unsafe { raise_binary_unsupported(BINARY_MUL, sequence, count, inplace) };
+	};
+	let slot = if inplace {
+		methods.sq_inplace_repeat
+	} else {
+		methods.sq_repeat
+	};
+	match unsafe { call_binary_slot(slot, target, count) } {
+		SlotOutcome::Value(value) if inplace && value == target => sequence,
+		SlotOutcome::Value(value) => value,
+		SlotOutcome::Error => ptr::null_mut(),
+		SlotOutcome::Missing | SlotOutcome::NotImplemented => unsafe {
+			raise_binary_unsupported(BINARY_MUL, sequence, count, inplace)
+		},
+	}
+}
+
+unsafe fn call_operator_method(
+	op: u8,
+	name: &str,
+	receiver: *mut PyObject,
+	other: *mut PyObject,
+) -> SlotOutcome {
+	let Some(ty) = (unsafe { object_type(receiver) }) else {
+		return SlotOutcome::Missing;
+	};
+	match unsafe { find_method(ty, name) } {
+		Method::Missing => SlotOutcome::Missing,
+		Method::Attribute(_) => unsafe { call_binary_dunder(ty, name, receiver, other) },
+		Method::Sequence => {
+			let result = if op == BINARY_ADD {
+				unsafe { concat_sequence(receiver, other, false) }
+			} else {
+				unsafe { repeat_sequence(receiver, other, false) }
+			};
+			slot_result(result, "sequence operator returned NULL without setting an exception")
+		},
+	}
+}
+
+/// `+` and `*` (and `+=` and `*=`) of a built-in sequence, or an instance of a
+/// class derived from one, with an instance of a class. These rules of CPython
+/// span its number slots, its sequence slots and the way that a class fills
+/// them, so they are followed here from start to end: the result is final.
+/// `None` means that the operands are not of that kind.
+unsafe fn class_sequence_operator(
+	op: u8,
+	inplace: bool,
+	a: *mut PyObject,
+	b: *mut PyObject,
+) -> Option<*mut PyObject> {
+	if !matches!(op, BINARY_ADD | BINARY_MUL) {
+		return None;
+	}
+	let (left, right) = unsafe { (object_type(a)?, object_type(b)?) };
+	let left_class = type_::type_dispatches_python_dunders(left);
+	let right_class = type_::type_dispatches_python_dunders(right);
+	if !left_class && !right_class {
+		return None;
+	}
+	let is_sequence = |ty, is_class| unsafe {
+		if is_class {
+			is_sequence_class(ty)
+		} else {
+			sequence_has(ty, "__add__")
+		}
+	};
+	let left_sequence = is_sequence(left, left_class);
+	let right_sequence = is_sequence(right, right_class);
+	let is_plain = |ty: *mut PyType| {
+		matches!(unsafe { (*ty).name() }, "int" | "bool" | "float" | "complex" | "NoneType")
+	};
+	// Other built-in types have rules of their own.
+	if !(left_sequence || right_sequence)
+		|| !(left_class || left_sequence || is_plain(left))
+		|| !(right_class || right_sequence || is_plain(right))
+	{
+		return None;
+	}
+	let (forward, reflected) = binary_dunder_names(op)?;
+	let find = |ty, name| unsafe { find_method(ty, name) };
+	if inplace && left_class {
+		let name = inplace_dunder_name(op)?;
+		match find(left, name) {
+			Method::Attribute(_) => return_result!(call_binary_dunder(left, name, a, b)),
+			// The `__iadd__` that a class inherits runs before any other method.
+			Method::Sequence if op == BINARY_ADD => {
+				return Some(unsafe { concat_sequence(a, b, true) });
+			},
+			// So does the `__imul__` of a sequence that is before a class with one.
+			Method::Sequence if unsafe { class_defines(left, &[name]) } => {
+				return Some(unsafe { repeat_sequence(a, b, true) });
+			},
+			_ => {},
+		}
+	}
+
+	// CPython's number slots, which a class has if it or a class that it derives
+	// from defines either method, even behind a built-in sequence.
+	let has_slot = |ty, is_class| is_class && unsafe { class_defines(ty, &[forward, reflected]) };
+	let mut try_reflected = left != right && has_slot(right, right_class);
+	if try_reflected && unsafe { is_subtype(right, left) && overrides(right, left, reflected) } {
+		return_result!(call_operator_method(op, reflected, b, a));
+		try_reflected = false;
+	}
+	if has_slot(left, left_class) {
+		return_result!(call_operator_method(op, forward, a, b));
+	}
+	if try_reflected {
+		return_result!(call_operator_method(op, reflected, b, a));
+	}
+
+	// Its sequence slots, which a class loses if it defines either method.
+	let has = |ty, name| find(ty, name) == Method::Sequence;
+	if op == BINARY_ADD {
+		if inplace && has(left, "__iadd__") {
+			return Some(unsafe { concat_sequence(a, b, true) });
+		}
+		if has(left, "__add__") {
+			return Some(unsafe { concat_sequence(a, b, false) });
+		}
+	} else {
+		if inplace && has(left, "__imul__") {
+			return Some(unsafe { repeat_sequence(a, b, true) });
+		}
+		if has(left, "__mul__") && has(left, "__rmul__") {
+			return Some(unsafe { repeat_sequence(a, b, false) });
+		}
+		if !(inplace && left_class) && has(right, "__mul__") && has(right, "__rmul__") {
+			return Some(unsafe { repeat_sequence(b, a, false) });
+		}
+	}
+	Some(unsafe { raise_binary_unsupported(op, a, b, inplace) })
+}
+
+/// Whether `object` is an instance of a class derived from `int`.
+unsafe fn is_int_instance(object: *mut PyObject) -> bool {
+	unsafe { type_::payload_subclass_value(object) }.is_some_and(|value| unsafe { is_int(value) })
+}
+
+/// Whether `object` is an integer, a bool or an instance of a class derived
+/// from `int`.
+unsafe fn is_int(object: *mut PyObject) -> bool {
+	let value = unsafe { type_::payload_subclass_value(object) }.unwrap_or(object);
+	crate::tag::is_small_int(value)
+		|| unsafe {
+			crate::types::int::is_exact_int(value) || crate::types::bool_::is_exact_bool(value)
+		}
+}
+
+unsafe fn is_number(object: *mut PyObject) -> bool {
+	unsafe {
+		is_int(object)
+			|| crate::types::float::to_f64(object).is_some()
+			|| crate::types::complex_::to_f64s(object).is_some()
+	}
+}
+
+/// A binary operator of two numbers, at least one of them an instance of a
+/// class derived from `int` that defines the operator. As with
+/// [`class_sequence_operator`], the result is final; `None` means that the
+/// operands are not of that kind.
+pub(crate) unsafe fn class_number_operator(
+	op: u8,
+	inplace: bool,
+	a: *mut PyObject,
+	b: *mut PyObject,
+) -> Option<*mut PyObject> {
+	if !unsafe { is_int_instance(a) || is_int_instance(b) }
+		|| !unsafe { is_number(a) && is_number(b) }
+	{
+		return None;
+	}
+	let (forward, reflected) = binary_dunder_names(op)?;
+	let (a, b) = normalize_binary_args(a, b)?;
+	let (left, right) = unsafe { (object_type(a)?, object_type(b)?) };
+	let defines = |ty| unsafe { class_defines(ty, &[forward, reflected]) };
+	let same_type = left == right;
+	let left_defines = defines(left);
+	let right_defines = if same_type {
+		left_defines
+	} else {
+		defines(right)
+	};
+	let mut try_reflected = !same_type && right_defines;
+	if !left_defines && !try_reflected {
+		return None;
+	}
+	let compute = || {
+		let result = unsafe { abi::number::pon_binary_numeric_slot(op, a, b) };
+		slot_result(result, "numeric operator returned NULL without setting an exception")
+	};
+	// A method that the class inherits from `int` takes only integers.
+	let call = |ty, name, receiver, other| unsafe {
+		if class_defines(ty, &[name]) {
+			call_binary_dunder(ty, name, receiver, other)
+		} else if is_int(other) {
+			compute()
+		} else {
+			SlotOutcome::NotImplemented
+		}
+	};
+	let right_first = try_reflected
+		&& unsafe { is_subtype(right, left) && (!left_defines || overrides(right, left, reflected)) };
+	if right_first {
+		return_result!(call(right, reflected, b, a));
+		try_reflected = false;
+	}
+	if left_defines {
+		return_result!(call(left, forward, a, b));
+	} else {
+		return_result!(compute());
+	}
+	if try_reflected {
+		return_result!(call(right, reflected, b, a));
+	}
+	if left_defines && !right_defines {
+		return_result!(compute());
+	}
+	Some(unsafe { raise_binary_unsupported(op, a, b, inplace) })
+}
+
+/// Like [`class_number_operator`], for a comparison.
+unsafe fn class_number_comparison(
+	op: u8,
+	a: *mut PyObject,
+	b: *mut PyObject,
+) -> Option<*mut PyObject> {
+	if !unsafe { is_int_instance(a) || is_int_instance(b) }
+		|| !unsafe { is_number(a) && is_number(b) }
+	{
+		return None;
+	}
+	let (a, b) = normalize_binary_args(a, b)?;
+	let (left, right) = unsafe { (object_type(a)?, object_type(b)?) };
+	let swapped = swapped_rich_op(op);
+	if !unsafe {
+		class_defines(left, &[rich_dunder_name(op)?])
+			|| class_defines(right, &[rich_dunder_name(swapped)?])
+	} {
+		return None;
+	}
+	let compare = |ty, op, receiver, other| unsafe {
+		if rich_dunder_name(op).is_some_and(|name| class_defines(ty, &[name])) {
+			call_rich_dunder(rich_dunder(ty, op), receiver, other, ty)
+		} else if is_int(other) || !is_int(receiver) {
+			rich_compare_numeric(op, receiver, other).map_or(SlotOutcome::Missing, SlotOutcome::Value)
+		} else {
+			SlotOutcome::NotImplemented
+		}
+	};
+	let right_first = left != right && unsafe { is_subtype(right, left) };
+	if right_first {
+		return_result!(compare(right, swapped, b, a));
+	}
+	return_result!(compare(left, op, a, b));
+	if !right_first {
+		return_result!(compare(right, swapped, b, a));
+	}
+	Some(match op {
+		RICH_EQ => const_bool_object(a == b),
+		RICH_NE => const_bool_object(a != b),
+		_ => raise_type_error(&unsafe { rich_unsupported_message(op, a, b) }),
+	})
+}
+
+/// The result of a unary operator or of `abs()` if the class of `object`
+/// defines `name`.
+pub(crate) unsafe fn class_unary_operator(
+	name: &str,
+	object: *mut PyObject,
+) -> Option<*mut PyObject> {
+	if crate::tag::is_small_int(object) {
+		return None;
+	}
+	let ty = unsafe { object_type(object)? };
+	if !unsafe { class_defines(ty, &[name]) } {
+		return None;
+	}
+	match unsafe { call_unary_dunder(ty, name, object) } {
+		SlotOutcome::Value(value) => Some(value),
+		SlotOutcome::NotImplemented => Some(unsafe { abi::pon_not_implemented() }),
+		SlotOutcome::Error => Some(ptr::null_mut()),
+		SlotOutcome::Missing => None,
+	}
+}
+
+fn rich_dunder_name(op: u8) -> Option<&'static str> {
+	Some(match op {
 		RICH_LT => "__lt__",
 		RICH_LE => "__le__",
 		RICH_EQ => "__eq__",
 		RICH_NE => "__ne__",
 		RICH_GT => "__gt__",
 		RICH_GE => "__ge__",
-		_ => return ptr::null_mut(),
+		_ => return None,
+	})
+}
+
+unsafe fn rich_dunder(ty: *mut PyType, op: u8) -> *mut PyObject {
+	let Some(name) = rich_dunder_name(op) else {
+		return ptr::null_mut();
 	};
 	unsafe { crate::descr::lookup_in_type(ty, crate::intern::intern(name)) }
 }
@@ -1459,7 +1977,12 @@ unsafe fn call_rich_dunder(
 	}
 	let callable = unsafe { crate::descr::descriptor_get(method, obj, owner) };
 	if callable.is_null() {
-		return SlotOutcome::Error;
+		// CPython takes a descriptor that raises AttributeError for no method.
+		return if abi::exc::clear_attribute_error() {
+			SlotOutcome::Missing
+		} else {
+			SlotOutcome::Error
+		};
 	}
 	let mut argv = [other];
 	let result = unsafe { abi::pon_call(callable, argv.as_mut_ptr(), argv.len()) };
@@ -1529,7 +2052,12 @@ unsafe fn call_binary_dunder(
 	}
 	let callable = unsafe { crate::descr::descriptor_get(hook, receiver, ty) };
 	if callable.is_null() {
-		return SlotOutcome::Error;
+		// As in CPython, an AttributeError means that there is no method.
+		return if abi::exc::clear_attribute_error() {
+			SlotOutcome::Missing
+		} else {
+			SlotOutcome::Error
+		};
 	}
 	let mut argv = [other];
 	let result = unsafe { abi::pon_call(callable, argv.as_mut_ptr(), argv.len()) };
@@ -1757,7 +2285,9 @@ unsafe fn is_subtype(candidate: *mut PyType, base: *mut PyType) -> bool {
 		// SAFETY: `current` is either a live type pointer from a type chain or NULL.
 		current = unsafe { (*current).tp_base };
 	}
-	false
+	// The other bases of a class.
+	type_::type_dispatches_python_dunders(candidate)
+		&& unsafe { crate::mro::is_subtype(candidate, base) }
 }
 
 fn swapped_rich_op(op: u8) -> u8 {

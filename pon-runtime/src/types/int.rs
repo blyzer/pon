@@ -11,6 +11,7 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 
 use crate::{
 	abi,
+	abstract_op::*,
 	object::{PyLong, PyNumberMethods, PyObject, PyType},
 };
 
@@ -391,7 +392,7 @@ unsafe fn construct_with_base(object: *mut PyObject, base_object: *mut PyObject)
 	}
 }
 
-fn bytes_like_payload(object: *mut PyObject) -> Option<Vec<u8>> {
+pub(crate) fn bytes_like_payload(object: *mut PyObject) -> Option<Vec<u8>> {
 	if let Some(bytes) = bytes_or_bytearray_payload(object) {
 		return Some(bytes);
 	}
@@ -662,6 +663,9 @@ pub unsafe fn int_instance_attr(object: *mut PyObject, name: u32) -> Option<*mut
 	match name_text.as_str() {
 		"bit_length" => bound_int_method(object, name, int_bit_length_method),
 		"bit_count" => bound_int_method(object, name, int_bit_count_method),
+		"as_integer_ratio" => bound_int_method(object, name, int_as_integer_ratio_method),
+		"is_integer" => bound_int_method(object, name, int_is_integer_method),
+		"conjugate" => bound_int_method(object, name, int_identity_method),
 		"to_bytes" => bound_int_method(object, name, int_to_bytes_method),
 		"__index__" | "__int__" | "__trunc__" | "__floor__" | "__ceil__" => {
 			bound_int_method(object, name, int_identity_method)
@@ -671,7 +675,216 @@ pub unsafe fn int_instance_attr(object: *mut PyObject, name: u32) -> Option<*mut
 		"numerator" | "real" => Some(from_bigint(value)),
 		"denominator" => Some(from_bigint(BigInt::from(1))),
 		"imag" => Some(from_bigint(BigInt::from(0))),
-		_ => None,
+		name_text => bool_operators(object)
+			.iter()
+			.chain(INT_OPERATORS)
+			.find(|(operator, _)| *operator == name_text)
+			.and_then(|(_, entry)| bound_int_method(object, name, *entry)),
+	}
+}
+
+type Entry = unsafe extern "C" fn(*mut *mut PyObject, usize) -> *mut PyObject;
+
+/// The methods of `int` for operators, which classes derived from it reach
+/// with `super()`.
+const INT_OPERATORS: &[(&str, Entry)] = &[
+	("__radd__", int_operator::<BINARY_ADD, true>),
+	("__sub__", int_operator::<BINARY_SUB, false>),
+	("__rsub__", int_operator::<BINARY_SUB, true>),
+	("__mul__", int_operator::<BINARY_MUL, false>),
+	("__rmul__", int_operator::<BINARY_MUL, true>),
+	("__truediv__", int_operator::<BINARY_DIV, false>),
+	("__rtruediv__", int_operator::<BINARY_DIV, true>),
+	("__floordiv__", int_operator::<BINARY_FLOORDIV, false>),
+	("__rfloordiv__", int_operator::<BINARY_FLOORDIV, true>),
+	("__mod__", int_operator::<BINARY_MOD, false>),
+	("__rmod__", int_operator::<BINARY_MOD, true>),
+	("__pow__", int_operator::<BINARY_POW, false>),
+	("__rpow__", int_operator::<BINARY_POW, true>),
+	("__lshift__", int_operator::<BINARY_LSHIFT, false>),
+	("__rlshift__", int_operator::<BINARY_LSHIFT, true>),
+	("__rshift__", int_operator::<BINARY_RSHIFT, false>),
+	("__rrshift__", int_operator::<BINARY_RSHIFT, true>),
+	("__and__", int_operator::<BINARY_AND, false>),
+	("__rand__", int_operator::<BINARY_AND, true>),
+	("__or__", int_operator::<BINARY_OR, false>),
+	("__ror__", int_operator::<BINARY_OR, true>),
+	("__xor__", int_operator::<BINARY_XOR, false>),
+	("__rxor__", int_operator::<BINARY_XOR, true>),
+	("__divmod__", int_divmod::<false>),
+	("__rdivmod__", int_divmod::<true>),
+	("__lt__", int_comparison::<RICH_LT>),
+	("__le__", int_comparison::<RICH_LE>),
+	("__eq__", int_comparison::<RICH_EQ>),
+	("__ne__", int_comparison::<RICH_NE>),
+	("__gt__", int_comparison::<RICH_GT>),
+	("__ge__", int_comparison::<RICH_GE>),
+	("__neg__", int_unary::<UNARY_NEG>),
+	("__pos__", int_unary::<UNARY_POS>),
+	("__invert__", int_unary::<UNARY_INVERT>),
+	("__abs__", int_abs),
+	("__float__", int_float),
+];
+
+/// The methods that `bool` has besides those of `int`.
+const BOOL_OPERATORS: &[(&str, Entry)] = &[
+	("__and__", bool_operator::<BINARY_AND>),
+	("__rand__", bool_operator::<BINARY_AND>),
+	("__or__", bool_operator::<BINARY_OR>),
+	("__ror__", bool_operator::<BINARY_OR>),
+	("__xor__", bool_operator::<BINARY_XOR>),
+	("__rxor__", bool_operator::<BINARY_XOR>),
+];
+
+fn bool_operators(object: *mut PyObject) -> &'static [(&'static str, Entry)] {
+	if unsafe { crate::types::bool_::is_exact_bool(crate::tag::untag_arg(object)) } {
+		BOOL_OPERATORS
+	} else {
+		&[]
+	}
+}
+
+/// `&`, `|` and `^`, for which the order of the operands does not matter: a
+/// bool for two bools, or else what `int` returns.
+unsafe extern "C" fn bool_operator<const OP: u8>(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	if argc == 2 && !argv.is_null() {
+		let bools = [0, 1].map(|index| unsafe {
+			crate::types::bool_::to_bool(crate::tag::untag_arg(*argv.add(index)))
+		});
+		if bools[0].is_none() {
+			return raise_type_error("descriptor requires a 'bool' object");
+		}
+		if let [Some(left), Some(right)] = bools {
+			return crate::types::bool_::from_bool(match OP {
+				BINARY_AND => left & right,
+				BINARY_OR => left | right,
+				_ => left ^ right,
+			});
+		}
+	}
+	unsafe { int_operator::<OP, false>(argv, argc) }
+}
+
+/// The receiver of a method for an operator, and its operands after that.
+unsafe fn int_operands<'a>(
+	argv: *mut *mut PyObject,
+	argc: usize,
+	operands: core::ops::RangeInclusive<usize>,
+) -> Result<(BigInt, &'a [*mut PyObject]), *mut PyObject> {
+	if argv.is_null() || argc == 0 {
+		return Err(raise_type_error("descriptor of 'int' object needs an argument"));
+	}
+	let args = unsafe { core::slice::from_raw_parts(argv, argc) };
+	let Some(value) = (unsafe { to_bigint_including_bool(crate::tag::untag_arg(args[0])) }) else {
+		let got = unsafe { crate::types::dict::type_name(args[0]) }.unwrap_or("object");
+		return Err(raise_type_error(&format!(
+			"descriptor requires a 'int' object but received a '{got}'"
+		)));
+	};
+	if !operands.contains(&(argc - 1)) {
+		return Err(raise_type_error(&format!(
+			"expected {} argument{}, got {}",
+			operands.end(),
+			if *operands.end() == 1 { "" } else { "s" },
+			argc - 1
+		)));
+	}
+	Ok((value, &args[1..]))
+}
+
+/// The value of the other operand; `None` if it is not an integer.
+unsafe fn int_operand(object: *mut PyObject) -> Option<BigInt> {
+	unsafe { to_bigint_including_bool(crate::tag::untag_arg(object)) }
+}
+
+unsafe extern "C" fn int_operator<const OP: u8, const REFLECTED: bool>(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	let most = if OP == BINARY_POW { 2 } else { 1 };
+	let (value, operands) = match unsafe { int_operands(argv, argc, 1..=most) } {
+		Ok(operands) => operands,
+		Err(raised) => return raised,
+	};
+	let Some(other) = (unsafe { int_operand(operands[0]) }) else {
+		return unsafe { abi::pon_not_implemented() };
+	};
+	let (left, right) = if REFLECTED {
+		(other, value)
+	} else {
+		(value, other)
+	};
+	if let Some(&modulus) = operands.get(1)
+		&& unsafe { crate::types::dict::type_name(modulus) } != Some("NoneType")
+	{
+		return match unsafe { int_operand(modulus) } {
+			Some(modulus) => crate::native::builtins_batch::pow_int_mod(&left, &right, &modulus),
+			None => unsafe { abi::pon_not_implemented() },
+		};
+	}
+	abi::number::binary_int(OP, &left, &right)
+}
+
+unsafe extern "C" fn int_divmod<const REFLECTED: bool>(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	let (value, operands) = match unsafe { int_operands(argv, argc, 1..=1) } {
+		Ok(operands) => operands,
+		Err(raised) => return raised,
+	};
+	match unsafe { int_operand(operands[0]) } {
+		Some(other) if REFLECTED => abi::number::divmod_ints(&other, &value),
+		Some(other) => abi::number::divmod_ints(&value, &other),
+		None => unsafe { abi::pon_not_implemented() },
+	}
+}
+
+unsafe extern "C" fn int_comparison<const OP: u8>(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	let (value, operands) = match unsafe { int_operands(argv, argc, 1..=1) } {
+		Ok(operands) => operands,
+		Err(raised) => return raised,
+	};
+	match unsafe { int_operand(operands[0]) } {
+		Some(other) => rich_compare_ordering(OP, value.cmp(&other)),
+		None => unsafe { abi::pon_not_implemented() },
+	}
+}
+
+unsafe extern "C" fn int_unary<const OP: u8>(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	match unsafe { int_operands(argv, argc, 0..=0) } {
+		Ok((value, _)) => from_bigint(match OP {
+			UNARY_NEG => -value,
+			UNARY_INVERT => !value,
+			_ => value,
+		}),
+		Err(raised) => raised,
+	}
+}
+
+unsafe extern "C" fn int_abs(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	match unsafe { int_operands(argv, argc, 0..=0) } {
+		Ok((value, _)) => from_bigint(value.abs()),
+		Err(raised) => raised,
+	}
+}
+
+unsafe extern "C" fn int_float(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	match unsafe { int_operands(argv, argc, 0..=0) } {
+		Ok((value, _)) => abi::number::int_as_f64(&value).map_or_else(
+			|| abi::number::raise_too_large_for_float("int too large to convert to float"),
+			crate::types::float::from_f64,
+		),
+		Err(raised) => raised,
 	}
 }
 
@@ -690,6 +903,51 @@ fn bound_int_method(
 		Ok(method) => Some(method.cast::<PyObject>()),
 		Err(message) => Some(raise_type_error(&message)),
 	}
+}
+
+/// Adds the methods that `namespace` lacks.
+fn install_native_methods(
+	namespace: *mut crate::types::type_::PyClassDict,
+	natives: &[(&str, Entry)],
+) {
+	for (name, entry) in natives {
+		let interned = crate::intern::intern(name);
+		if unsafe { (&*namespace).get(interned) }.is_some() {
+			continue;
+		}
+		// SAFETY: Live builtin entry points with the runtime calling convention.
+		let function = unsafe {
+			crate::abi::pon_make_function(
+				*entry as *const u8,
+				crate::builtins::variadic_arity(),
+				interned,
+			)
+		};
+		if !function.is_null() {
+			crate::types::function::mark_native_method_descriptor(function);
+			unsafe { (&mut *namespace).set(interned, function) };
+		}
+	}
+}
+
+/// Gives the builtin `bool` its own operator methods, once.
+pub(crate) fn ensure_bool_type_methods_installed(ty: *mut PyType) {
+	use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+	static INSTALLED: AtomicBool = AtomicBool::new(false);
+	if ty.is_null()
+		|| crate::abi::runtime_type_type().is_null()
+		|| INSTALLED.swap(true, AtomicOrdering::SeqCst)
+	{
+		return;
+	}
+	let mut namespace = unsafe { (*ty).tp_dict.cast::<crate::types::type_::PyClassDict>() };
+	if namespace.is_null() {
+		namespace = crate::types::type_::new_namespace();
+	}
+	install_native_methods(namespace, BOOL_OPERATORS);
+	unsafe { (*ty).tp_dict = namespace.cast::<PyObject>() };
+	crate::sync::register_namespaced_type(ty);
+	crate::sync::type_modified(ty);
 }
 
 /// One-shot installer for the builtin `int` type object's `tp_dict` method
@@ -723,10 +981,12 @@ pub(crate) fn ensure_int_type_methods_installed(ty: *mut PyType) {
 	} else {
 		namespace
 	};
-	type Entry = unsafe extern "C" fn(*mut *mut PyObject, usize) -> *mut PyObject;
 	let natives: &[(&str, Entry)] = &[
 		("bit_length", int_bit_length_method),
 		("bit_count", int_bit_count_method),
+		("as_integer_ratio", int_as_integer_ratio_method),
+		("is_integer", int_is_integer_method),
+		("conjugate", int_identity_method),
 		("to_bytes", int_to_bytes_method),
 		("__index__", int_identity_method),
 		("__int__", int_identity_method),
@@ -737,22 +997,13 @@ pub(crate) fn ensure_int_type_methods_installed(ty: *mut PyType) {
 		("__bool__", int_dunder_bool_entry),
 		("__format__", int_dunder_format_entry),
 	];
-	for (name, entry) in natives {
+	install_native_methods(namespace, natives);
+	install_native_methods(namespace, INT_OPERATORS);
+	for name in ["real", "imag", "numerator", "denominator"] {
 		let interned = crate::intern::intern(name);
-		if unsafe { (&*namespace).get(interned) }.is_some() {
-			continue;
-		}
-		// SAFETY: Live builtin entry points with the runtime calling convention.
-		let function = unsafe {
-			crate::abi::pon_make_function(
-				*entry as *const u8,
-				crate::builtins::variadic_arity(),
-				interned,
-			)
-		};
-		if !function.is_null() {
-			crate::types::function::mark_native_method_descriptor(function);
-			unsafe { (&mut *namespace).set(interned, function) };
+		if unsafe { (&*namespace).get(interned) }.is_none() {
+			let descriptor = crate::descr::new_int_getset_descriptor(interned, ty);
+			unsafe { (&mut *namespace).set(interned, descriptor) };
 		}
 	}
 	unsafe {
@@ -889,10 +1140,11 @@ pub(crate) unsafe extern "C" fn int_dunder_format_entry(
 		// SAFETY: Runtime string allocation helper.
 		return unsafe { abi::pon_const_str(text.as_ptr(), text.len()) };
 	}
-	match crate::abi::format::format_int(&value, spec) {
+	let type_name = unsafe { crate::types::dict::type_name(receiver) }.unwrap_or("int");
+	match crate::abi::format::format_int_named(&value, spec, type_name) {
 		// SAFETY: Runtime string allocation helper.
 		Ok(text) => unsafe { abi::pon_const_str(text.as_ptr(), text.len()) },
-		Err(message) => raise_value_error(&message),
+		Err(message) => crate::abi::format::raise_format_error(&message),
 	}
 }
 
@@ -938,6 +1190,26 @@ unsafe extern "C" fn int_bit_length_method(argv: *mut *mut PyObject, argc: usize
 unsafe extern "C" fn int_bit_count_method(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
 	match unsafe { int_method_receiver(argv, argc, "bit_count") } {
 		Ok(value) => from_bigint(BigInt::from(value.magnitude().count_ones())),
+		Err(error) => error,
+	}
+}
+
+unsafe extern "C" fn int_as_integer_ratio_method(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	match unsafe { int_method_receiver(argv, argc, "as_integer_ratio") } {
+		Ok(value) => {
+			let mut parts = [value, BigInt::from(1)].map(from_bigint);
+			unsafe { crate::abi::seq::pon_build_tuple(parts.as_mut_ptr(), parts.len()) }
+		},
+		Err(error) => error,
+	}
+}
+
+unsafe extern "C" fn int_is_integer_method(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	match unsafe { int_method_receiver(argv, argc, "is_integer") } {
+		Ok(_) => crate::types::bool_::from_bool(true),
 		Err(error) => error,
 	}
 }
@@ -1187,7 +1459,7 @@ pub unsafe extern "C" fn nb_int(object: *mut PyObject) -> *mut PyObject {
 pub unsafe extern "C" fn nb_float(object: *mut PyObject) -> *mut PyObject {
 	match unsafe { to_bigint(object).and_then(|value| value.to_f64()) } {
 		Some(value) => crate::types::float::from_f64(value),
-		None => raise_type_error("int too large to convert to float"),
+		None => crate::abi::number::raise_too_large_for_float("int too large to convert to float"),
 	}
 }
 

@@ -3,6 +3,8 @@
 use core::{ffi::c_int, ptr};
 use std::sync::LazyLock;
 
+use num_bigint::BigInt;
+
 use crate::object::{PyNumberMethods, PyObject, PyObjectHeader, PyType};
 
 #[repr(C)]
@@ -78,7 +80,16 @@ pub fn repr_f64(value: f64) -> String {
 	}
 
 	let negative = value.is_sign_negative();
-	let formatted = format!("{:e}", value.abs());
+	let mut formatted = format!("{:e}", value.abs());
+	// Two shortest forms of 16 or 17 digits can be equally close to a value. Of
+	// these Python takes the one that ends in an even digit.
+	let len = formatted.bytes().take_while(|&byte| byte != b'e').count();
+	if len > 16 {
+		let nearest = format!("{:.*e}", len - 2, value.abs());
+		if nearest.parse() == Ok(value.abs()) {
+			formatted = nearest;
+		}
+	}
 	let (mantissa, exp) = formatted
 		.split_once('e')
 		.expect("{:e} always emits an exponent");
@@ -86,6 +97,29 @@ pub fn repr_f64(value: f64) -> String {
 	let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
 	let body = place_decimal(&digits, exp + 1);
 	if negative { format!("-{body}") } else { body }
+}
+
+/// The value of a `float` argument: surrounded by whitespace, in the decimal
+/// digits of any script, with single underscores between digits.
+pub(crate) fn parse(text: &str) -> Option<f64> {
+	// Unlike `str.isspace()`, this leaves out the separators \x1c to \x1f.
+	let text = text.trim();
+	let mut ascii = String::with_capacity(text.len());
+	let mut chars = text.chars().peekable();
+	while let Some(ch) = chars.next() {
+		if let Some(digit) = crate::native::decimal_digit_value(ch) {
+			ascii.push(char::from_digit(digit, 10)?);
+		} else if ch == '_' {
+			let after_digit = ascii.ends_with(|ch: char| ch.is_ascii_digit());
+			let next = chars.peek().copied();
+			if !after_digit || next.and_then(crate::native::decimal_digit_value).is_none() {
+				return None;
+			}
+		} else {
+			ascii.push(ch);
+		}
+	}
+	ascii.parse().ok()
 }
 
 /// Places the decimal point (or renders scientific notation) for shortest
@@ -324,6 +358,31 @@ pub(crate) fn ensure_float_type_methods_installed(ty: *mut PyType) {
 			unsafe { (&mut *namespace).set(interned, descriptor) };
 		}
 	}
+	for (method_name, entry) in [
+		("hex", float_hex_entry as unsafe extern "C" fn(*mut *mut PyObject, usize) -> *mut PyObject),
+		("is_integer", float_is_integer_entry),
+		("__divmod__", float_divmod_entry::<false>),
+		("__rdivmod__", float_divmod_entry::<true>),
+		("as_integer_ratio", float_as_integer_ratio_entry),
+		("conjugate", float_conjugate_entry),
+	] {
+		let interned = crate::intern::intern(method_name);
+		if unsafe { (&*namespace).get(interned) }.is_some() {
+			continue;
+		}
+		// SAFETY: Live builtin entry point with the runtime calling convention.
+		let function = unsafe {
+			crate::abi::pon_make_function(
+				entry as *const u8,
+				crate::builtins::variadic_arity(),
+				interned,
+			)
+		};
+		if !function.is_null() {
+			crate::types::function::mark_native_method_descriptor(function);
+			unsafe { (&mut *namespace).set(interned, function) };
+		}
+	}
 	unsafe {
 		(*ty).tp_dict = namespace.cast::<PyObject>();
 	}
@@ -369,10 +428,8 @@ unsafe extern "C" fn float_getformat_entry(argv: *mut *mut PyObject, argc: usize
 	unsafe { crate::abi::pon_const_str(FORMAT.as_ptr(), FORMAT.len()) }
 }
 
-/// `float.fromhex(text)`: hexadecimal float parser covering CPython's public
-/// grammar (`[sign]0xH[.H]p[sign]D`, plus infinities and NaNs).  Rust's
-/// standard parser deliberately omits C99 hex floats, so this routine performs
-/// the exact base-16 mantissa / base-2 exponent composition itself.
+/// `float.fromhex(text)`: `[sign][0x]H[.H][p[sign]D]`, infinities and NaNs.
+/// Rust's standard parser has no hexadecimal floats.
 unsafe extern "C" fn float_fromhex_entry(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
 	if argv.is_null() || argc != 1 {
 		return raise_type_error(&format!(
@@ -387,7 +444,11 @@ unsafe extern "C" fn float_fromhex_entry(argv: *mut *mut PyObject, argc: usize) 
 	};
 	match parse_hex_float(text) {
 		Ok(value) => from_f64(value),
-		Err(()) => {
+		Err(HexFloatError::TooLarge) => crate::abi::exc::raise_kind_error_text(
+			crate::types::exc::ExceptionKind::OverflowError,
+			"hexadecimal value too large to represent as a float",
+		),
+		Err(HexFloatError::Invalid) => {
 			const MESSAGE: &str = "invalid hexadecimal floating-point string";
 			// SAFETY: Raise helper with a static message.
 			unsafe { crate::abi::exc::pon_raise_value_error(MESSAGE.as_ptr(), MESSAGE.len()) }
@@ -395,7 +456,7 @@ unsafe extern "C" fn float_fromhex_entry(argv: *mut *mut PyObject, argc: usize) 
 	}
 }
 
-fn parse_hex_float(text: &str) -> Result<f64, ()> {
+fn parse_hex_float(text: &str) -> Result<f64, HexFloatError> {
 	let mut s = text.trim();
 	let sign = if let Some(rest) = s.strip_prefix('-') {
 		s = rest;
@@ -414,40 +475,215 @@ fn parse_hex_float(text: &str) -> Result<f64, ()> {
 	};
 }
 
-fn parse_finite_hex_float(s: &str) -> Result<f64, ()> {
-	let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) else {
-		return Err(());
-	};
-	let (mantissa_text, exponent_text) = rest
-		.split_once('p')
-		.or_else(|| rest.split_once('P'))
-		.ok_or(())?;
-	if mantissa_text.is_empty() || exponent_text.is_empty() {
-		return Err(());
-	}
-	let exponent: i32 = exponent_text.parse().map_err(|_| ())?;
-	let mut value = 0.0f64;
-	let mut seen_digit = false;
-	let mut seen_point = false;
-	let mut fractional_digits = 0i32;
-	for ch in mantissa_text.chars() {
-		if ch == '.' {
-			if seen_point {
-				return Err(());
+fn parse_finite_hex_float(text: &str) -> Result<f64, HexFloatError> {
+	let digits = text
+		.strip_prefix("0x")
+		.or_else(|| text.strip_prefix("0X"))
+		.unwrap_or(text);
+	let (mantissa, exponent) = match digits.split_once(['p', 'P']) {
+		Some((mantissa, exponent)) => {
+			let number = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+			if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+				return Err(HexFloatError::Invalid);
 			}
-			seen_point = true;
-			continue;
-		}
-		let digit = ch.to_digit(16).ok_or(())?;
-		seen_digit = true;
-		value = value * 16.0 + f64::from(digit);
-		if seen_point {
-			fractional_digits = fractional_digits.saturating_add(1);
+			// More digits than fit mean a huge or tiny value.
+			let limit = if exponent.starts_with('-') {
+				i64::MIN / 4
+			} else {
+				i64::MAX / 4
+			};
+			let exponent: i64 = exponent.parse().unwrap_or(limit);
+			(mantissa, exponent.clamp(i64::MIN / 4, i64::MAX / 4))
+		},
+		None => (digits, 0),
+	};
+	let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+	if whole.is_empty() && fraction.is_empty() {
+		return Err(HexFloatError::Invalid);
+	}
+	// The value is `bits * 2**exponent`, plus a little if `inexact`.
+	let mut bits = 0u128;
+	let mut exponent = exponent - 4 * fraction.len() as i64;
+	let mut inexact = false;
+	for ch in whole.chars().chain(fraction.chars()) {
+		let digit = ch.to_digit(16).ok_or(HexFloatError::Invalid)?;
+		if bits >> 124 == 0 {
+			bits = bits << 4 | u128::from(digit);
+		} else {
+			inexact |= digit != 0;
+			exponent += 4;
 		}
 	}
-	if !seen_digit {
-		return Err(());
+	if bits == 0 {
+		return Ok(0.0);
 	}
-	let binary_exponent = exponent.saturating_sub(fractional_digits.saturating_mul(4));
-	Ok(value * 2.0f64.powi(binary_exponent))
+	let len = i64::from(128 - bits.leading_zeros());
+	if exponent + len > 1024 {
+		return Err(HexFloatError::TooLarge);
+	}
+	// Round to 53 bits, or fewer below the normal range; ties go to even.
+	let lowest = (exponent + len - 53).max(-1074);
+	let shift = lowest - exponent;
+	if shift > 0 {
+		let shift = u32::try_from(shift).unwrap_or(u32::MAX);
+		let kept = bits.checked_shr(shift).unwrap_or(0);
+		let half = 1u128.checked_shl(shift - 1).unwrap_or(0);
+		let rest = bits - kept.checked_shl(shift).unwrap_or(0);
+		let up = half != 0 && (rest > half || rest == half && (inexact || kept & 1 == 1));
+		bits = kept + u128::from(up);
+		exponent = lowest;
+	}
+	let value = scale(bits as f64, exponent as i32);
+	if value.is_infinite() {
+		Err(HexFloatError::TooLarge)
+	} else {
+		Ok(value)
+	}
+}
+
+enum HexFloatError {
+	Invalid,
+	TooLarge,
+}
+
+/// `value * 2**exponent` for a result that is exact or too large.
+pub(crate) fn scale(mut value: f64, mut exponent: i32) -> f64 {
+	while exponent != 0 {
+		let step = exponent.clamp(-1022, 1023);
+		value *= f64::from_bits(((1023 + step) as u64) << 52);
+		exponent -= step;
+	}
+	value
+}
+
+fn float_receiver(argv: *mut *mut PyObject, argc: usize, name: &str) -> Result<f64, *mut PyObject> {
+	if argv.is_null() || argc != 1 {
+		let given = argc.saturating_sub(1);
+		return Err(raise_type_error(&format!("float.{name}() takes no arguments ({given} given)")));
+	}
+	let receiver = crate::tag::untag_arg(unsafe { *argv });
+	unsafe { to_f64(receiver) }.ok_or_else(|| {
+		let got = unsafe { crate::types::dict::type_name(receiver) }.unwrap_or("object");
+		raise_type_error(&format!(
+			"descriptor '{name}' for 'float' objects doesn't apply to a '{got}' object"
+		))
+	})
+}
+
+unsafe extern "C" fn float_divmod_entry<const REFLECTED: bool>(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	let name = if REFLECTED {
+		"__rdivmod__"
+	} else {
+		"__divmod__"
+	};
+	if argc != 2 {
+		return raise_type_error(&format!(
+			"float.{name}() takes exactly one argument ({} given)",
+			argc.saturating_sub(1)
+		));
+	}
+	if let Err(raised) = float_receiver(argv, 1, name) {
+		return raised;
+	}
+	let (receiver, other) = unsafe { (*argv, *argv.add(1)) };
+	let value = crate::tag::untag_arg(other);
+	let is_real = unsafe {
+		to_f64(value).is_some() || crate::types::int::to_bigint_including_bool(value).is_some()
+	};
+	if !is_real {
+		return unsafe { crate::abi::pon_not_implemented() };
+	}
+	if REFLECTED {
+		crate::abi::number::divmod_objects(other, receiver)
+	} else {
+		crate::abi::number::divmod_objects(receiver, other)
+	}
+}
+
+unsafe extern "C" fn float_hex_entry(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	let value = match float_receiver(argv, argc, "hex") {
+		Ok(value) => value,
+		Err(raised) => return raised,
+	};
+	let bits = value.to_bits();
+	let fraction = bits & ((1 << 52) - 1);
+	let exponent = (bits >> 52 & 0x7ff) as i64;
+	let sign = if value.is_sign_negative() { "-" } else { "" };
+	let text = if !value.is_finite() {
+		repr_f64(value)
+	} else if value == 0.0 {
+		format!("{sign}0x0.0p+0")
+	} else if exponent == 0 {
+		format!("{sign}0x0.{fraction:013x}p-1022")
+	} else {
+		format!("{sign}0x1.{fraction:013x}p{:+}", exponent - 1023)
+	};
+	unsafe { crate::abi::pon_const_str(text.as_ptr(), text.len()) }
+}
+
+unsafe extern "C" fn float_is_integer_entry(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	match float_receiver(argv, argc, "is_integer") {
+		Ok(value) => crate::types::bool_::from_bool(value.is_finite() && value.trunc() == value),
+		Err(raised) => raised,
+	}
+}
+
+unsafe extern "C" fn float_conjugate_entry(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
+	match float_receiver(argv, argc, "conjugate") {
+		Ok(value) => from_f64(value),
+		Err(raised) => raised,
+	}
+}
+
+unsafe extern "C" fn float_as_integer_ratio_entry(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	use crate::types::exc::ExceptionKind;
+	let value = match float_receiver(argv, argc, "as_integer_ratio") {
+		Ok(value) => value,
+		Err(raised) => return raised,
+	};
+	if value.is_nan() {
+		let message = "cannot convert NaN to integer ratio";
+		return crate::abi::exc::raise_kind_error_text(ExceptionKind::ValueError, message);
+	}
+	if value.is_infinite() {
+		let message = "cannot convert Infinity to integer ratio";
+		return crate::abi::exc::raise_kind_error_text(ExceptionKind::OverflowError, message);
+	}
+	let bits = value.to_bits();
+	let field = (bits >> 52 & 0x7ff) as i32;
+	let fraction = bits & ((1 << 52) - 1);
+	let mut mantissa = if field == 0 {
+		fraction
+	} else {
+		fraction | 1 << 52
+	};
+	let mut exponent = field.max(1) - 1075;
+	if mantissa == 0 {
+		exponent = 0;
+	} else {
+		let zeros = mantissa.trailing_zeros();
+		mantissa >>= zeros;
+		exponent += zeros as i32;
+	}
+	let mut numerator = BigInt::from(mantissa);
+	let mut denominator = BigInt::from(1);
+	if exponent > 0 {
+		numerator <<= exponent as u32;
+	} else {
+		denominator <<= exponent.unsigned_abs();
+	}
+	if value.is_sign_negative() {
+		numerator = -numerator;
+	}
+	let mut parts = [numerator, denominator].map(crate::types::int::from_bigint);
+	unsafe { crate::abi::seq::pon_build_tuple(parts.as_mut_ptr(), parts.len()) }
 }

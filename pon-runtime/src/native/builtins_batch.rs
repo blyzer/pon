@@ -8,7 +8,7 @@ use core::{cmp::Ordering, ptr};
 
 use num_bigint::BigInt;
 use num_integer::Integer;
-use num_traits::{One, Signed, ToPrimitive, Zero};
+use num_traits::{FromPrimitive, One, Signed, ToPrimitive, Zero};
 
 use crate::{
 	abi, abstract_op,
@@ -126,15 +126,35 @@ pub unsafe extern "C" fn builtin_divmod(argv: *mut *mut PyObject, argc: usize) -
 	let Some(args) = (unsafe { exact_args(argv, argc, 2, "divmod") }) else {
 		return ptr::null_mut();
 	};
+	let mut operands = crate::rooted::Rooted::new();
+	for &object in args {
+		match unsafe { crate::types::weakref::unwrap_proxy(object) } {
+			Ok(object) => operands.push(object),
+			Err(raised) => return raised,
+		}
+	}
+	let args = &operands[..];
 
-	if let Some(result) = unsafe { call_binary_dunder(args[0], args[1], "__divmod__") } {
+	let answers = |result: &*mut PyObject| {
+		result.is_null() || !unsafe { abstract_op::is_not_implemented(*result) }
+	};
+	if let Some(result) =
+		unsafe { call_divmod_method(args[0], args[1], "__divmod__") }.filter(answers)
+	{
 		return result;
 	}
-	match unsafe { (numeric_value(args[0]), numeric_value(args[1])) } {
-		(Some(NumberValue::Int(left)), Some(NumberValue::Int(right))) => divmod_int(&left, &right),
-		(Some(left), Some(right)) => divmod_float(left, right),
-		_ => raise_type_error("unsupported operand type(s) for divmod()"),
+	if unsafe { numeric_value(args[0]).is_none() || numeric_value(args[1]).is_none() } {
+		let class = |object| crate::tag::is_heap(object).then(|| unsafe { (*object).ob_type });
+		// CPython asks for it only if the types differ.
+		if class(args[0]) != class(args[1])
+			&& let Some(result) =
+				unsafe { call_divmod_method(args[1], args[0], "__rdivmod__") }.filter(answers)
+		{
+			return result;
+		}
+		return raise_type_error("unsupported operand type(s) for divmod()");
 	}
+	abi::number::divmod_objects(args[0], args[1])
 }
 
 pub unsafe extern "C" fn builtin_pow(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
@@ -162,24 +182,6 @@ pub unsafe extern "C" fn builtin_pow(argv: *mut *mut PyObject, argc: usize) -> *
 		return pow_int_mod(&base, &exp, &modulus);
 	}
 
-	// `**` computes with the value of an `int` subclass and ignores its methods,
-	// which cannot call `int.__pow__` either: that is not implemented.
-	if unsafe { crate::types::type_::is_payload_subclass_instance(args[0]) }
-		&& let Some(method) = unsafe { crate::abstract_op::conversion_method(args[0], "__pow__") }
-	{
-		let result = if method.is_null() {
-			method
-		} else {
-			unsafe { abi::pon_call(method, [args[1]].as_mut_ptr(), 1) }
-		};
-		if result.is_null() {
-			if !abi::exc::clear_attribute_error() && !abi::exc::clear_type_error() {
-				return ptr::null_mut();
-			}
-		} else if !unsafe { abstract_op::is_not_implemented(result) } {
-			return result;
-		}
-	}
 	unsafe { abi::number::pon_binary_op(abstract_op::BINARY_POW, args[0], args[1], ptr::null_mut()) }
 }
 
@@ -207,12 +209,20 @@ pub unsafe extern "C" fn builtin_round(argv: *mut *mut PyObject, argc: usize) ->
 	if let Some(value) = unsafe { float::to_f64(args[0]) } {
 		return match ndigits {
 			Some(ndigits) => match unsafe { index_bigint(ndigits) }.and_then(|n| n.to_i64()) {
-				Some(n) => float::from_f64(round_float_ndigits(value, n)),
+				Some(n) => match round_float_ndigits(value, n) {
+					rounded if rounded.is_infinite() && value.is_finite() => {
+						abi::number::raise_too_large_for_float("rounded value too large to represent")
+					},
+					rounded => float::from_f64(rounded),
+				},
 				None => raise_unless_pending(&index_type_error(ndigits)),
 			},
 			None => match round_float_to_bigint(value) {
 				Some(value) => int::from_bigint(value),
-				None => raise_type_error("cannot convert float NaN to integer"),
+				None if value.is_infinite() => {
+					abi::number::raise_too_large_for_float("cannot convert float infinity to integer")
+				},
+				None => raise_value_error("cannot convert float NaN to integer"),
 			},
 		};
 	}
@@ -277,7 +287,7 @@ pub unsafe extern "C" fn builtin_format(argv: *mut *mut PyObject, argc: usize) -
 
 	match abi::str_::format_object_with_spec(args[0], &spec) {
 		Ok(text) => alloc_str(&text),
-		Err(message) => raise_unless_pending(&message),
+		Err(message) => abi::format::raise_format_error(&message),
 	}
 }
 
@@ -559,6 +569,34 @@ pub unsafe extern "C" fn builtin_slice(argv: *mut *mut PyObject, argc: usize) ->
 	unsafe { abi::seq::pon_build_slice(start, stop, step) }
 }
 
+/// A list of what a dict or dict view holds, read from its storage: a subclass
+/// can have an `__iter__` of its own.
+unsafe fn dict_items_list(object: *mut PyObject) -> Result<*mut PyObject, String> {
+	let (map, kind) = if unsafe { dict::is_dict_view(object) } {
+		let view = unsafe { &*object.cast::<dict::PyDictView>() };
+		(view.dict, view.kind)
+	} else {
+		(object, dict::DictIterKind::Keys)
+	};
+	let entries = unsafe { dict::dict_entries_snapshot(map)? };
+	let mut items = Rooted::new();
+	for entry in entries.iter() {
+		let item = match kind {
+			dict::DictIterKind::Keys => entry.key,
+			dict::DictIterKind::Values => entry.value,
+			dict::DictIterKind::Items => {
+				let mut pair = [entry.key, entry.value];
+				unsafe { abi::seq::pon_build_tuple(pair.as_mut_ptr(), pair.len()) }
+			},
+		};
+		if item.is_null() {
+			return Err("tuple allocation failed".to_owned());
+		}
+		items.push(item);
+	}
+	Ok(build_list(items.into_vec()))
+}
+
 pub unsafe extern "C" fn builtin_reversed(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
 	let Some(args) = (unsafe { exact_args(argv, argc, 1, "reversed") }) else {
 		return ptr::null_mut();
@@ -566,11 +604,21 @@ pub unsafe extern "C" fn builtin_reversed(argv: *mut *mut PyObject, argc: usize)
 	if let Some(reversed_method) = unsafe { try_get_attr(args[0], "__reversed__") } {
 		return unsafe { abi::pon_call(reversed_method, ptr::null_mut(), 0) };
 	}
-	let len = unsafe { abi::seq::pon_seq_len(args[0]) };
+	let mut object = args[0];
+	if unsafe { crate::types::dict::is_reversible(object) } {
+		object = match unsafe { dict_items_list(object) } {
+			Ok(items) => items,
+			Err(message) => return raise_unless_pending(&message),
+		};
+		if object.is_null() {
+			return ptr::null_mut();
+		}
+	}
+	let len = unsafe { abi::seq::pon_seq_len(object) };
 	if len < 0 {
 		return raise_type_error(&format!("'{}' object is not reversible", type_name(args[0])));
 	}
-	lazy_iter::new_reversed(args[0], len)
+	lazy_iter::new_reversed(object, len)
 }
 
 pub unsafe extern "C" fn builtin_map(argv: *mut *mut PyObject, argc: usize) -> *mut PyObject {
@@ -711,7 +759,7 @@ fn select_min_max(
 }
 
 /// Stable index sort shared by `sorted()` and `list.sort()`:
-/// key-mapped once, then rich-compare ordered (`reverse` flips to GT).
+/// key-mapped once, then ordered with `<` alone.
 pub(crate) fn stable_sort(
 	items: &mut Vec<*mut PyObject>,
 	key: *mut PyObject,
@@ -728,7 +776,7 @@ pub(crate) fn stable_sort(
 	let mut scratch = vec![0; indices.len()];
 	stable_merge_sort_indices(&mut indices, &mut scratch, &mut |left, right| {
 		let ordered = if reverse {
-			rich_bool(abstract_op::RICH_GT, keyed[left].1, keyed[right].1)?
+			rich_bool(abstract_op::RICH_LT, keyed[right].1, keyed[left].1)?
 		} else {
 			rich_bool(abstract_op::RICH_LT, keyed[left].1, keyed[right].1)?
 		};
@@ -840,31 +888,7 @@ unsafe fn radix_builtin(
 	alloc_str(&format!("{sign}{prefix}{digits}"))
 }
 
-fn divmod_int(left: &BigInt, right: &BigInt) -> *mut PyObject {
-	if right.is_zero() {
-		return raise_zero_division_error("division by zero");
-	}
-	let q = left.div_floor(right);
-	let r = left.mod_floor(right);
-	build_tuple(vec![int::from_bigint(q), int::from_bigint(r)])
-}
-
-fn divmod_float(left: NumberValue, right: NumberValue) -> *mut PyObject {
-	let Some(left) = number_to_f64(left) else {
-		return raise_type_error("int too large to convert to float");
-	};
-	let Some(right) = number_to_f64(right) else {
-		return raise_type_error("int too large to convert to float");
-	};
-	if right == 0.0 {
-		return raise_zero_division_error("division by zero");
-	}
-	let q = (left / right).floor();
-	let r = left - q * right;
-	build_tuple(vec![float::from_f64(q), float::from_f64(r)])
-}
-
-fn pow_int_mod(base: &BigInt, exp: &BigInt, modulus: &BigInt) -> *mut PyObject {
+pub(crate) fn pow_int_mod(base: &BigInt, exp: &BigInt, modulus: &BigInt) -> *mut PyObject {
 	if modulus.is_zero() {
 		return raise_value_error("pow() 3rd argument cannot be 0");
 	}
@@ -954,24 +978,32 @@ fn round_float_to_bigint(value: f64) -> Option<BigInt> {
 	format!("{value:.0}").parse::<BigInt>().ok()
 }
 
+/// Infinite if the rounded value is too large.
 fn round_float_ndigits(value: f64, ndigits: i64) -> f64 {
-	if !value.is_finite() {
+	// No float has digits beyond these.
+	const LAST_DIGIT: i64 = 323;
+	const FIRST_DIGIT: i64 = -308;
+	if !value.is_finite() || ndigits > LAST_DIGIT {
 		return value;
 	}
-	if ndigits >= 0 {
-		let precision = usize::try_from(ndigits).unwrap_or(usize::MAX).min(308);
-		return format!("{value:.precision$}")
-			.parse::<f64>()
-			.unwrap_or(value);
+	if let Ok(precision) = usize::try_from(ndigits) {
+		return format!("{value:.precision$}").parse().unwrap_or(value);
 	}
-	let places = ndigits.unsigned_abs().min(i32::MAX as u64) as i32;
-	let factor = 10_f64.powi(places);
-	if !factor.is_finite() {
-		return 0.0;
+	if ndigits < FIRST_DIGIT {
+		return 0.0_f64.copysign(value);
 	}
-	let scaled = value / factor;
-	let rounded = format!("{scaled:.0}").parse::<f64>().unwrap_or(scaled);
-	rounded * factor
+	let Some(whole) = BigInt::from_f64(value.abs().trunc()) else {
+		return value;
+	};
+	let unit = BigInt::from(10).pow(ndigits.unsigned_abs() as u32);
+	let (mut count, rest) = whole.div_rem(&unit);
+	let half = (rest * 2u32).cmp(&unit);
+	// Halves go to the even neighbour, and any fraction is more than a half.
+	if half.is_gt() || half.is_eq() && (value.fract() != 0.0 || count.is_odd()) {
+		count += 1u32;
+	}
+	let rounded: f64 = (count * unit).to_string().parse().unwrap_or(value);
+	rounded.copysign(value)
 }
 
 #[derive(Debug)]
@@ -985,13 +1017,6 @@ unsafe fn numeric_value(object: *mut PyObject) -> Option<NumberValue> {
 		return Some(NumberValue::Int(value));
 	}
 	unsafe { float::to_f64(object).map(NumberValue::Float) }
-}
-
-fn number_to_f64(value: NumberValue) -> Option<f64> {
-	match value {
-		NumberValue::Int(value) => value.to_f64(),
-		NumberValue::Float(value) => Some(value),
-	}
 }
 
 unsafe fn object_to_integer(object: *mut PyObject) -> Option<BigInt> {
@@ -1035,15 +1060,24 @@ fn index_type_error(object: *mut PyObject) -> String {
 	format!("'{}' object cannot be interpreted as an integer", type_name(object))
 }
 
-unsafe fn call_binary_dunder(
-	left: *mut PyObject,
-	right: *mut PyObject,
+/// Calls `__divmod__` or `__rdivmod__` of `receiver`, or returns `None` if its
+/// type has no such method.
+unsafe fn call_divmod_method(
+	receiver: *mut PyObject,
+	other: *mut PyObject,
 	name: &str,
 ) -> Option<*mut PyObject> {
-	let method = unsafe { try_get_attr(left, name)? };
-	let mut args = [right];
+	let receiver = crate::tag::untag_arg(receiver);
+	let method = unsafe { abstract_op::conversion_method(receiver, name) }?;
+	if method.is_null() {
+		// As in CPython, an AttributeError means that there is no method.
+		return (!abi::exc::clear_attribute_error()).then_some(ptr::null_mut());
+	}
+	let mut args = [other];
 	let result = unsafe { abi::pon_call(method, args.as_mut_ptr(), 1) };
-	if result.is_null() && abi::exc::clear_type_error() {
+	// A built-in method may raise for an operand that it does not know.
+	let is_class = type_::type_dispatches_python_dunders(unsafe { (*receiver).ob_type });
+	if result.is_null() && !is_class && abi::exc::clear_type_error() {
 		return None;
 	}
 	Some(result)
@@ -1205,10 +1239,6 @@ fn build_list(mut values: Vec<*mut PyObject>) -> *mut PyObject {
 	unsafe { abi::seq::pon_build_list(values.as_mut_ptr(), values.len()) }
 }
 
-fn build_tuple(mut values: Vec<*mut PyObject>) -> *mut PyObject {
-	unsafe { abi::seq::pon_build_tuple(values.as_mut_ptr(), values.len()) }
-}
-
 fn alloc_str(text: &str) -> *mut PyObject {
 	unsafe { abi::pon_const_str(text.as_ptr(), text.len()) }
 }
@@ -1282,10 +1312,6 @@ fn raise_type_error(message: &str) -> *mut PyObject {
 
 fn raise_value_error(message: &str) -> *mut PyObject {
 	unsafe { abi::exc::pon_raise_value_error(message.as_ptr(), message.len()) }
-}
-
-fn raise_zero_division_error(message: &str) -> *mut PyObject {
-	unsafe { abi::exc::pon_raise_zero_division_error(message.as_ptr(), message.len()) }
 }
 
 /// Special-method lookup: find `name` on `type(object)`'s MRO only.

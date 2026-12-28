@@ -18,8 +18,11 @@ use crate::{
 		as_object_ptr, is_exact_type,
 	},
 	types::{
-		bytearray_ as bytearray_type, bytes_ as bytes_type, exc::ExceptionKind,
-		memoryview as memoryview_type, method, slice_::PySlice, str_ as str_type, type_,
+		bytearray_ as bytearray_type, bytes_ as bytes_type,
+		exc::ExceptionKind,
+		memoryview as memoryview_type, method,
+		slice_::{PySlice, normalize_slice, resolve_key},
+		str_ as str_type, type_,
 	},
 };
 
@@ -124,6 +127,8 @@ pub const BYTES_METHOD_POP: BytesMethodId = 44;
 pub const BYTES_METHOD_REMOVE: BytesMethodId = 45;
 pub const BYTES_METHOD_CLEAR: BytesMethodId = 46;
 pub const BYTES_METHOD_TRANSLATE: BytesMethodId = 47;
+pub const BYTES_METHOD_REVERSE: BytesMethodId = 50;
+pub const BYTES_METHOD_COPY: BytesMethodId = 49;
 pub const BYTES_METHOD_RESIZE: BytesMethodId = 48;
 
 #[repr(C)]
@@ -180,7 +185,7 @@ fn bytes_iter_type() -> *mut PyType {
 unsafe extern "C" fn bytes_iter_slot(object: *mut PyObject) -> *mut PyObject {
 	let object = unsafe { crate::types::type_::payload_subclass_value(object) }.unwrap_or(object);
 	if object.is_null() || !bytes_type::is_bytes_type(unsafe { (*object).ob_type }) {
-		return super::return_null_with_error("bytes iterator slot received a non-bytes receiver");
+		return raise_type_error("bytes iterator slot received a non-bytes receiver");
 	}
 	crate::gcroot::alloc_traced(PyBytesIter {
 		ob_base: PyObjectHeader::new(bytes_iter_type()),
@@ -238,10 +243,9 @@ fn bytearray_iter_type() -> *mut PyType {
 }
 
 unsafe extern "C" fn bytearray_iter_slot(object: *mut PyObject) -> *mut PyObject {
+	let object = unsafe { crate::types::type_::payload_subclass_value(object) }.unwrap_or(object);
 	if object.is_null() || !bytearray_type::is_bytearray_type(unsafe { (*object).ob_type }) {
-		return super::return_null_with_error(
-			"bytearray iterator slot received a non-bytearray receiver",
-		);
+		return raise_type_error("bytearray iterator slot received a non-bytearray receiver");
 	}
 	crate::gcroot::alloc_traced(PyByteArrayIter {
 		ob_base:   PyObjectHeader::new(bytearray_iter_type()),
@@ -314,7 +318,7 @@ unsafe extern "C" fn bytes_richcmp_slot(
 /// subsequence, per CPython.
 unsafe extern "C" fn bytes_contains_slot(object: *mut PyObject, item: *mut PyObject) -> c_int {
 	let Some(haystack) = (unsafe { borrow_bytes_like(object) }) else {
-		crate::thread_state::pon_err_set("bytes contains slot received a non-bytes receiver");
+		raise_type_error("bytes contains slot received a non-bytes receiver");
 		return -1;
 	};
 	if let Some(value) = object_to_i64(item) {
@@ -344,7 +348,7 @@ unsafe extern "C" fn bytes_contains_slot(object: *mut PyObject, item: *mut PyObj
 /// through their canonical payload.
 unsafe extern "C" fn str_contains_slot(object: *mut PyObject, item: *mut PyObject) -> c_int {
 	let Ok(haystack) = expect_str(object) else {
-		crate::thread_state::pon_err_set("str contains slot received a non-str receiver");
+		raise_type_error("str contains slot received a non-str receiver");
 		return -1;
 	};
 	let Some(needle) = (unsafe { crate::types::type_::unicode_text(item) }) else {
@@ -482,7 +486,7 @@ unsafe extern "C" fn str_iter_slot(object: *mut PyObject) -> *mut PyObject {
 		&& super::with_runtime(|runtime| unsafe { is_exact_type(object, runtime.unicode_type) })
 			.unwrap_or(false);
 	if !is_str {
-		return super::return_null_with_error("str iterator slot received a non-str receiver");
+		return raise_type_error("str iterator slot received a non-str receiver");
 	}
 	crate::gcroot::alloc_traced(PyStrIter {
 		ob_base:    PyObjectHeader::new(str_iter_type()),
@@ -851,12 +855,18 @@ fn bytearray_method_entry_for_name(
 		"__contains__" => bytes_dunder_contains_entry,
 		"__getitem__" => bytearray_dunder_getitem_entry,
 		"__iter__" => bytearray_dunder_iter_entry,
+		"__setitem__" => bytearray_dunder_setitem_entry,
+		"__delitem__" => bytearray_dunder_delitem_entry,
+		"__iadd__" => bytearray_dunder_iadd_entry,
+		"__imul__" => bytearray_dunder_imul_entry,
 		"append" => bytes_append_entry,
 		"extend" => bytes_extend_entry,
 		"insert" => bytes_insert_entry,
 		"pop" => bytes_pop_entry,
 		"remove" => bytes_remove_entry,
 		"clear" => bytes_clear_entry,
+		"reverse" => bytes_reverse_entry,
+		"copy" => bytes_copy_entry,
 		"resize" => bytes_resize_entry,
 		_ => bytes_method_entry_for_name(name)?,
 	})
@@ -1109,6 +1119,9 @@ unsafe extern "C" fn str_subscript_slot(
 	object: *mut PyObject,
 	key: *mut PyObject,
 ) -> *mut PyObject {
+	let Ok(key) = resolve_key(key) else {
+		return ptr::null_mut();
+	};
 	if unsafe { crate::types::dict::type_name(key) } == Some("slice") {
 		match str_slice_object(object, key) {
 			Ok(value) => value,
@@ -1194,6 +1207,9 @@ unsafe extern "C" fn bytes_subscript_slot(
 	object: *mut PyObject,
 	key: *mut PyObject,
 ) -> *mut PyObject {
+	let Ok(key) = resolve_key(key) else {
+		return ptr::null_mut();
+	};
 	if unsafe { crate::types::dict::type_name(key) } == Some("slice") {
 		match bytes_slice_object(object, key, false) {
 			Ok(value) => value,
@@ -1265,6 +1281,85 @@ unsafe extern "C" fn bytearray_dunder_getitem_entry(
 	unsafe { bytearray_subscript_slot(receiver, key) }
 }
 
+/// The arguments of a `bytearray` special method, `self` first.
+fn bytearray_dunder_args<const COUNT: usize>(
+	argv: *mut *mut PyObject,
+	argc: usize,
+	name: &str,
+) -> Option<[*mut PyObject; COUNT]> {
+	if argv.is_null() || argc != COUNT {
+		raise_type_error(format!(
+			"bytearray.{name}() expected {} argument(s), got {}",
+			COUNT - 1,
+			argc.saturating_sub(1)
+		));
+		return None;
+	}
+	let args = unsafe { core::slice::from_raw_parts(argv, argc) };
+	let args: [*mut PyObject; COUNT] =
+		core::array::from_fn(|index| crate::tag::untag_arg(args[index]));
+	if let Err(message) = bytearray_object_mut(args[0]) {
+		raise_type_error(message);
+		return None;
+	}
+	Some(args)
+}
+
+fn none_unless_failed(status: c_int) -> *mut PyObject {
+	if status < 0 {
+		ptr::null_mut()
+	} else {
+		unsafe { super::pon_none() }
+	}
+}
+
+unsafe extern "C" fn bytearray_dunder_setitem_entry(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	let Some([object, key, value]) = bytearray_dunder_args(argv, argc, "__setitem__") else {
+		return ptr::null_mut();
+	};
+	none_unless_failed(unsafe { bytearray_ass_subscript_slot(object, key, value) })
+}
+
+unsafe extern "C" fn bytearray_dunder_delitem_entry(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	let Some([object, key]) = bytearray_dunder_args(argv, argc, "__delitem__") else {
+		return ptr::null_mut();
+	};
+	none_unless_failed(unsafe { bytearray_ass_subscript_slot(object, key, ptr::null_mut()) })
+}
+
+unsafe extern "C" fn bytearray_dunder_iadd_entry(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	let Some([object, other]) = bytearray_dunder_args(argv, argc, "__iadd__") else {
+		return ptr::null_mut();
+	};
+	if expect_bytes_like(other).is_err() {
+		return raise_byte_concat_error(object, other);
+	}
+	unsafe { bytearray_inplace_concat_slot(object, other) }
+}
+
+unsafe extern "C" fn bytearray_dunder_imul_entry(
+	argv: *mut *mut PyObject,
+	argc: usize,
+) -> *mut PyObject {
+	let Some([object, count]) = bytearray_dunder_args(argv, argc, "__imul__") else {
+		return ptr::null_mut();
+	};
+	let count = unsafe { super::number::pon_index(count) };
+	if count.is_null() {
+		return count;
+	}
+	unsafe { bytearray_inplace_repeat_slot(object, count) }
+}
+
 /// `bytearray.__iter__(self)` native entry.
 unsafe extern "C" fn bytearray_dunder_iter_entry(
 	argv: *mut *mut PyObject,
@@ -1312,6 +1407,9 @@ unsafe extern "C" fn bytearray_subscript_slot(
 	object: *mut PyObject,
 	key: *mut PyObject,
 ) -> *mut PyObject {
+	let Ok(key) = resolve_key(key) else {
+		return ptr::null_mut();
+	};
 	if unsafe { crate::types::dict::type_name(key) } == Some("slice") {
 		match bytes_slice_object(object, key, true) {
 			Ok(value) => value,
@@ -1352,6 +1450,9 @@ unsafe extern "C" fn bytearray_ass_subscript_slot(
 	key: *mut PyObject,
 	value: *mut PyObject,
 ) -> c_int {
+	let Ok(key) = resolve_key(key) else {
+		return -1;
+	};
 	if unsafe { crate::types::dict::type_name(key) } == Some("slice") {
 		// CPython convention: a NULL value is `del array[slice]`.
 		if value.is_null() {
@@ -1413,15 +1514,12 @@ unsafe extern "C" fn bytearray_inplace_repeat_slot(
 	object: *mut PyObject,
 	count_object: *mut PyObject,
 ) -> *mut PyObject {
+	if !crate::types::slice_::can_index(count_object) {
+		return unsafe { super::pon_not_implemented() };
+	}
 	let count = match repeat_count_value(count_object) {
 		Ok(count) => count,
-		Err(message) if message == "repeat count is out of range" => {
-			return raise_repeat_error(message);
-		},
-		Err(_) => {
-			crate::thread_state::pon_err_clear();
-			return unsafe { super::pon_not_implemented() };
-		},
+		Err(message) => return raise_repeat_error(message),
 	};
 	let Ok(array) = bytearray_object_mut(object) else {
 		return unsafe { super::pon_not_implemented() };
@@ -1458,6 +1556,9 @@ unsafe extern "C" fn memoryview_subscript_slot(
 	object: *mut PyObject,
 	key: *mut PyObject,
 ) -> *mut PyObject {
+	let Ok(key) = resolve_key(key) else {
+		return ptr::null_mut();
+	};
 	if unsafe { crate::types::dict::type_name(key) } == Some("slice") {
 		match memoryview_slice_object(object, key) {
 			Ok(value) => value,
@@ -1476,6 +1577,10 @@ unsafe extern "C" fn memoryview_ass_item_slot(
 	index: isize,
 	value: *mut PyObject,
 ) -> c_int {
+	if value.is_null() {
+		raise_type_error("cannot delete memory");
+		return -1;
+	}
 	match expect_byte(value).and_then(|byte| memoryview_set_index(object, index, byte)) {
 		Ok(()) => 0,
 		Err(message) => memoryview_write_error_status(message),
@@ -1487,6 +1592,13 @@ unsafe extern "C" fn memoryview_ass_subscript_slot(
 	key: *mut PyObject,
 	value: *mut PyObject,
 ) -> c_int {
+	if value.is_null() {
+		raise_type_error("cannot delete memory");
+		return -1;
+	}
+	let Ok(key) = resolve_key(key) else {
+		return -1;
+	};
 	if unsafe { crate::types::dict::type_name(key) } == Some("slice") {
 		let replacement = match expect_bytes_like(value) {
 			Ok(bytes) => bytes,
@@ -1554,6 +1666,7 @@ unsafe extern "C" fn str_getattro(object: *mut PyObject, name: *mut PyObject) ->
 		return super::return_null_with_error("str attribute name must be str");
 	};
 	match name {
+		"__format__" => bound_str_method(object, name, super::data_type_dunder_format_native),
 		"split" => bound_str_method(object, name, str_split_entry),
 		"rsplit" => bound_str_method(object, name, str_rsplit_entry),
 		"splitlines" => bound_str_method(object, name, str_splitlines_entry),
@@ -1774,7 +1887,7 @@ unsafe extern "C" fn bytes_maketrans_static_entry(
 ) -> *mut PyObject {
 	super::catch_object_helper(|| {
 		let Some(args) = raw_args(argv, argc) else {
-			return super::return_null_with_error("bytes method argv pointer is null");
+			return raise_type_error("bytes method argv pointer is null");
 		};
 		bytes_maketrans_method(args)
 	})
@@ -1822,7 +1935,7 @@ unsafe extern "C" fn bytes_fromhex_static_entry(
 ) -> *mut PyObject {
 	super::catch_object_helper(|| {
 		let Some(args) = raw_args(argv, argc) else {
-			return super::return_null_with_error("bytes method argv pointer is null");
+			return raise_type_error("bytes method argv pointer is null");
 		};
 		bytes_fromhex_method(args, false)
 	})
@@ -1990,8 +2103,21 @@ pub(crate) fn ensure_bytearray_type_methods_installed(ty: *mut PyType) {
 	if INSTALLED.swap(true, AtomicOrdering::SeqCst) {
 		return;
 	}
-	const BYTEARRAY_EXTRA: &[&str] =
-		&["append", "extend", "insert", "pop", "remove", "clear", "resize"];
+	const BYTEARRAY_EXTRA: &[&str] = &[
+		"__setitem__",
+		"__delitem__",
+		"__iadd__",
+		"__imul__",
+		"append",
+		"extend",
+		"insert",
+		"pop",
+		"remove",
+		"clear",
+		"reverse",
+		"copy",
+		"resize",
+	];
 	let names: Vec<&str> = BYTES_TYPE_METHOD_NAMES
 		.iter()
 		.chain(BYTEARRAY_EXTRA)
@@ -2115,6 +2241,8 @@ bytes_entry!(bytes_insert_entry, BYTES_METHOD_INSERT);
 bytes_entry!(bytes_pop_entry, BYTES_METHOD_POP);
 bytes_entry!(bytes_remove_entry, BYTES_METHOD_REMOVE);
 bytes_entry!(bytes_clear_entry, BYTES_METHOD_CLEAR);
+bytes_entry!(bytes_reverse_entry, BYTES_METHOD_REVERSE);
+bytes_entry!(bytes_copy_entry, BYTES_METHOD_COPY);
 bytes_entry!(bytes_resize_entry, BYTES_METHOD_RESIZE);
 bytes_entry!(bytes_translate_entry, BYTES_METHOD_TRANSLATE);
 
@@ -2292,7 +2420,7 @@ unsafe fn bytes_method_entry(
 	argc: usize,
 ) -> *mut PyObject {
 	if argv.is_null() {
-		return super::return_null_with_error("bytes method argv pointer is null");
+		return raise_type_error("bytes method argv pointer is null");
 	}
 	if argc == 0 {
 		return super::return_null_with_error("bytes method missing receiver");
@@ -2556,7 +2684,7 @@ pub unsafe extern "C" fn pon_format_value(
 	super::catch_object_helper(|| {
 		match super::format::format_value_to_text(value, conversion, format_spec) {
 			Ok(text) => alloc_str_object(&text),
-			Err(message) => super::return_null_with_error(message),
+			Err(message) => super::format::raise_format_error(&message),
 		}
 	})
 }
@@ -2569,7 +2697,7 @@ pub unsafe extern "C" fn pon_build_fstring(
 ) -> *mut PyObject {
 	super::catch_object_helper(|| match render_fstring(parts, len) {
 		Ok(text) => super::surrogate::alloc(text),
-		Err(message) => super::return_null_with_error(message),
+		Err(message) => super::format::raise_format_error(&message),
 	})
 }
 
@@ -2817,9 +2945,7 @@ pub unsafe extern "C" fn pon_bytes_method(
 	crate::untag_prelude!(receiver);
 	super::catch_object_helper(|| {
 		// These change the receiver itself and need no copy of its contents.
-		if !receiver.is_null()
-			&& crate::tag::is_heap(receiver)
-			&& bytearray_type::is_bytearray_type(unsafe { (*receiver).ob_type })
+		if bytearray_object_mut(receiver).is_ok()
 			&& let Some(args) = raw_args(argv, argc)
 		{
 			match method {
@@ -2829,18 +2955,19 @@ pub unsafe extern "C" fn pon_bytes_method(
 				BYTES_METHOD_POP => return bytearray_pop_method(receiver, args),
 				BYTES_METHOD_REMOVE => return bytearray_remove_method(receiver, args),
 				BYTES_METHOD_CLEAR => return bytearray_clear_method(receiver, args),
+				BYTES_METHOD_REVERSE => return bytearray_reverse_method(receiver, args),
 				BYTES_METHOD_RESIZE => return bytearray_resize_method(receiver, args),
 				_ => {},
 			}
 		}
 		let Ok((receiver, mutable_receiver)) = expect_bytes_receiver(receiver) else {
 			let type_name = unsafe { crate::types::dict::type_name(receiver) }.unwrap_or("<unknown>");
-			return super::return_null_with_error(format!(
+			return raise_type_error(format!(
 				"bytes method receiver must be bytes-like (method id {method}, got '{type_name}')"
 			));
 		};
 		let Some(args) = raw_args(argv, argc) else {
-			return super::return_null_with_error("bytes method argv pointer is null");
+			return raise_type_error("bytes method argv pointer is null");
 		};
 		match method {
 			BYTES_METHOD_SPLIT => bytes_split_method(&receiver, args, mutable_receiver),
@@ -2900,10 +3027,14 @@ pub unsafe extern "C" fn pon_bytes_method(
 			BYTES_METHOD_HEX => bytes_hex_method(&receiver, args),
 			BYTES_METHOD_FROMHEX => bytes_fromhex_method(args, mutable_receiver),
 			BYTES_METHOD_APPEND | BYTES_METHOD_EXTEND | BYTES_METHOD_INSERT | BYTES_METHOD_POP
-			| BYTES_METHOD_REMOVE | BYTES_METHOD_CLEAR | BYTES_METHOD_RESIZE => {
-				raise_type_error("expected bytearray object")
-			},
+			| BYTES_METHOD_REMOVE | BYTES_METHOD_CLEAR | BYTES_METHOD_REVERSE
+			| BYTES_METHOD_RESIZE => raise_type_error("expected bytearray object"),
 			BYTES_METHOD_TRANSLATE => bytes_translate_method(&receiver, args, mutable_receiver),
+			BYTES_METHOD_COPY if mutable_receiver => match args {
+				[] => alloc_binary_object(&receiver, true),
+				_ => raise_type_error("bytearray.copy expected no arguments"),
+			},
+			BYTES_METHOD_COPY => raise_type_error("expected bytearray object"),
 			_ => super::return_null_with_error("unknown bytes method selector"),
 		}
 	})
@@ -3483,9 +3614,9 @@ fn str_format_method(receiver: &str, args: &[*mut PyObject]) -> *mut PyObject {
 		},
 		_ => (args, None),
 	};
-	match unsafe { super::format::format_template(receiver, args, mapping) } {
+	match unsafe { super::format::format_template(receiver, args, mapping, false) } {
 		Ok(text) => alloc_str_object(&text),
-		Err(message) => super::return_null_with_error(message),
+		Err(message) => super::format::raise_format_error(&message),
 	}
 }
 
@@ -3493,9 +3624,9 @@ fn str_format_map_method(receiver: &str, args: &[*mut PyObject]) -> *mut PyObjec
 	if args.len() != 1 {
 		return raise_type_error("str.format_map expected exactly one argument");
 	}
-	match unsafe { super::format::format_template(receiver, &[], Some(args[0])) } {
+	match unsafe { super::format::format_template(receiver, &[], Some(args[0]), true) } {
 		Ok(text) => alloc_str_object(&text),
-		Err(message) => super::return_null_with_error(message),
+		Err(message) => super::format::raise_format_error(&message),
 	}
 }
 
@@ -3567,29 +3698,22 @@ fn str_affix_values(value: *mut PyObject) -> Result<Vec<String>, String> {
 	}
 }
 
+/// `start` is not limited to `len`: no match, not even an empty one, starts
+/// after the end.
 fn normalize_bounds_args(args: &[*mut PyObject], len: usize) -> Result<(usize, usize), String> {
 	if args.len() > 2 {
 		return Err("too many slice bounds".to_owned());
 	}
-	let start = match args.first().copied() {
-		Some(value) if !is_none(value) => normalize_bound_index(str_long_value(value)?, len),
-		_ => 0,
+	let bound = |index: usize, default: isize| {
+		let value = match args.get(index) {
+			Some(&value) => crate::types::slice_::bound_arg(crate::tag::untag_arg(value), default)?,
+			None => default,
+		};
+		Ok::<usize, String>(
+			usize::try_from(value).unwrap_or_else(|_| len.saturating_sub(value.unsigned_abs())),
+		)
 	};
-	let end = match args.get(1).copied() {
-		Some(value) if !is_none(value) => normalize_bound_index(str_long_value(value)?, len),
-		_ => len,
-	};
-	Ok((start, end))
-}
-
-fn normalize_bound_index(value: i64, len: usize) -> usize {
-	let len_i64 = i64::try_from(len).unwrap_or(i64::MAX);
-	let adjusted = if value < 0 {
-		value.saturating_add(len_i64)
-	} else {
-		value
-	};
-	adjusted.clamp(0, len_i64) as usize
+	Ok((bound(0, 0)?, bound(1, isize::MAX)?.min(len)))
 }
 
 fn optional_str_arg(value: Option<*mut PyObject>) -> Result<Option<String>, String> {
@@ -4282,10 +4406,42 @@ fn bytes_predicate_method(args: &[*mut PyObject], result: bool) -> *mut PyObject
 }
 
 fn bytes_hex_method(receiver: &[u8], args: &[*mut PyObject]) -> *mut PyObject {
-	if !args.is_empty() {
-		return raise_type_error("representative bytes.hex does not support separators");
+	let (separator, group) = match *args {
+		[] => return alloc_str_object(&bytes_type::hex(receiver)),
+		[separator] => (separator, None),
+		[separator, group] => (separator, Some(group)),
+		_ => {
+			let message = format!("hex() takes at most 2 arguments ({} given)", args.len());
+			return raise_type_error(message);
+		},
+	};
+	let group = match group.map_or(Ok(1), |group| crate::types::slice_::ssize_arg(group)) {
+		Ok(group) => group,
+		Err(message) => return raise_type_error(message),
+	};
+	if separator.is_null() {
+		return alloc_str_object(&bytes_type::hex(receiver));
 	}
-	alloc_str_object(&bytes_type::hex(receiver))
+	let separator = match expect_str(separator) {
+		Ok(text) => text,
+		Err(_) => {
+			let bytes = unsafe { crate::types::type_::payload_subclass_value(separator) };
+			let bytes = crate::tag::untag_arg(bytes.unwrap_or(separator));
+			if bytes.is_null() || !bytes_type::is_bytes_type(unsafe { (*bytes).ob_type }) {
+				return raise_type_error("sep must be str or bytes.");
+			}
+			let bytes = unsafe { (*bytes.cast::<bytes_type::PyBytes>()).as_slice() };
+			bytes.iter().copied().map(char::from).collect()
+		},
+	};
+	let mut chars = separator.chars();
+	let (Some(separator), None) = (chars.next(), chars.next()) else {
+		return raise_value_error("sep must be length 1.");
+	};
+	if !separator.is_ascii() {
+		return raise_value_error("sep must be ASCII.");
+	}
+	alloc_str_object(&bytes_type::hex_grouped(receiver, separator, group))
 }
 
 fn bytes_fromhex_method(args: &[*mut PyObject], mutable_receiver: bool) -> *mut PyObject {
@@ -4385,6 +4541,17 @@ fn bytearray_clear_method(receiver: *mut PyObject, args: &[*mut PyObject]) -> *m
 	}
 	match bytearray_object_mut(receiver) {
 		Ok(array) => bytearray_type::clear(array),
+		Err(message) => return raise_type_error(message),
+	}
+	unsafe { super::pon_none() }
+}
+
+fn bytearray_reverse_method(receiver: *mut PyObject, args: &[*mut PyObject]) -> *mut PyObject {
+	if !args.is_empty() {
+		return raise_type_error("bytearray.reverse expected no arguments");
+	}
+	match bytearray_object_mut(receiver) {
+		Ok(array) => array.bytes.reverse(),
 		Err(message) => return raise_type_error(message),
 	}
 	unsafe { super::pon_none() }
@@ -4777,7 +4944,12 @@ fn expect_byte(value: *mut PyObject) -> Result<u8, String> {
 fn bytearray_object_mut(
 	value: *mut PyObject,
 ) -> Result<&'static mut bytearray_type::PyByteArray, String> {
-	if value.is_null() || !bytearray_type::is_bytearray_type(unsafe { (*value).ob_type }) {
+	if value.is_null() || !crate::tag::is_heap(value) {
+		return Err("expected bytearray object".to_owned());
+	}
+	// An instance of a subclass keeps its bytes in a bytearray of its own.
+	let value = unsafe { crate::types::type_::payload_subclass_value(value) }.unwrap_or(value);
+	if !bytearray_type::is_bytearray_type(unsafe { (*value).ob_type }) {
 		return Err("expected bytearray object".to_owned());
 	}
 	Ok(unsafe { &mut *value.cast::<bytearray_type::PyByteArray>() })
@@ -4824,7 +4996,7 @@ fn bytes_slice_object(
 	mutable: bool,
 ) -> Result<*mut PyObject, String> {
 	let bytes = expect_bytes_like(object)?;
-	let indices = normalize_str_slice(unsafe { &*key.cast::<PySlice>() }, bytes.len())?;
+	let indices = normalize_slice(unsafe { &*key.cast::<PySlice>() }, bytes.len())?;
 	let mut out = Vec::with_capacity(indices.len);
 	let mut index = indices.start;
 	for _ in 0..indices.len {
@@ -4840,7 +5012,7 @@ fn bytearray_assign_slice(
 	replacement: &[u8],
 ) -> Result<(), String> {
 	let array = bytearray_object_mut(object)?;
-	let indices = normalize_str_slice(unsafe { &*key.cast::<PySlice>() }, array.bytes.len())?;
+	let indices = normalize_slice(unsafe { &*key.cast::<PySlice>() }, array.bytes.len())?;
 	if indices.step == 1 {
 		bytearray_type::set_slice(array, indices.start as usize, indices.stop as usize, replacement);
 		return Ok(());
@@ -4864,7 +5036,7 @@ fn bytearray_assign_slice(
 /// rebuild the buffer without the selected indices (CPython parity).
 fn bytearray_delete_slice(object: *mut PyObject, key: *mut PyObject) -> Result<(), String> {
 	let array = bytearray_object_mut(object)?;
-	let indices = normalize_str_slice(unsafe { &*key.cast::<PySlice>() }, array.bytes.len())?;
+	let indices = normalize_slice(unsafe { &*key.cast::<PySlice>() }, array.bytes.len())?;
 	if indices.step == 1 {
 		bytearray_type::set_slice(array, indices.start as usize, indices.stop as usize, &[]);
 		return Ok(());
@@ -4942,7 +5114,7 @@ fn memoryview_slice_object(
 	if view.itemsize() != 1 {
 		return Err("memoryview slicing is only supported for byte views".to_owned());
 	}
-	let indices = normalize_str_slice(unsafe { &*key.cast::<PySlice>() }, view.len)?;
+	let indices = normalize_slice(unsafe { &*key.cast::<PySlice>() }, view.len)?;
 	if indices.step == 1 {
 		let data = unsafe { view.data.add(indices.start as usize) };
 		let derived = memoryview_type::boxed_memoryview_from_raw(
@@ -4997,7 +5169,7 @@ fn memoryview_assign_slice(
 	if view.itemsize() != 1 {
 		return Err("memoryview writes are only supported for byte views".to_owned());
 	}
-	let indices = normalize_str_slice(unsafe { &*key.cast::<PySlice>() }, view.len)?;
+	let indices = normalize_slice(unsafe { &*key.cast::<PySlice>() }, view.len)?;
 	if replacement.len() != indices.len {
 		return Err("memoryview assignment length mismatch".to_owned());
 	}
@@ -5122,7 +5294,9 @@ fn repeat_count_value(value: *mut PyObject) -> Result<isize, String> {
 	if index.is_null() {
 		return Err("repeat count must be an integer".to_owned());
 	}
-	isize::try_from(str_long_value(index)?).map_err(|_| "repeat count is out of range".to_owned())
+	str_long_value(index)
+		.map(|count| count as isize)
+		.map_err(|_| "repeat count is out of range".to_owned())
 }
 
 fn str_index_value(value: *mut PyObject) -> Result<isize, String> {
@@ -5166,66 +5340,10 @@ fn is_none(value: *mut PyObject) -> bool {
 		.unwrap_or(false)
 }
 
-fn normalize_slice_bound(
-	value: *mut PyObject,
-	len: isize,
-	default_none: isize,
-	lower: isize,
-	upper: isize,
-) -> Result<isize, String> {
-	if is_none(value) {
-		return Ok(default_none.clamp(lower, upper));
-	}
-	let mut value = str_index_value(value)?;
-	if value < 0 {
-		value = value.saturating_add(len);
-	}
-	Ok(value.clamp(lower, upper))
-}
-
-fn normalize_str_slice(
-	slice: &PySlice,
-	len: usize,
-) -> Result<crate::types::slice_::SliceIndices, String> {
-	let len =
-		isize::try_from(len).map_err(|_| "string is too large for slice indices".to_owned())?;
-	let step = if is_none(slice.step) {
-		1
-	} else {
-		str_index_value(slice.step)?
-	};
-	if step == 0 {
-		return Err("slice step cannot be zero".to_owned());
-	}
-	let (start, stop) = if step > 0 {
-		(
-			normalize_slice_bound(slice.start, len, 0, 0, len)?,
-			normalize_slice_bound(slice.stop, len, len, 0, len)?,
-		)
-	} else {
-		(
-			normalize_slice_bound(slice.start, len, len - 1, -1, len - 1)?,
-			normalize_slice_bound(slice.stop, len, -1, -1, len - 1)?,
-		)
-	};
-	let slice_len = if step > 0 {
-		if stop <= start {
-			0
-		} else {
-			((stop - start - 1) / step + 1) as usize
-		}
-	} else if stop >= start {
-		0
-	} else {
-		(start - stop - 1) as usize / step.unsigned_abs() + 1
-	};
-	Ok(crate::types::slice_::SliceIndices { start, stop, step, len: slice_len })
-}
-
 fn str_slice_object(object: *mut PyObject, key: *mut PyObject) -> Result<*mut PyObject, String> {
 	let text = expect_str(object)?;
 	let indices =
-		normalize_str_slice(unsafe { &*key.cast::<PySlice>() }, str_type::codepoint_len(&text))?;
+		normalize_slice(unsafe { &*key.cast::<PySlice>() }, str_type::codepoint_len(&text))?;
 	if let Some(raw) = super::surrogate::raw(object) {
 		let chars = text.char_indices().collect::<Vec<_>>();
 		let mut out = Vec::new();

@@ -41,12 +41,11 @@ pub unsafe fn is_subtype(candidate: *mut PyType, base: *mut PyType) -> bool {
 	if candidate == base {
 		return true;
 	}
-	for ty in unsafe { mro_entries(candidate) } {
-		if ty == base {
-			return true;
-		}
+	let carrier = unsafe { (*candidate).tp_mro };
+	if !carrier.is_null() {
+		return unsafe { &*carrier.cast::<PyMro>() }.entries.contains(&base);
 	}
-	false
+	unsafe { mro_entries(candidate) }.contains(&base)
 }
 
 /// Store a freshly computed MRO on `ty`.
@@ -187,7 +186,15 @@ pub unsafe fn compute_c3_mro(ty: *mut PyType, bases: &[*mut PyType]) -> Option<V
 		}
 
 		if candidate.is_null() {
-			pon_err_set("Cannot create a consistent method resolution order");
+			let names: Vec<_> = bases
+				.iter()
+				.map(|base| unsafe { (**base).name() })
+				.collect();
+			let message = format!(
+				"Cannot create a consistent method resolution order (MRO) for bases {}",
+				names.join(", ")
+			);
+			unsafe { crate::abi::exc::pon_raise_type_error(message.as_ptr(), message.len()) };
 			return None;
 		}
 

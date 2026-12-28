@@ -476,13 +476,25 @@ pub unsafe fn insert_unique_entries(
 	Ok(())
 }
 
-/// Finds an element by Python equality.
+/// Finds an element by its hash and Python equality.
 pub unsafe fn find_element_index(
 	entries: &[*mut PyObject],
 	item: *mut PyObject,
 ) -> Result<Option<usize>, String> {
-	for (index, entry) in entries.iter().enumerate() {
-		if unsafe { object_equal(*entry, item)? } {
+	let mut item_hash = None;
+	for (index, &entry) in entries.iter().enumerate() {
+		let equal = match unsafe { object_equal_structural(entry, item) } {
+			Some(equal) => equal?,
+			// An `__eq__` in Python only decides between equal hashes.
+			None => {
+				let hash = match item_hash {
+					Some(hash) => hash,
+					None => *item_hash.insert(unsafe { hash_set_element(item)? }),
+				};
+				hash == unsafe { hash_set_element(entry)? } && unsafe { dispatch_user_eq(entry, item)? }
+			},
+		};
+		if equal {
 			return Ok(Some(index));
 		}
 	}

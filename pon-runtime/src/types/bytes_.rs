@@ -110,7 +110,7 @@ pub fn find(haystack: &[u8], needle: &[u8]) -> isize {
 
 #[must_use]
 pub fn find_range(bytes: &[u8], needle: &[u8], start: usize, end: usize) -> Option<isize> {
-	let (slice, offset) = bounded_slice(bytes, start, end);
+	let (slice, offset) = bounded_slice(bytes, start, end)?;
 	if needle.is_empty() {
 		return Some(offset as isize);
 	}
@@ -122,7 +122,7 @@ pub fn find_range(bytes: &[u8], needle: &[u8], start: usize, end: usize) -> Opti
 
 #[must_use]
 pub fn rfind_range(bytes: &[u8], needle: &[u8], start: usize, end: usize) -> Option<isize> {
-	let (slice, offset) = bounded_slice(bytes, start, end);
+	let (slice, offset) = bounded_slice(bytes, start, end)?;
 	if needle.is_empty() {
 		return Some((offset + slice.len()) as isize);
 	}
@@ -140,17 +140,19 @@ pub fn startswith(bytes: &[u8], prefix: &[u8]) -> bool {
 
 #[must_use]
 pub fn startswith_range(bytes: &[u8], prefix: &[u8], start: usize, end: usize) -> bool {
-	bounded_slice(bytes, start, end).0.starts_with(prefix)
+	bounded_slice(bytes, start, end).is_some_and(|(slice, _)| slice.starts_with(prefix))
 }
 
 #[must_use]
 pub fn endswith_range(bytes: &[u8], suffix: &[u8], start: usize, end: usize) -> bool {
-	bounded_slice(bytes, start, end).0.ends_with(suffix)
+	bounded_slice(bytes, start, end).is_some_and(|(slice, _)| slice.ends_with(suffix))
 }
 
 #[must_use]
 pub fn count_range(bytes: &[u8], needle: &[u8], start: usize, end: usize) -> usize {
-	let (slice, _) = bounded_slice(bytes, start, end);
+	let Some((slice, _)) = bounded_slice(bytes, start, end) else {
+		return 0;
+	};
 	if needle.is_empty() {
 		return slice.len() + 1;
 	}
@@ -336,7 +338,7 @@ pub fn title(bytes: &[u8]) -> Vec<u8> {
 	let mut out = Vec::with_capacity(bytes.len());
 	let mut new_word = true;
 	for byte in bytes {
-		if byte.is_ascii_alphanumeric() {
+		if byte.is_ascii_alphabetic() {
 			if new_word {
 				out.push(byte.to_ascii_uppercase());
 				new_word = false;
@@ -464,6 +466,26 @@ pub fn translate(bytes: &[u8], table: Option<&[u8]>, delete: &[u8]) -> Result<Ve
 		});
 	}
 	Ok(out)
+}
+
+#[must_use]
+pub fn hex_grouped(bytes: &[u8], separator: char, group: isize) -> String {
+	let size = group.unsigned_abs();
+	let mut out = String::with_capacity(bytes.len() * 3);
+	for (index, byte) in bytes.iter().enumerate() {
+		// Positive sizes count the groups from the right.
+		let position = if group > 0 {
+			bytes.len() - index
+		} else {
+			index
+		};
+		if index != 0 && size != 0 && position % size == 0 {
+			out.push(separator);
+		}
+		out.push(nibble_to_hex(byte >> 4));
+		out.push(nibble_to_hex(byte & 0x0f));
+	}
+	out
 }
 
 #[must_use]
@@ -622,10 +644,12 @@ pub fn repr_bytes_list(items: &[Vec<u8>]) -> String {
 	out
 }
 
-fn bounded_slice(bytes: &[u8], start: usize, end: usize) -> (&[u8], usize) {
-	let start = start.min(bytes.len());
-	let end = end.min(bytes.len()).max(start);
-	(&bytes[start..end], start)
+/// `None` if the range ends before it starts, so that not even an empty string
+/// is in it.
+fn bounded_slice(bytes: &[u8], start: usize, end: usize) -> Option<(&[u8], usize)> {
+	bytes
+		.get(start..end.min(bytes.len()))
+		.map(|slice| (slice, start))
 }
 
 fn split_on(bytes: &[u8], sep: &[u8], maxsplit: isize) -> Vec<Vec<u8>> {
@@ -771,7 +795,11 @@ fn pad(bytes: &[u8], width: usize, fill: u8, mode: PadMode) -> Vec<u8> {
 	let (left, right) = match mode {
 		PadMode::Left => (0, total),
 		PadMode::Right => (total, 0),
-		PadMode::Center => (total / 2, total - (total / 2)),
+		PadMode::Center => {
+			// Like CPython, which side gets the odd one depends on the width.
+			let left = total / 2 + (total & width & 1);
+			(left, total - left)
+		},
 	};
 	let mut out = Vec::with_capacity(width);
 	out.extend(std::iter::repeat_n(fill, left));
